@@ -14,6 +14,7 @@ from test_hub_certification import throwaway as throwaway
 from test_hub_live import SYMBOL, synced
 
 from mt5connector.client.errors import EaGone, HubTimeout
+from mt5connector.client.hub import SESSION_MARGIN_S
 from mt5connector.wire import binary, calls
 from mt5connector.wire.push_wire import PING_INTERVAL_S, PING_TIMEOUT_INTERVALS
 
@@ -128,11 +129,11 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
         assert not pending.done(), "the cold call completed before the terminal was paused"
 
         # The call's bound + the ordinary overdue-pong interval; the request expires first.
-        expires_at = busy_at + busy.bound_s
+        expires_at = busy_at + busy.bound_s + calls.BUSY_MARGIN_S
         pong_at = expires_at + PING_INTERVAL_S * PING_TIMEOUT_INTERVALS
         with pytest.raises((HubTimeout, EaGone)):
             await asyncio.wait_for(
-                asyncio.shield(pending), max(0, expires_at - time.monotonic()) + calls.BUSY_MARGIN_S
+                asyncio.shield(pending), max(0, expires_at - time.monotonic()) + SESSION_MARGIN_S
             )
         connected = re.compile(rf"history EA for {re.escape(symbol)} connected: (.+)$")
         log = await throwaway.logs(since)
