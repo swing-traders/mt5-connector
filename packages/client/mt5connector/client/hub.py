@@ -8,8 +8,8 @@ caller awaits; each command sent and not yet settled, by its MQL5 request id, wi
 across a disconnect; the reconnects NT's client has made, and the one the last hello greeted.
 Requests are sent immediately or fail unsent before their connection's hello. The wanted set is
 the session's desired state: its changes and replay hold one lock across their sends, in the order
-the set changed. A request in flight when NT's client reconnects fails at once: the hub answers
-nothing asked on a connection that left."""
+the set changed. A heartbeat check fails requests whose connection dropped: the hub answers nothing
+asked on a connection that left."""
 
 from __future__ import annotations
 
@@ -149,6 +149,7 @@ class HubSession:
         self._reconnects = 0
         self._greeted: int | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._connection_watch: asyncio.Task | None = None
 
     @property
     def connected(self) -> bool:
@@ -177,6 +178,7 @@ class HubSession:
             self._on_message,
             post_reconnection=self._on_reconnected_off_loop,
         )
+        self._connection_watch = self._loop.create_task(self._watch_connection())
         try:
             await self._send_wanted()
         except BaseException:
@@ -191,6 +193,9 @@ class HubSession:
             raise RuntimeError("hub session: not connected")
         for task in self._tasks:
             task.cancel()
+        self._connection_watch.cancel()
+        await asyncio.gather(self._connection_watch, return_exceptions=True)
+        self._connection_watch = None
         self._fail_in_flight(ResponseLost, "unanswered: the session disconnected")
         await self._ws.disconnect()
         self._ws = None
@@ -431,6 +436,13 @@ class HubSession:
     def _track(self, task: asyncio.Task) -> None:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _watch_connection(self) -> None:
+        # NT's pinned WebSocket API notifies reconnection, but offers no disconnection callback.
+        while True:
+            await asyncio.sleep(PING_INTERVAL_S)
+            if not self._ws.is_active():
+                self._fail_in_flight(ResponseLost, "unanswered: the connection dropped")
 
     async def _resume(self) -> None:
         await self._send_wanted()
