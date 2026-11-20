@@ -73,83 +73,92 @@ class CaseSpec:
 
 CASES = {
     Case.STARVATION: CaseSpec(
-        "test_ea_scheduling.py::"
+        "tests/live/test_ea_scheduling.py::"
         "test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive"
     ),
     Case.CAPACITY: CaseSpec(
-        "test_ea_scheduling.py::" "test_capacity_is_reported_without_losing_the_spawner"
+        "tests/live/test_ea_scheduling.py::" "test_capacity_is_reported_without_losing_the_spawner"
     ),
     Case.CEILING: CaseSpec(
-        "test_hub_certification.py::" "test_read_only_ceiling_45_pairs_15_idle_and_10_fresh",
+        "tests/live/test_hub_certification.py::"
+        "test_read_only_ceiling_45_pairs_15_idle_and_10_fresh",
         ceiling=True,
     ),
     Case.RESYNC: CaseSpec(
-        "test_hub_certification.py::"
+        "tests/live/test_hub_certification.py::"
         "test_a_resyncs_own_teardown_does_not_hold_another_symbols_open"
     ),
     Case.RESTART: CaseSpec(
-        "test_hub_certification.py::"
+        "tests/live/test_hub_certification.py::"
         "test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions",
         history=True,
     ),
     Case.FRESH: CaseSpec(
-        "test_hub_certification.py::" "test_fifteen_closes_do_not_delay_a_fresh_open" "[fresh]"
+        "tests/live/test_hub_certification.py::"
+        "test_fifteen_closes_do_not_delay_a_fresh_open"
+        "[fresh]"
     ),
     Case.STRAY: CaseSpec(
-        "test_hub_certification.py::"
+        "tests/live/test_hub_certification.py::"
         "test_fifteen_closes_do_not_delay_a_fresh_open"
         "[same-symbol-stray]"
     ),
     Case.WATCH: CaseSpec(
-        "test_hub_certification.py::" "test_market_watch_follows_chart_disappearance_within_100ms"
+        "tests/live/test_hub_certification.py::"
+        "test_market_watch_follows_chart_disappearance_within_100ms"
     ),
     Case.HIDDEN: CaseSpec(
-        "test_hub_certification.py::"
+        "tests/live/test_hub_certification.py::"
         "test_hidden_conversion_symbols_stay_selected_through_a_cursor_round"
     ),
     Case.RECONNECT: CaseSpec(
-        "test_hub_certification.py::" "test_reconnect_readd_is_removed_in_one_cursor_round"
+        "tests/live/test_hub_certification.py::"
+        "test_reconnect_readd_is_removed_in_one_cursor_round"
     ),
     Case.PAUSED: CaseSpec(
-        "test_history_busy.py::" "test_a_paused_history_call_expires_at_its_own_busy_bound"
+        "tests/live/test_history_busy.py::"
+        "test_a_paused_history_call_expires_at_its_own_busy_bound"
     ),
     Case.BAR: CaseSpec(
-        "test_hub_live.py::"
+        "tests/live/test_hub_live.py::"
         "test_an_m1_bar_subscription_delivers_a_closed_bar_in_true_utc_within_two_minutes",
         probe=False,
     ),
     Case.DEAL: CaseSpec(
-        "test_hub_live.py::" "test_a_deal_read_by_its_ticket_answers_that_deal", probe=False
+        "tests/live/test_hub_live.py::" "test_a_deal_read_by_its_ticket_answers_that_deal",
+        probe=False,
     ),
     Case.HELD: CaseSpec(
-        "test_hub_certification.py::" "test_a_held_symbol_is_reported_once_and_kept", demo=True
+        "tests/live/test_hub_certification.py::" "test_a_held_symbol_is_reported_once_and_kept",
+        demo=True,
     ),
     Case.VERDICT_CONTROL: CaseSpec(
-        "test_ea_scheduling.py::"
+        "tests/live/test_ea_scheduling.py::"
         "test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict"
         "[no-reads-ahead-alone]",
         demo=True,
     ),
     Case.VERDICT_COLD: CaseSpec(
-        "test_ea_scheduling.py::"
+        "tests/live/test_ea_scheduling.py::"
         "test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict"
         "[no-reads-ahead-cold-sibling]",
         demo=True,
     ),
     Case.VERDICT_READS: CaseSpec(
-        "test_ea_scheduling.py::"
+        "tests/live/test_ea_scheduling.py::"
         "test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict"
         "[fifty-reads-alone]",
         demo=True,
     ),
     Case.VERDICT_BOTH: CaseSpec(
-        "test_ea_scheduling.py::"
+        "tests/live/test_ea_scheduling.py::"
         "test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict"
         "[fifty-reads-cold-sibling]",
         demo=True,
     ),
     Case.FIRST_TICK: CaseSpec(
-        "test_first_tick.py::" "test_the_stores_first_tick_is_measured_against_the_m1_frame"
+        "tests/server/test_native_frame_criterion.py::"
+        "test_a_frame_reaching_the_first_tick_minute_is_built"
     ),
 }
 
@@ -828,7 +837,7 @@ def main(argv=None):
                 ).stdout.splitlines()
             )
         began = time.time()
-        node = "tests/live/" + CASES[args.case].node
+        node = CASES[args.case].node
         result = server.pytest("case", [node, "-k", node.split("::")[1].split("[")[0]], environment)
         failures = collect_case(server, CASES[args.case], began, time.time(), before)
         if failures:
