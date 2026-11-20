@@ -1230,6 +1230,7 @@ bool g_storeStalled = false;
 bool g_spreadHeld = false;
 long g_spreadFloor = 0;
 long g_firstTick = 0;
+bool g_ticksSettled = false;
 
 // One run of a request: the symbol's measurement where it is not done, then the request's reads.
 class HistoryRun
@@ -1831,12 +1832,11 @@ bool StoreFirst(const string symbol, long &storeFirst)
            && storeFirst > 0;
 }
 
-// Whether the frame is built: capped, or holding the period of the store's first row. A frame's
-// cache can stop short of the store it was built from, and is then built again.
+// The bar-store date can precede its first minute with quotes.
 bool FrameBuilt(const int bars, const long maxbars, const bool known, const long frameFirst,
-                const long storeFirst)
+                const long buildFirst)
 {
-    return bars >= maxbars || (bars > 0 && known && frameFirst <= storeFirst);
+    return bars >= maxbars || (bars > 0 && known && frameFirst <= buildFirst);
 }
 
 // The blocking read of the frame's window before any history, which builds the frame from the
@@ -1855,29 +1855,28 @@ void BuildRead(const HistoryRequest *r, const int timeframe, const int period, c
     ReadHub();
 }
 
-// The bound's reason for a frame not yet built, naming its first date, the store's and the build
-// reads.
+// The bound's reason for a frame not yet built, naming its first date, target and build reads.
 string FrameLate(const HistoryRequest *r, const string name, const long frameFirst,
-                 const long storeFirst, const int reads)
+                 const long buildFirst, const int reads)
 {
     return StringFormat("%s %s: the frame is not built within %d s: the frame stops at broker "
-                        "%I64d, the store reaches broker %I64d, after %d build reads", r.symbol,
-                        name, HUB_HISTORY_DEADLINE_S, frameFirst, storeFirst, reads);
+                        "%I64d, the frame must reach broker %I64d, after %d build reads", r.symbol,
+                        name, HUB_HISTORY_DEADLINE_S, frameFirst, buildFirst, reads);
 }
 
 // Whether the request goes on while a frame is built; its bound passing here stops it with the
 // frame's facts, which its syncing answer names.
 bool KeepBuilding(const HistoryRequest *r, HistoryRun &run, const string name,
-                  const long frameFirst, const long storeFirst, const int reads)
+                  const long frameFirst, const long buildFirst, const int reads)
 {
     const bool was = run.Going();
-    const bool going = KeepWaiting(r, run, FrameLate(r, name, frameFirst, storeFirst, reads));
+    const bool going = KeepWaiting(r, run, FrameLate(r, name, frameFirst, buildFirst, reads));
     if (was && !going && run.error == ERR_HISTORY_TIMEOUT)
         run.told = run.why;
     return going;
 }
 
-// The frame's bar count once it is built, a frame short of the store built by a read before any
+// The frame's bar count once it is built, a frame short of its target built by a read before any
 // history and polled; its first date standing still 30 turns is read again, and three build reads
 // without a movement fail the run. Every build read and the return wait on the request's bound.
 // 0, the run going, for a frame a stalled store leaves unbuilt after its polls.
@@ -1889,12 +1888,15 @@ int BuiltBars(const HistoryRequest *r, HistoryRun &run, const int timeframe, con
                                         "%d s", r.symbol, HUB_HISTORY_DEADLINE_S);
     while (!StoreFirst(r.symbol, storeFirst) && KeepWaiting(r, run, unknown))
         Pause();
+    long buildFirst = storeFirst;
+    if (g_firstTick != 0)
+        buildFirst = g_firstTick - g_firstTick % MINUTE_SECONDS;
     int bars = Bars(r.symbol, (ENUM_TIMEFRAMES)timeframe);
     long frameFirst = 0;
     bool known = FirstDate(r.symbol, timeframe, frameFirst);
     int reads = 0;
-    if (run.Going() && !FrameBuilt(bars, maxbars, known, frameFirst, storeFirst)
-        && KeepBuilding(r, run, name, frameFirst, storeFirst, reads))
+    if (run.Going() && !FrameBuilt(bars, maxbars, known, frameFirst, buildFirst)
+        && KeepBuilding(r, run, name, frameFirst, buildFirst, reads))
     {
         BuildRead(r, timeframe, period, name);
         // The frame's first date as last read, consecutive turns it stood still since the last
@@ -1907,15 +1909,15 @@ int BuiltBars(const HistoryRequest *r, HistoryRun &run, const int timeframe, con
         int polls = 0;
         bool built = false;
         while (!built && !(bars == 0 && g_storeStalled && polls >= STALLED_FRAME_POLLS)
-               && KeepBuilding(r, run, name, frameFirst, storeFirst, reads))
+               && KeepBuilding(r, run, name, frameFirst, buildFirst, reads))
         {
             Pause();
             polls++;
             bars = Bars(r.symbol, (ENUM_TIMEFRAMES)timeframe);
             known = FirstDate(r.symbol, timeframe, frameFirst);
-            built = FrameBuilt(bars, maxbars, known, frameFirst, storeFirst);
+            built = FrameBuilt(bars, maxbars, known, frameFirst, buildFirst);
             // A pause can cross the bound, which answers syncing before any verdict or read.
-            if (!built && KeepBuilding(r, run, name, frameFirst, storeFirst, reads))
+            if (!built && KeepBuilding(r, run, name, frameFirst, buildFirst, reads))
             {
                 // A turn whose first date is not yet known counts nothing.
                 if (known && watching && frameFirst != watched)
@@ -1935,9 +1937,9 @@ int BuiltBars(const HistoryRequest *r, HistoryRun &run, const int timeframe, con
                 if (still == STORE_STILL_TURNS && idleReads == STORE_DEEP_READS)
                 {
                     run.Stop(RUN_FAILED, StringFormat("%s %s: the frame stops at broker %I64d, "
-                                                      "the store reaches broker %I64d, after %d "
+                                                      "the frame must reach broker %I64d, after %d "
                                                       "build reads", r.symbol, name, frameFirst,
-                                                      storeFirst, reads),
+                                                      buildFirst, reads),
                              0);
                 }
                 else if (still == STORE_STILL_TURNS)
@@ -1952,7 +1954,7 @@ int BuiltBars(const HistoryRequest *r, HistoryRun &run, const int timeframe, con
     }
     // A frame built while a wait crossed the bound answers syncing like one still short.
     if (run.Going())
-        KeepBuilding(r, run, name, frameFirst, storeFirst, reads);
+        KeepBuilding(r, run, name, frameFirst, buildFirst, reads);
     return bars;
 }
 
@@ -2211,44 +2213,44 @@ ENUM_WALK_END WalkSpreadAfresh(const HistoryRequest *r, HistoryRun &run, Walk &w
 // synced, and the spread floor; both absent, the ticks are empty history.
 void MeasureTicks(const HistoryRequest *r, HistoryRun &run)
 {
-    MqlTick first[];
-    long firstTick = 0;
     long spreadFloor = 0;
-    bool ticked = false;
-    bool spread = false;
-    if (SettleTicks(r, run, READ_FIRST_TICK, 1, 1, first))
-    {
-        ticked = ArraySize(first) > 0;
-        if (ticked)
-            firstTick = first[0].time_msc / 1000;
-        spread = SpreadFloor(r, run, spreadFloor);
-    }
+    const bool ticked = g_firstTick != 0;
+    const bool spread = SpreadFloor(r, run, spreadFloor);
     if (run.Going())
     {
         long quote = 0;
         if (ticked && spread)
-            quote = Earliest(firstTick, spreadFloor);
+            quote = Earliest(g_firstTick, spreadFloor);
         else if (ticked)
-            quote = firstTick;
+            quote = g_firstTick;
         else if (spread)
             quote = spreadFloor;
         KeepFloor(HUB_TICK_TIMEFRAME, quote, !ticked && !spread, false);
         g_spreadHeld = spread;
         g_spreadFloor = spreadFloor;
-        g_firstTick = firstTick;
         g_measured = true;
         PrintFormat("ticks: %s ticks: first tick broker %I64d, spread floor broker %I64d, quote "
-                    "floor broker %I64d", r.symbol, firstTick, spreadFloor, quote);
+                    "floor broker %I64d", r.symbol, g_firstTick, spreadFloor, quote);
     }
 }
 
 // Brings the terminal to the symbol's full picture before its first answer, each part once: the
-// store settled, every frame's floor, the whole tick history and the quote floor; measured, it
+// store and ticks settled, every frame's floor and the quote floor; measured, it
 // measures again only the capped frames, whose oldest bars are trimmed as new ones form.
 void MeasureSymbol(const HistoryRequest *r, HistoryRun &run)
 {
     if (!g_storeSettled)
         AwaitStore(r, run);
+    if (run.Going() && !g_ticksSettled)
+    {
+        MqlTick first[];
+        if (SettleTicks(r, run, READ_FIRST_TICK, 1, 1, first))
+        {
+            if (ArraySize(first) > 0)
+                g_firstTick = first[0].time_msc / 1000;
+            g_ticksSettled = true;
+        }
+    }
     for (int s = 0; s < ArraySize(HUB_SERIES) && run.Going(); s++)
     {
         string name = "";
