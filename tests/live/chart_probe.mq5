@@ -8,12 +8,12 @@ input uint SampleMilliseconds = 10;
 enum ProbeEvent
 {
     START, CHART_ADDED, CHART_GONE, WATCH_SELECTED, WATCH_GONE, WATCH_HELD,
-    CONNECTED, DISCONNECTED, ACK, FAILED, TRADE_OPEN, TRADE_CLOSED
+    CONNECTED, DISCONNECTED, ACK, FAILED, TRADE_OPEN, TRADE_CLOSED, FIRST_TICK, STORE_FIRST, FRAME_FIRST
 };
 enum ProbeCommand
 {
     OPEN_STRAY = 1, CLOSE_SYMBOL = 2, SELECT_SYMBOL = 3, FIND_PUBLISHER = 4,
-    CREATE_TICKS = 5, BURST_TICKS = 6, TRADE_SESSION = 7, LOG_BOUNDARY = 8
+    CREATE_TICKS = 5, BURST_TICKS = 6, TRADE_SESSION = 7, LOG_BOUNDARY = 8, FIRST_TICK_READ = 9
 };
 struct ChartState { long id; string symbol; };
 struct WatchState { string symbol; bool visible; int positions; int orders; };
@@ -25,10 +25,11 @@ WatchState previousWatch[];
 
 void Record(const ProbeEvent event, const string symbol = "", const long chart = 0,
             const bool selected = false, const bool visible = false,
-            const int positions = 0, const int orders = 0, const string token = "")
+            const int positions = 0, const int orders = 0, const string token = "",
+            const long value = 0, const int lastError = 0)
 {
     if (FileWrite(output, GetMicrosecondCount(), EnumToString(event), symbol, chart,
-                  (int)selected, (int)visible, positions, orders, token) == 0)
+                  (int)selected, (int)visible, positions, orders, token, value, lastError) == 0)
     {
         PrintFormat("chart probe: FileWrite failed: %d", GetLastError());
         failed = true;
@@ -148,6 +149,7 @@ void Commands()
     const string token = FileReadString(handle);
     const int operation = (int)StringToInteger(FileReadString(handle));
     const string symbol = FileReadString(handle);
+    const ulong fromMsc = (ulong)StringToInteger(FileReadString(handle));
     FileClose(handle);
     if (!FileDelete(CommandsFile, FILE_COMMON))
     {
@@ -239,6 +241,21 @@ void Commands()
             Record(open ? TRADE_OPEN : TRADE_CLOSED,
                    symbol, 0, false, false, 0, 0, token);
     }
+    else if (operation == FIRST_TICK_READ)
+    {
+        MqlTick ticks[];
+        ResetLastError();
+        const int copied = CopyTicks(symbol, ticks, (uint)COPY_TICKS_ALL, fromMsc, 1);
+        const int error = GetLastError();
+        Record(FIRST_TICK, symbol, 0, false, false, 0, 0, token,
+               copied > 0 ? ticks[0].time_msc : 0, error);
+        long store = 0;
+        long frame = 0;
+        SeriesInfoInteger(symbol, PERIOD_M1, SERIES_TERMINAL_FIRSTDATE, store);
+        SeriesInfoInteger(symbol, PERIOD_M1, SERIES_FIRSTDATE, frame);
+        Record(STORE_FIRST, symbol, 0, false, false, 0, 0, token, store);
+        Record(FRAME_FIRST, symbol, 0, false, false, 0, 0, token, frame);
+    }
     else if (operation == LOG_BOUNDARY)
         PrintFormat("chart probe: log boundary %s", token);
     else
@@ -266,7 +283,7 @@ void OnStart()
         return;
     }
     FileWrite(output, "microseconds", "event", "symbol", "chart", "selected", "visible",
-              "positions", "orders", "token");
+              "positions", "orders", "token", "value", "last_error");
     Record(START);
     bool connected = (bool)TerminalInfoInteger(TERMINAL_CONNECTED);
     Record(connected ? CONNECTED : DISCONNECTED);

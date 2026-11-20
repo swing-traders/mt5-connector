@@ -129,6 +129,9 @@ class ProbeEvent(StrEnum):
     FAILED = "FAILED"
     TRADE_OPEN = "TRADE_OPEN"
     TRADE_CLOSED = "TRADE_CLOSED"
+    FIRST_TICK = "FIRST_TICK"
+    STORE_FIRST = "STORE_FIRST"
+    FRAME_FIRST = "FRAME_FIRST"
 
 
 class ProbeCommand(IntEnum):
@@ -140,6 +143,7 @@ class ProbeCommand(IntEnum):
     BURST_TICKS = 6
     TRADE_SESSION = 7
     LOG_BOUNDARY = 8
+    FIRST_TICK_READ = 9
 
 
 @dataclass(frozen=True)
@@ -153,6 +157,8 @@ class Observation:
     positions: int
     orders: int
     token: str
+    value: int = 0
+    last_error: int = 0
 
 
 class Throwaway:
@@ -216,6 +222,8 @@ class Throwaway:
                 int(row["positions"]),
                 int(row["orders"]),
                 row["token"],
+                int(row["value"]),
+                int(row["last_error"]),
             )
             for row in rows
         ]
@@ -223,7 +231,7 @@ class Throwaway:
         assert not any(row.event is ProbeEvent.FAILED for row in result), "terminal probe failed"
         return result
 
-    async def command(self, operation, symbol):
+    async def command(self, operation, symbol, *, from_msc=0):
         token = str(time.monotonic_ns())
         await self.run(
             "exec",
@@ -234,15 +242,29 @@ class Throwaway:
             "import pathlib,sys; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.next'); "
             "t.write_text(sys.stdin.read(),encoding='utf-8'); t.replace(p)",
             self.control_file,
-            input_text=f"{token}\t{operation.value}\t{symbol}\n",
+            input_text=f"{token}\t{operation.value}\t{symbol}\t{from_msc}\n",
         )
         rows = await until(
             self.observations,
             lambda rows: any(row.event is ProbeEvent.ACK and row.token == token for row in rows),
-            5,
+            60 if operation is ProbeCommand.FIRST_TICK_READ else 5,
             "terminal probe command acknowledgement",
         )
         return next(row for row in rows if row.event is ProbeEvent.ACK and row.token == token)
+
+    async def first_tick(self, symbol, *, from_msc):
+        acknowledged = await self.command(ProbeCommand.FIRST_TICK_READ, symbol, from_msc=from_msc)
+        rows = [row for row in await self.observations() if row.token == acknowledged.token]
+        tick = next(row for row in rows if row.event is ProbeEvent.FIRST_TICK)
+        store = next(row for row in rows if row.event is ProbeEvent.STORE_FIRST)
+        frame = next(row for row in rows if row.event is ProbeEvent.FRAME_FIRST)
+        return {
+            "from_msc": from_msc,
+            "first_tick_msc": tick.value,
+            "store_first": store.value,
+            "frame_first": frame.value,
+            "last_error": tick.last_error,
+        }
 
     async def trade_session_open(self, symbol):
         acknowledged = await self.command(ProbeCommand.TRADE_SESSION, symbol)
