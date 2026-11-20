@@ -173,6 +173,8 @@ The hub tracks a storeless symbol's first download from its first routed history
 
 The first result records `synced_through`. Every month that ended before it is kept as server data, including a file listed later; only months touched since are re-synced. A first `ranges` with no real tick records nothing and keeps its zero edge. A server-synced `ranges` with a real first tick whose store is not listed yet answers `syncing` naming its creation. A store already present at hub startup has no first-download evidence and is re-synced in full once.
 
+A tick store appears with its first `.tkc` file; an empty symbol directory is not a store. A changed month listing is examined again even within the same scheduled day and without a first-download record.
+
 A running re-sync owns its months until it ends; months becoming due meanwhile start a new re-sync immediately afterwards.
 
 `ranges.first_tick` is the first real tick's true-UTC second, zero where none exists. `claimable_through` is an exclusive UTC-day edge: ended days wholly before that tick era are claimable, and a day in the era is claimable only when every broker month containing it was verified after the broker day containing its last instant ended. Claims form a prefix, so an unverified month holds back its days and every later day. A UTC day crossing a broker month boundary needs both months verified. A symbol with no tick store answers zero. Ordinary history reads use the terminal's available rows and delete nothing; consumers claiming finalized days use this edge and refuse a nonempty `resync_failure`.
