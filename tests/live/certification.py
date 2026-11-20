@@ -20,6 +20,13 @@ from urllib.request import urlopen
 from mt5connector.wire import calls
 from mt5connector.wire.push_wire import ChartRole
 
+SYNCED_S = 2 * calls.HISTORY_BUSY_S
+
+
+async def synced(session, call, **arguments):
+    """A cold read's answer, honoring deferrals within two history bounds."""
+    return await asyncio.wait_for(session.deferring(call, **arguments), SYNCED_S)
+
 
 async def health(url):
     parts = urlsplit(url)
@@ -68,8 +75,7 @@ async def observed_pending(url, coroutines):
 
 
 async def publisher_ready(session, symbol):
-    # Each attempt = READ_DEADLINE_S + advertised retry_after_s; cold opens have no total deadline.
-    return await session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+    return await synced(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
 
 
 def container_log_time(line):

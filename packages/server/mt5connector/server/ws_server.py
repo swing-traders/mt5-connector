@@ -61,6 +61,7 @@ from mt5connector.server.wire.push_wire import (
     HEALTH_PATH,
     PING_INTERVAL_S,
     PING_TIMEOUT_INTERVALS,
+    PUBLISHER_PONG_TIMEOUT_S,
     ChartRole,
     ChartState,
     Stream,
@@ -999,6 +1000,9 @@ class Hub:
             sent = time.monotonic()
             while not pong.done():
                 deadline = sent + PING_INTERVAL_S * PING_TIMEOUT_INTERVALS
+                ea = self._eas.get(ws)
+                if ea is not None and ea.chart_role is ChartRole.PUBLISHER:
+                    deadline = max(deadline, sent + PUBLISHER_PONG_TIMEOUT_S)
                 busy_until = self._requests.busy_until(ws)
                 if busy_until is not None:
                     deadline = max(deadline, busy_until)
