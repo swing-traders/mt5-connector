@@ -164,6 +164,7 @@ long g_unallocatedThisRound[];
 // Last observed chart symbols, updated by opens and completed teardowns between cursor rounds.
 long g_knownCharts[];
 string g_knownSymbols[];
+long g_strayCharts[];
 
 // The publisher's outcome log, a ring: g_outcomeNext is the slot the next transaction takes.
 Outcome g_outcomes[OUTCOME_RING];
@@ -3372,28 +3373,6 @@ void CountHoldings(const string symbol, int &positions, int &orders)
             orders++;
 }
 
-// The chart of the symbol whose comment marks the role, its EA running or gone, other than one the
-// spawner closed; -1 when none.
-long MarkedChart(const ENUM_CHART_ROLE role, const string symbol)
-{
-    long chart = ChartFirst();
-    while (chart != -1)
-    {
-        if (!IsClosing(chart) && ChartSymbol(chart) == symbol
-            && ChartGetString(chart, CHART_COMMENT) == Marker(role))
-            return chart;
-        chart = ChartNext(chart);
-    }
-    return -1;
-}
-
-bool RunsThisEa(const long chart)
-{
-    string expert;
-    return ChartGetString(chart, CHART_EXPERT_NAME, expert)
-           && expert == MQLInfoString(MQL_PROGRAM_NAME);
-}
-
 // The index of the chart the spawner opened for the role and symbol, or -1.
 int OpenedIndex(const ENUM_CHART_ROLE role, const string symbol)
 {
@@ -3419,6 +3398,10 @@ void RememberKnownChart(const long chart, const string symbol)
 
 void ForgetKnownChart(const long chart)
 {
+    ForgetOpened(chart);
+    for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
+        if (g_strayCharts[i] == chart)
+            ArrayRemove(g_strayCharts, i, 1);
     for (int i = ArraySize(g_knownCharts) - 1; i >= 0; i--)
     {
         if (g_knownCharts[i] == chart)
@@ -3549,11 +3532,49 @@ bool OpenedChart(const long chart)
     return false;
 }
 
-// Whether the connector holds the chart: the spawner's own, one it opened for the hub and has not
-// closed, or one running the EA, whose idleness the hub judges.
+// Ownership is recorded at template submission or by the cursor's marker identification.
 bool Allocated(const long chart)
 {
-    return chart == ChartID() || OpenedChart(chart) || RunsThisEa(chart);
+    return chart == ChartID() || OpenedChart(chart);
+}
+
+bool KnownStray(const long chart)
+{
+    for (int i = 0; i < ArraySize(g_strayCharts); i++)
+        if (g_strayCharts[i] == chart)
+            return true;
+    return false;
+}
+
+bool NeedsIdentification(const string symbol)
+{
+    for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
+        if (!IsClosing(chart) && !Swept(chart) && ChartSymbol(chart) == symbol
+            && !Allocated(chart) && !KnownStray(chart))
+            return true;
+    return false;
+}
+
+void IdentifyChart(const long chart, const string symbol)
+{
+    string marker;
+    ResetLastError();
+    if (!ChartGetString(chart, CHART_COMMENT, marker))
+    {
+        PrintFormat("ticks: cannot identify chart %I64d of '%s': %d",
+                    chart, symbol, GetLastError());
+        return;
+    }
+    ENUM_CHART_ROLE roles[] = {ROLE_SPAWNER, ROLE_ACCOUNT, ROLE_PUBLISHER, ROLE_HISTORY};
+    for (int i = 0; i < ArraySize(roles); i++)
+    {
+        if (marker == Marker(roles[i]))
+        {
+            RememberOpened(chart, roles[i], symbol);
+            return;
+        }
+    }
+    Push(g_strayCharts, chart);
 }
 
 bool Seen(const long chart)
@@ -3612,15 +3633,11 @@ void CloseUnallocated(const long chart, const string symbol)
 {
     g_chartCloseUsed = true;
     Push(g_sweptCharts, chart);
-    // Read ahead of the close: a synchronous chart call on a chart being torn down blocks the EA.
-    string expert;
-    ChartGetString(chart, CHART_EXPERT_NAME, expert);
-    const ENUM_TIMEFRAMES period = ChartPeriod(chart);
     if (ChartClose(chart))
     {
         RememberClosing(chart, symbol);
-        PrintFormat("ticks: closed chart %I64d of '%s' %s, which the connector has not allocated "
-                    "(expert '%s')", chart, symbol, EnumToString(period), expert);
+        PrintFormat("ticks: closed chart %I64d of '%s', which the connector has not allocated",
+                    chart, symbol);
     }
     else
     {
@@ -3722,7 +3739,9 @@ void Sweep()
                 const string symbol = ChartSymbol(chart);
                 if (symbol != "")
                     RememberKnownChart(chart, symbol);
-                if (symbol != "" && !Allocated(chart))
+                if (symbol != "" && !Allocated(chart) && !KnownStray(chart))
+                    IdentifyChart(chart, symbol);
+                if (symbol != "" && KnownStray(chart))
                 {
                     Push(g_unallocatedThisRound, chart);
                     if (Seen(chart) && !g_chartCloseUsed)
@@ -3761,29 +3780,9 @@ string TemplateOf(const ENUM_CHART_ROLE role)
 void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
 {
     ForgetClosedCharts();
-    const long marked = MarkedChart(role, symbol);
     ENUM_CHART_OPEN_CALL failing = OPEN_CALL_NONE;
     int error = 0;
-    if (marked >= 0 && RunsThisEa(marked))
-    {
-        PrintFormat("ticks: the %s chart of '%s' already runs", ChartRoleName(role), symbol);
-    }
-    else if (marked >= 0)
-    {
-        ResetLastError();
-        if (ChartApplyTemplate(marked, TemplateOf(role)))
-        {
-            RememberOpened(marked, role, symbol);
-            PrintFormat("ticks: the %s chart of '%s' takes its template again", ChartRoleName(role),
-                        symbol);
-        }
-        else
-        {
-            failing = OPEN_CALL_TEMPLATE;
-            error = GetLastError();
-        }
-    }
-    else if (OpenedIndex(role, symbol) >= 0)
+    if (OpenedIndex(role, symbol) >= 0)
     {
         PrintFormat("ticks: the %s chart of '%s' is loading its EA", ChartRoleName(role), symbol);
     }
@@ -3859,9 +3858,8 @@ void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
     int positions = 0;
     int orders = 0;
     CountHoldings(symbol, positions, orders);
-    // The chart the spawner opened for the role and symbol, or one that predates it.
-    long chart = MarkedChart(role, symbol);
     const int opened = OpenedIndex(role, symbol);
+    long chart = -1;
     if (opened >= 0)
         chart = g_openedCharts[opened];
     if (role == ROLE_PUBLISHER && (positions > 0 || orders > 0))
@@ -3987,7 +3985,7 @@ bool PrepareOpen(const string symbol)
         return false;
     for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
     {
-        if (!IsClosing(chart) && !Swept(chart) && ChartSymbol(chart) == symbol && !Allocated(chart))
+        if (!IsClosing(chart) && !Swept(chart) && ChartSymbol(chart) == symbol && KnownStray(chart))
         {
             if (!g_chartCloseUsed)
                 CloseUnallocated(chart, symbol);
@@ -4012,10 +4010,14 @@ void ServeChartFrame()
                          && g_chartFrameSymbols[j] == g_chartFrameSymbols[i];
         const ulong openedAt = GetTickCount64();
         if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && !priorClose
-            && PrepareOpen(g_chartFrameSymbols[i]))
+            && !HasClosingChart(g_chartFrameSymbols[i])
+            && !NeedsIdentification(g_chartFrameSymbols[i]))
         {
-            OpenChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
-            ForgetChartFrame(i);
+            if (PrepareOpen(g_chartFrameSymbols[i]))
+            {
+                OpenChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
+                ForgetChartFrame(i);
+            }
             ObserveStep(PASS_OPEN, openedAt);
             break;
         }
@@ -4029,7 +4031,8 @@ void ServeChartFrame()
         {
             if (g_chartFrameKinds[i] == HUB_FRAME_CLOSE_CHART)
             {
-                if (!HasClosingChart(g_chartFrameSymbols[i]))
+                if (!HasClosingChart(g_chartFrameSymbols[i])
+                    && !NeedsIdentification(g_chartFrameSymbols[i]))
                 {
                     CloseChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
                     ForgetChartFrame(i);
