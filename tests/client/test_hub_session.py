@@ -4,7 +4,7 @@ under their correlation ids, their typed errors, its deadlines, and what a recon
 import asyncio
 import gc
 import inspect
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -211,6 +211,58 @@ class HeldSocket:
         if self.hold(frame) and not self.holding.is_set():
             self.holding.set()
             await self.released.wait()
+
+
+async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect(monkeypatch):
+    class DroppedSocket(HeldSocket):
+        def __init__(self):
+            super().__init__(lambda frame: False)
+            self.active = True
+
+        def is_active(self):
+            return self.active
+
+        async def disconnect(self):
+            self.active = False
+
+    socket = DroppedSocket()
+    client = MagicMock()
+    client.connect = AsyncMock(return_value=socket)
+    monkeypatch.setattr(hub_module, "WebSocketClient", client)
+    monkeypatch.setattr(hub_module, "PING_INTERVAL_S", 1)
+    owner = Owner()
+    hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
+    await hub_session.connect()
+    reads = [
+        asyncio.create_task(hub_session.ranges(symbol=symbol)) for symbol in ("EURUSD", "GBPUSD")
+    ]
+    try:
+        await eventually(
+            lambda: len([frame for frame in socket.sent if isinstance(frame, binary.Request)]) == 2
+        )
+        timers = [flight.timer for flight in hub_session._in_flight.values()]
+        socket.active = False
+        for read in reads:
+            with pytest.raises(ResponseLost, match="connection dropped"):
+                await asyncio.wait_for(asyncio.shield(read), 1.5)
+        assert hub_session._in_flight == {}
+        assert all(timer.cancelled() for timer in timers)
+        assert owner.reconnects == 0
+        sent = list(socket.sent)
+        with pytest.raises(errors.NotSent):
+            await asyncio.wait_for(
+                hub_session.order_send(
+                    request={"action": mirror.TRADE_ACTION_DEAL, "symbol": "EURUSD"}
+                ),
+                0.05,
+            )
+        assert socket.sent == sent
+    finally:
+        for read in reads:
+            if not read.done():
+                read.cancel()
+        await asyncio.gather(*reads, return_exceptions=True)
+        await hub_session.disconnect()
 
 
 def held_by_the_hub(frames) -> set:
