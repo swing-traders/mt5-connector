@@ -159,6 +159,7 @@ class Observation:
     token: str
     value: int = 0
     last_error: int = 0
+    chart_count: int = 0
 
 
 class Throwaway:
@@ -224,11 +225,13 @@ class Throwaway:
                 row["token"],
                 int(row["value"]),
                 int(row["last_error"]),
+                int(row["chart_count"]),
             )
             for row in rows
         ]
         assert result and result[0].event is ProbeEvent.START, "terminal probe is not running"
-        assert not any(row.event is ProbeEvent.FAILED for row in result), "terminal probe failed"
+        failures = [row for row in result if row.event is ProbeEvent.FAILED]
+        assert not failures, f"terminal probe failed: {failures}"
         return result
 
     async def command(self, operation, symbol, *, from_msc=0):

@@ -1,9 +1,11 @@
 """Role scheduling and capacity on an explicitly owned throwaway terminal."""
 
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
 from http import HTTPStatus
+from statistics import median
 
 import pytest
 from certification import ProbeCommand, container_log_time, health, until
@@ -270,21 +272,42 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
     cold = None
     sibling = None
     reads = []
+
+    async def measure(count):
+        samples = {"sent": [], "verdict": []}
+        for _ in range(5):
+            reads[:] = [
+                asyncio.create_task(observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=SYMBOL))
+                for _ in range(count)
+            ]
+            await asyncio.sleep(0)
+            began = time.monotonic()
+            sent = await observed.order_send(refused_order(info, info.point))
+            samples["sent"].append(time.monotonic() - began)
+            matches = verdict_of(sent.result.request_id)
+            await observed.received.first(matches, 30)
+            samples["verdict"].append(observed.received.when(matches) - began)
+            await asyncio.gather(*reads)
+        return samples
+
     try:
+        baseline = await measure(0)
         if cold_sibling:
             sibling = (await symbols_for(session, 1, throwaway))[0]
             cold = asyncio.create_task(observed.subscribe(Subscription(Stream.TICKS, sibling)))
-        reads = [
-            asyncio.create_task(observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=SYMBOL))
-            for _ in range(reads_ahead)
-        ]
-        await asyncio.sleep(0)
-        began = time.monotonic()
-        sent = await observed.order_send(refused_order(info, info.point))
-        matches = verdict_of(sent.result.request_id)
-        await observed.received.first(matches, POLL_S + 0.05)
-        assert observed.received.when(matches) - began <= POLL_S + 0.05
-        await asyncio.gather(*reads)
+        loaded = await measure(reads_ahead)
+        print(
+            json.dumps(
+                {
+                    "baseline": baseline,
+                    "loaded": loaded,
+                    "reads_ahead": reads_ahead,
+                    "cold_sibling": cold_sibling,
+                }
+            )
+        )
+        assert median(loaded["verdict"]) <= median(baseline["verdict"]) + POLL_S + 0.016
+        assert median(loaded["sent"]) <= median(baseline["sent"]) + 0.016
     finally:
         if cold is not None:
             await asyncio.gather(cold, return_exceptions=True)

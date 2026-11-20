@@ -114,7 +114,15 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
         assert busy.bound_s == CALL_BUSY_S
         assert not pending.done(), "the fresh call returned before the pause could exercise it"
         busy_at = observed.received.when(lambda frame: frame is busy)
-        await throwaway.run("exec", throwaway.container, "pkill", "-STOP", "-x", "terminal64.exe")
+        await throwaway.run(
+            "exec",
+            throwaway.container,
+            "/bin/sh",
+            "-ec",
+            "found=0; for p in /proc/[0-9]*; do "
+            'if grep -q terminal64 "$p/comm" 2>/dev/null; then '
+            'kill -STOP "${p#/proc/}"; found=1; fi; done; test "$found" = 1',
+        )
         stopped = True
         paused_at = time.monotonic()
         assert not pending.done(), "the cold call completed before the terminal was paused"
@@ -150,7 +158,13 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
     finally:
         if stopped:
             await throwaway.run(
-                "exec", throwaway.container, "pkill", "-CONT", "-x", "terminal64.exe"
+                "exec",
+                throwaway.container,
+                "/bin/sh",
+                "-ec",
+                "found=0; for p in /proc/[0-9]*; do "
+                'if grep -q terminal64 "$p/comm" 2>/dev/null; then '
+                'kill -CONT "${p#/proc/}"; found=1; fi; done; test "$found" = 1',
             )
         if not pending.done():
             pending.cancel()
