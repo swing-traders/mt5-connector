@@ -14,7 +14,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 import tickgen_oracle as oracle
+from certification import SYNCED_S as SYNCED_S
 from certification import health, observed_pending
+from certification import synced as synced
 from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
 from mt5connector.client.config import MT5Config
@@ -34,9 +36,6 @@ pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is n
 Call = calls.Call
 # How long a call may stay deferred while the clock verifies or a chart opens.
 ANSWERED_S = 120
-# How long a history request may stay deferred while its history EA measures the symbol and reads:
-# two history bounds.
-SYNCED_S = 2 * calls.HISTORY_BUSY_S
 # The magic every order of this tier carries, by which a resting one is found and removed.
 MAGIC = 7_114_001
 DAY_S = 86_400
@@ -151,11 +150,6 @@ async def connected(owner: Owner, url: str = HUB_URL) -> HubSession:
 async def ask(session: HubSession, call: Call, **arguments) -> Answered:
     """A call's answer, asked again on each deferring answer, within ANSWERED_S."""
     return await asyncio.wait_for(session.deferring(call, **arguments), ANSWERED_S)
-
-
-async def synced(session: HubSession, call: Call, **arguments) -> Answered:
-    """A history read's answer, asked again on each deferring answer, within SYNCED_S."""
-    return await asyncio.wait_for(session.deferring(call, **arguments), SYNCED_S)
 
 
 async def m1_bars(session: HubSession, start: int, end: int) -> np.ndarray:

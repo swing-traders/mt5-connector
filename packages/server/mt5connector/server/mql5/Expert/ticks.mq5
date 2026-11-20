@@ -3320,10 +3320,7 @@ void StartCursor()
     else
         g_tickCursorMsc = (long)TimeTradeServer() * 1000;
     g_tickCursorCount = 0;
-    g_tickCursorState = CountCursor(g_tickCursorMsc, g_tickCursorCount);
-    if (g_tickCursorState == CURSOR_COUNT_PENDING)
-        PrintFormat("ticks: '%s' count pending at %I64d: error %d; publication paused", _Symbol,
-                    g_tickCursorMsc, GetLastError());
+    g_tickCursorState = CURSOR_COUNT_PENDING;
 }
 
 // Take the hub's wanted streams for the symbol: start the tick cursor when its ticks become wanted,

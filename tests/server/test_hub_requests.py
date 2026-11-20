@@ -520,6 +520,7 @@ async def test_a_busy_holds_a_read_past_its_deadline_and_its_answer_within_the_b
 
 async def test_an_ea_whose_pongs_stop_is_dropped_and_its_requests_answered_ea_gone(monkeypatch):
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(ws_server, "PUBLISHER_PONG_TIMEOUT_S", 0.06)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -533,8 +534,22 @@ async def test_an_ea_whose_pongs_stop_is_dropped_and_its_requests_answered_ea_go
     await _end(peers, tasks)
 
 
+async def test_a_cold_publishers_pong_allowance_outlasts_the_ordinary_peer_timeout(monkeypatch):
+    monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(ws_server, "PUBLISHER_PONG_TIMEOUT_S", 0.12, raising=False)
+    hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
+    try:
+        await asyncio.sleep(0.09)
+        assert eurusd.closed is None
+        await eventually(lambda: eurusd.closed is not None)
+        assert _answers(peers[-1]) == [(9, ErrorKind.EA_GONE)]
+    finally:
+        await _end(peers, tasks)
+
+
 async def test_a_busy_holds_off_the_keepalive_until_its_bound_and_margin_pass(monkeypatch):
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(ws_server, "PUBLISHER_PONG_TIMEOUT_S", 0.06)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
     loop = asyncio.get_running_loop()
