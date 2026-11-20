@@ -5,6 +5,8 @@ import os
 
 import pytest
 from certification import ProbeCommand, until
+from test_hub_certification import live as live
+from test_hub_certification import throwaway as throwaway
 from test_hub_live import synced
 
 from mt5connector.client.errors import EaError

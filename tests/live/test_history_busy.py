@@ -120,7 +120,7 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
             "/bin/sh",
             "-ec",
             "found=0; for p in /proc/[0-9]*; do "
-            'if grep -q terminal64 "$p/comm" 2>/dev/null; then '
+            'if head -z -n 1 "$p/cmdline" 2>/dev/null | grep -ziq "terminal64[.]exe$"; then '
             'kill -STOP "${p#/proc/}"; found=1; fi; done; test "$found" = 1',
         )
         stopped = True
@@ -163,7 +163,7 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
                 "/bin/sh",
                 "-ec",
                 "found=0; for p in /proc/[0-9]*; do "
-                'if grep -q terminal64 "$p/comm" 2>/dev/null; then '
+                'if head -z -n 1 "$p/cmdline" 2>/dev/null | grep -ziq "terminal64[.]exe$"; then '
                 'kill -CONT "${p#/proc/}"; found=1; fi; done; test "$found" = 1',
             )
         if not pending.done():

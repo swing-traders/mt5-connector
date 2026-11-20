@@ -174,7 +174,9 @@ class Throwaway:
         )
         self.idle_seconds = float(os.environ["MT5_CERT_IDLE_SECONDS"])
         self.resync_symbol = os.environ["MT5_CERT_RESYNC_SYMBOL"]
-        self.runtime = shutil.which("docker") or shutil.which("podman")
+        self.runtime = (
+            os.environ.get("MT5_CERT_RUNTIME") or shutil.which("docker") or shutil.which("podman")
+        )
         if self.runtime is None:
             raise RuntimeError("certification needs docker or podman")
         if not 0 < self.idle_seconds <= 10:

@@ -269,6 +269,7 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
         pytest.skip("venue-verdict scheduling requires the demo half")
     await subscribe(observed, [SYMBOL])
     info = (await ask(observed, calls.Call.SYMBOL_INFO, symbol=SYMBOL)).result
+    await observed.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
     cold = None
     sibling = None
     reads = []
@@ -315,6 +316,7 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
             task.cancel()
         await asyncio.gather(*reads, return_exceptions=True)
         await unsubscribe(observed, [SYMBOL, *([] if sibling is None else [sibling])])
+        await observed.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
 
 
 async def test_a_slow_pass_names_its_longest_step(live, throwaway):
