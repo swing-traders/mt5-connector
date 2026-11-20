@@ -154,3 +154,29 @@ async def test_a_closed_terminal_trade_session_is_a_normal_candidate_refusal():
     )
     assert await control.trade_session_open("SYMBOL") is False
     control.command.assert_awaited_once_with(ProbeCommand.TRADE_SESSION, "SYMBOL")
+
+
+async def test_first_tick_probe_keeps_native_time_and_error_facts(monkeypatch):
+    control = object.__new__(Throwaway)
+    control.container = "owned-test"
+    control.control_file = "/probe/commands.tsv"
+    control.probe_file = "/probe/rows.tsv"
+    monkeypatch.setattr("certification.time.monotonic_ns", lambda: 42)
+    rows = (
+        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken\tvalue\tlast_error\n"
+        "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\n"
+        "1\tFIRST_TICK\tTEST\t0\t0\t0\t0\t0\t42\t1700463480123\t4403\n"
+        "2\tSTORE_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700438400\t0\n"
+        "3\tFRAME_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700463480\t0\n"
+        "4\tACK\tTEST\t0\t0\t0\t0\t0\t42\t0\t0\n"
+    )
+    control.run = AsyncMock(return_value=rows)
+    facts = await control.first_tick("TEST", from_msc=1700438400000)
+    assert facts == {
+        "from_msc": 1700438400000,
+        "first_tick_msc": 1700463480123,
+        "store_first": 1700438400,
+        "frame_first": 1700463480,
+        "last_error": 4403,
+    }
+    assert control.run.call_args_list[0].kwargs["input_text"] == "42\t9\tTEST\t1700438400000\n"
