@@ -26,10 +26,10 @@ WatchState previousWatch[];
 void Record(const ProbeEvent event, const string symbol = "", const long chart = 0,
             const bool selected = false, const bool visible = false,
             const int positions = 0, const int orders = 0, const string token = "",
-            const long value = 0, const int lastError = 0)
+            const long value = 0, const int lastError = 0, const int chartCount = 0)
 {
     if (FileWrite(output, GetMicrosecondCount(), EnumToString(event), symbol, chart,
-                  (int)selected, (int)visible, positions, orders, token, value, lastError) == 0)
+                  (int)selected, (int)visible, positions, orders, token, value, lastError, chartCount) == 0)
     {
         PrintFormat("chart probe: FileWrite failed: %d", GetLastError());
         failed = true;
@@ -159,9 +159,15 @@ void Commands()
     }
     bool ok = true;
     long opened = 0;
+    int commandError = 0;
+    int commandChartCount = 0;
     if (operation == OPEN_STRAY)
     {
-        opened = ChartOpen(symbol, PERIOD_M1);
+        ResetLastError();
+        opened = ChartOpen(symbol, PERIOD_M2);
+        commandError = GetLastError();
+        for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
+            commandChartCount++;
         ok = opened != 0;
     }
     else if (operation == CLOSE_SYMBOL)
@@ -260,10 +266,12 @@ void Commands()
         PrintFormat("chart probe: log boundary %s", token);
     else
         ok = false;
-    if (ok) Record(ACK, symbol, opened, false, false, 0, 0, token);
+    if (ok) Record(ACK, symbol, opened, false, false, 0, 0, token,
+                   0, commandError, commandChartCount);
     else
     {
-        Record(FAILED, symbol, 0, false, false, 0, 0, token);
+        Record(FAILED, symbol, 0, false, false, 0, 0, token,
+               0, commandError, commandChartCount);
         failed = true;
     }
 }
@@ -283,7 +291,7 @@ void OnStart()
         return;
     }
     FileWrite(output, "microseconds", "event", "symbol", "chart", "selected", "visible",
-              "positions", "orders", "token", "value", "last_error");
+              "positions", "orders", "token", "value", "last_error", "chart_count");
     Record(START);
     bool connected = (bool)TerminalInfoInteger(TERMINAL_CONNECTED);
     Record(connected ? CONNECTED : DISCONNECTED);
