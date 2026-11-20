@@ -139,7 +139,7 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
         log = await throwaway.logs(since)
         endpoint = next(
             match.group(1)
-            for line in log.splitlines()
+            for line in reversed(log.splitlines())
             if (match := connected.search(line)) is not None
         )
 
