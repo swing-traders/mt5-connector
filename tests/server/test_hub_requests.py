@@ -855,9 +855,29 @@ def ranges_store(tmp_path):
 
 def assert_ranges_facts(ranges):
     assert ranges.first_tick == UTC_EPOCH + 30
-    # The first tick is July 15 09:00:30 UTC; no month in that era has been verified.
-    assert ranges.claimable_through == 1_752_537_600
+    # The fixture has no tick files, so no store has appeared yet.
+    assert ranges.claimable_through == 0
     assert ranges.resync_failure == ""
+
+
+@pytest.mark.parametrize("has_file", [False, True], ids=["empty-directory", "first-file"])
+def test_a_claimable_store_edge_appears_with_its_first_tick_file(ranges_store, has_file):
+    if has_file:
+        (ranges_store / "broker/ticks/EURUSD/202507.tkc").write_bytes(b"tick history")
+    resync = Resync(
+        CLOCK,
+        settings(history_store=ranges_store),
+        ready=lambda: False,
+        release=lambda symbol: True,
+        closed_at=lambda symbol: 0,
+        monotonic=lambda: 0,
+        request=lambda call, arguments: False,
+    )
+    edge = resync.claimable_through("EURUSD", UTC_EPOCH + 30, int(time.time()))
+    if has_file:
+        assert edge == 1_752_537_600
+    else:
+        assert edge == 0
 
 
 def test_the_ranges_answer_names_the_records_latest_failure(ranges_store):
