@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum, StrEnum
@@ -76,6 +77,16 @@ async def observed_pending(url, coroutines):
 
 async def publisher_ready(session, symbol):
     return await synced(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+
+
+def pending_chart_close(log, role, symbol):
+    pending = False
+    for line in log.splitlines():
+        if line.endswith(f"chart close pending: {role} {symbol}"):
+            pending = True
+        elif line.endswith(f"chart close answered: {role} {symbol}"):
+            pending = False
+    return pending
 
 
 def container_log_time(line):
@@ -208,6 +219,30 @@ class Throwaway:
         return await self.run(
             "logs", "--timestamps", "--since", str(since), self.container, combine_output=True
         )
+
+    @asynccontextmanager
+    async def follow_logs(self, since):
+        process = await asyncio.create_subprocess_exec(
+            self.runtime,
+            "logs",
+            "--follow",
+            "--timestamps",
+            "--since",
+            str(since),
+            self.container,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            yield process.stdout
+        finally:
+            if process.returncode is None:
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
 
     async def observations(self):
         contents = await self.run(

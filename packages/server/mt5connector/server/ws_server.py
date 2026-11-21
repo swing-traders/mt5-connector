@@ -587,12 +587,15 @@ class Hub:
                 frame.orders,
             )
             self._used[key] = time.monotonic()
+            if key in self._close_sent:
+                logger.info("chart close answered: %s %s", frame.chart_role, frame.symbol)
             self._close_sent.pop(key, None)
             self._resync_closing.discard(key)
 
     def _close_chart(self, key: ChartKey, now: float) -> None:
         # Recorded first: a send that overflows the spawner's queue drops it, clearing every close.
         self._close_sent[key] = now
+        logger.info("chart close pending: %s %s", *key)
         self._to_ea(self._spawner, binary.CloseChart(*key))
 
     def _request_chart(self, key: ChartKey) -> None:
@@ -617,6 +620,7 @@ class Hub:
             chart_role, symbol = key
             if chart_role is ChartRole.ACCOUNT:
                 symbol = self._eas[self._spawner].symbol
+            logger.info("chart open sent: %s %s", chart_role, symbol)
             self._to_ea(self._spawner, binary.OpenChart(chart_role, symbol))
 
     def _failure_stands(self, key: ChartKey, now: float) -> bool:
@@ -1049,6 +1053,8 @@ class Hub:
                     "%s EA for %s disconnected: %s", ea.chart_role, ea.symbol, ws.remote_address
                 )
                 del self._served[ea.key]
+                if ea.key in self._close_sent:
+                    logger.info("chart close answered: %s %s", ea.chart_role, ea.symbol)
                 if ea.chart_role is ChartRole.HISTORY and ea.key in self._close_sent:
                     self._closed_at[ea.key] = time.monotonic()
                 message = f"the {ea.chart_role} EA for {ea.symbol} left"

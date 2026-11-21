@@ -805,6 +805,38 @@ async def test_a_chart_the_spawner_keeps_open_is_closed_only_after_a_further_idl
     await _closed(tasks, spawner, usdjpy)
 
 
+async def test_close_logs_keep_each_role_and_symbol_pending_until_its_own_answer(clock, caplog):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.ws_server")
+    hub = Hub(CLOCK, settings(chart_idle_seconds=10))
+    spawner, publisher, history, sibling = Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (publisher, PUBLISHER, "EURUSD"),
+        (history, ChartRole.HISTORY, "EURUSD"),
+        (sibling, PUBLISHER, "USDJPY"),
+    )
+    try:
+        clock[0] = 1_010.0
+        hub.close_idle_charts()
+        await settle()
+        assert "chart close pending: publisher EURUSD" in caplog.messages
+        assert "chart close pending: history EURUSD" in caplog.messages
+        assert "chart close pending: publisher USDJPY" in caplog.messages
+
+        await publisher.close()
+        spawner.put_ea(binary.ChartKept(PUBLISHER, "USDJPY", 1, 0))
+        await settle()
+        assert "chart close answered: publisher EURUSD" in caplog.messages
+        assert "chart close answered: publisher USDJPY" in caplog.messages
+        assert "chart close answered: history EURUSD" not in caplog.messages
+        hub._request_chart((PUBLISHER, "GBPUSD"))
+        await settle()
+        assert "chart open sent: publisher GBPUSD" in caplog.messages
+    finally:
+        await _closed(tasks, spawner, publisher, history, sibling)
+
+
 async def test_after_a_chart_kept_the_next_close_is_sent_a_full_idle_period_later(clock, caplog):
     caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings(chart_idle_seconds=10))

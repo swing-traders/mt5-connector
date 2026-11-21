@@ -4,7 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import test_ea_scheduling as scheduling
@@ -15,6 +15,7 @@ from certification import (
     container_log_time,
     journal_after,
     journal_event_time,
+    pending_chart_close,
     publisher_ready,
     retained_publisher_closes,
     until,
@@ -96,6 +97,50 @@ async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
         if not pending.done():
             pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+
+
+def test_pending_close_log_is_keyed_by_role_and_symbol_and_reopens_after_a_new_send():
+    log = "\n".join(
+        [
+            "INFO chart close pending: history EURUSD",
+            "INFO chart close pending: publisher EURUSD",
+            "INFO chart close answered: publisher EURUSD",
+            "INFO chart close answered: history EURUSD.a",
+        ]
+    )
+    assert pending_chart_close(log, ChartRole.HISTORY, "EURUSD")
+    assert not pending_chart_close(log, ChartRole.PUBLISHER, "EURUSD")
+    log += "\nINFO chart close answered: history EURUSD"
+    assert not pending_chart_close(log, ChartRole.HISTORY, "EURUSD")
+    log += "\nINFO chart close pending: history EURUSD"
+    assert pending_chart_close(log, ChartRole.HISTORY, "EURUSD")
+
+
+async def test_log_follower_is_closed_with_its_fixture(monkeypatch):
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"hub event\n")
+    process = SimpleNamespace(
+        stdout=reader, returncode=None, terminate=MagicMock(), wait=AsyncMock(return_value=0)
+    )
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    control = object.__new__(Throwaway)
+    control.runtime = "runtime"
+    control.container = "owned-test"
+    async with control.follow_logs(123) as stream:
+        assert await stream.readline() == b"hub event\n"
+        process.terminate.assert_not_called()
+    process.terminate.assert_called_once_with()
+    process.wait.assert_awaited_once_with()
+    assert spawn.call_args.args == (
+        "runtime",
+        "logs",
+        "--follow",
+        "--timestamps",
+        "--since",
+        "123",
+        "owned-test",
+    )
 
 
 async def test_container_logs_keep_hub_stderr_with_terminal_stdout(monkeypatch):
