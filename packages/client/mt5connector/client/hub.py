@@ -441,7 +441,8 @@ class HubSession:
         # NT's pinned WebSocket API notifies reconnection, but offers no disconnection callback.
         while True:
             await asyncio.sleep(PING_INTERVAL_S)
-            if not self._ws.is_active():
+            if not self._ws.is_active() or self._ws.is_reconnecting():
+                self._greeted = None
                 self._fail_in_flight(ResponseLost, "unanswered: the connection dropped")
 
     async def _resume(self) -> None:
