@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import test_ea_scheduling as scheduling
+import test_hub_certification as hub_certification
 from certification import (
     ProbeCommand,
     ProbeEvent,
@@ -22,7 +23,7 @@ from certification import (
 )
 from test_hub_certification import close_backlog
 
-from mt5connector.wire import calls
+from mt5connector.wire import calls, mirror
 from mt5connector.wire.push_wire import ChartRole
 
 
@@ -97,6 +98,23 @@ async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
         if not pending.done():
             pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_fresh_publisher_selection_excludes_the_history_resync_symbol(monkeypatch):
+    listing = [
+        SimpleNamespace(name=symbol, trade_mode=mirror.SYMBOL_TRADE_MODE_FULL)
+        for symbol in ("HISTORY", "OTHER")
+    ]
+    monkeypatch.setattr(
+        hub_certification, "ask", AsyncMock(return_value=SimpleNamespace(result=listing))
+    )
+    monkeypatch.setattr(hub_certification, "SYMBOL", "SPAWNER")
+    control = SimpleNamespace(
+        resync_symbol="HISTORY",
+        observations=AsyncMock(return_value=[]),
+        logs=AsyncMock(return_value=""),
+    )
+    assert await hub_certification.symbols_for(object(), 1, control) == ["OTHER"]
 
 
 def test_pending_close_log_is_keyed_by_role_and_symbol_and_reopens_after_a_new_send():
