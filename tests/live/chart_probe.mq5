@@ -164,7 +164,8 @@ void Commands()
     if (operation == OPEN_STRAY)
     {
         ResetLastError();
-        opened = ChartOpen(symbol, PERIOD_M2);
+        if (SymbolSelect(symbol, true))
+            opened = ChartOpen(symbol, PERIOD_M2);
         commandError = GetLastError();
         for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
             commandChartCount++;
