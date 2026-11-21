@@ -806,7 +806,7 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
     async def restarted_health():
         try:
             return await health(HUB_URL)
-        except URLError:
+        except (URLError, ConnectionResetError, ConnectionRefusedError):
             return None, None
 
     await until(
