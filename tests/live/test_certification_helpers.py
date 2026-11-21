@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from urllib.error import URLError
 
 import pytest
 import test_ea_scheduling as scheduling
@@ -23,9 +24,70 @@ from certification import (
     until,
 )
 from test_hub_certification import close_backlog
+from test_hub_certification import (
+    test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions as run_restart,
+)
 
 from mt5connector.wire import calls, mirror
 from mt5connector.wire.push_wire import ChartRole
+
+
+@pytest.mark.parametrize(
+    "startup_error",
+    [URLError("not listening"), ConnectionResetError(104, "reset"), ConnectionRefusedError(111)],
+    ids=["url-error", "connection-reset", "connection-refused"],
+)
+async def test_restart_readiness_retries_startup_disconnects_then_verifies_replay(
+    monkeypatch, startup_error
+):
+    pending = asyncio.get_running_loop().create_future()
+    symbol = "TEST"
+    session = SimpleNamespace(subscribe=AsyncMock())
+
+    async def request(call, **arguments):
+        if call is calls.Call.COPY_TICKS_RANGE:
+            return await pending
+        raise hub_certification.NotSent("hub is restarting")
+
+    async def kill(*arguments):
+        pending.set_exception(hub_certification.ResponseLost("hub was killed"))
+
+    session.request = request
+    control = SimpleNamespace(
+        container="owned-test", run=AsyncMock(side_effect=kill), start=AsyncMock()
+    )
+    owner = SimpleNamespace(frames=[object()], handed=[object()], first=AsyncMock())
+    monkeypatch.setattr(hub_certification, "SYMBOL", symbol)
+    monkeypatch.setattr(hub_certification, "publisher_ready", AsyncMock())
+    ask = AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(currency="USD")))
+    monkeypatch.setattr(hub_certification, "ask", ask)
+    observed_health = AsyncMock(
+        side_effect=[
+            (HTTPStatus.OK, {"result": {"pending": [{"role": "history", "symbol": symbol}]}}),
+            startup_error,
+            (HTTPStatus.SERVICE_UNAVAILABLE, {}),
+            (HTTPStatus.OK, {}),
+        ]
+    )
+    monkeypatch.setattr(hub_certification, "health", observed_health)
+    bounds = []
+
+    async def promptly(read, accepts, seconds, description, **kwargs):
+        bounds.append(seconds)
+        return await until(read, accepts, seconds, description, interval=0)
+
+    monkeypatch.setattr(hub_certification, "until", promptly)
+    await run_restart((session, owner), control)
+    assert bounds == [5, 360]
+    assert observed_health.await_count == 4
+    control.run.assert_awaited_once_with("kill", "--signal", "KILL", control.container)
+    control.start.assert_awaited_once_with()
+    owner.first.assert_awaited_once()
+    assert owner.frames == [] and owner.handed == []
+    assert [call.args[1] for call in ask.await_args_list] == [
+        calls.Call.RANGES,
+        calls.Call.ACCOUNT_INFO,
+    ]
 
 
 async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted(monkeypatch):
