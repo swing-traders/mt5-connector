@@ -74,7 +74,7 @@ Inside a payload a `str` is a u16 byte count, then that many bytes of UTF-8; a S
 | `request` | 19 | consumer → hub → EA | `call` (u16), then `count` arguments, each its index in the call's arguments (u8, ascending) and its value; hub-only arguments follow the EA's and are never forwarded |
 | `answer` | 20 | EA → hub → consumer | `part` (u32), `last_error` (int32); a result's `count` records; or an error's `kind` (u8), `message`, and for a deferring kind `retry_after_ms` (u32) |
 | `busy` | 21 | EA → hub → consumer | `bound_s` (u32): the EA is about to wait on the request at most that long |
-| `chart_status` | 22 | spawner → hub | `count`, `capacity` (u32): the terminal's listed charts and `CHARTS_MAX` |
+| `chart_status` | 22 | spawner → hub | `count`, `capacity` (u32): listed charts plus pending teardowns, and `CHARTS_MAX` |
 
 ### Calls
 
@@ -187,7 +187,7 @@ A running re-sync owns its months until it ends; months becoming due meanwhile s
 - Until a sample verifies it the hub answers reads `not_ready` and commands `not_served`. No verification by `MT5_CLOCK_BOOTSTRAP_SECONDS` after start, and a sample the clock contradicts, are logged as critical and leave the gate shut; the hub keeps serving, and a later verifying sample opens it.
 - `GET /health` on the hub's port answers HTTP 200 while the spawner and account EA are connected, the latest sample is fresh and the clock verified. Otherwise it answers HTTP 503 naming why; without the account EA it names "no account EA is connected". Another method answers 405.
 - Its body carries `spawner` and `account`, whether each is connected; `clock`, the verification's `symbol`, `trade_server`, `current`, `gmt`, `skew_s` and `offset_s`, or null; `sample_age_s`; `bootstrap_missed`; `in_flight`, the requests pending; and `pending`, each EA's `role`, `symbol` and `requests` pending.
-- `chart_count` is the spawner's last reported number of listed charts, null before its first report and after its departure. `chart_limit` is true when that count reaches the terminal's capacity. Reaching capacity leaves a healthy hub at 200; it does not change the clock or connection checks.
+- `chart_count` is the spawner's last reported count of listed charts plus pending teardowns, null before its first report and after its departure. `chart_limit` is true when that count reaches the terminal's capacity. Reaching capacity leaves a healthy hub at 200; it does not change the clock or connection checks.
 - The spawner's hello requests the account chart on its own symbol. That chart stays open and is requested again if its EA leaves; account reads defer until its EA says hello.
 
 ### Streams, charts and relays
@@ -405,7 +405,7 @@ The image's build places and compiles them with `image/install-ea.sh`, from the 
 
 On each terminal start `ticks_setup` opens an M1 chart of the symbol it runs on and applies the template `ticks_spawner.tpl`, which attaches the EA as the spawner, then closes the chart it ran on, which would hold a `CHARTS_MAX` slot for nothing. The terminal starts with no chart, so a chart already running the EA at start is a boot defect, which the script prints, naming the chart's symbol, and opens and closes nothing. Every other chart opens on demand: the spawner opens it with its role's template, `ticks.tpl`, which attaches the EA as that symbol's publisher, or `ticks_history.tpl`, as its history EA.
 
-- The terminal keeps at most `CHARTS_MAX` (100) charts open, the spawner's included.
+- The terminal keeps at most `CHARTS_MAX` (100) charts open, the spawner's included. Pending teardowns reserve capacity too. At capacity an open waits for those teardowns; with none pending it is refused without calling `ChartOpen`. Slow-open telemetry names `SymbolSelect`, `ChartOpen` or `ChartApplyTemplate` separately.
 - A chart the spawner opens on demand that does not open — a symbol the venue does not list, or one beyond `CHARTS_MAX` — is reported by the spawner, and a request that needs it is answered `ea_error` naming the reason for twice `MT5_HISTORY_RETRY_SECONDS`, or until a chart of it opens or its EA says hello; the next request past that asks the spawner again.
 - The spawner refused as a duplicate keeps its chart and says hello again every `ReconnectIntervalSec`; still refused `HubPingTimeoutSec` after its first refusal, it closes its chart like any other duplicate.
 - A chart closes once its symbol has been out of use for `MT5_CHART_IDLE_SECONDS`: the spawner closes it, and its sweep takes the symbol out of Market Watch, where the terminal would keep processing its ticks.

@@ -2,10 +2,12 @@
 
 import asyncio
 from datetime import UTC, datetime
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import test_ea_scheduling as scheduling
 from certification import (
     ProbeCommand,
     ProbeEvent,
@@ -15,11 +17,60 @@ from certification import (
     journal_event_time,
     publisher_ready,
     retained_publisher_closes,
+    until,
 )
 from test_hub_certification import close_backlog
 
 from mt5connector.wire import calls
 from mt5connector.wire.push_wire import ChartRole
+
+
+async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted(monkeypatch):
+    entered = asyncio.Event()
+    released = asyncio.Event()
+    observations = [
+        SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=index, symbol=f"S{index}")
+        for index in range(3)
+    ]
+    control = SimpleNamespace(
+        idle_seconds=2, observations=AsyncMock(side_effect=lambda: list(observations))
+    )
+    status = SimpleNamespace(trade_allowed=False)
+    monkeypatch.setattr(scheduling, "ask", AsyncMock(return_value=SimpleNamespace(result=status)))
+    monkeypatch.setattr(
+        scheduling, "symbols_for", AsyncMock(return_value=[f"S{i}" for i in range(12)])
+    )
+    monkeypatch.setattr(scheduling, "subscribe", AsyncMock())
+    monkeypatch.setattr(scheduling, "unsubscribe", AsyncMock())
+    observed_health = AsyncMock(return_value=(HTTPStatus.OK, {"result": {"chart_count": 4}}))
+    monkeypatch.setattr(scheduling, "health", observed_health)
+
+    async def quickly(read, accepts, seconds, description, **kwargs):
+        return await until(read, accepts, 1, description, interval=0.001)
+
+    monkeypatch.setattr(scheduling, "until", quickly)
+    session = AsyncMock()
+
+    async def deferred(*args, **kwargs):
+        await released.wait()
+
+    session.deferring.side_effect = deferred
+
+    async def prepare():
+        async with scheduling.loaded_charts(session, control, 1):
+            entered.set()
+            await released.wait()
+
+    pending = asyncio.create_task(prepare())
+    try:
+        await until(lambda: asyncio.sleep(0, result=observed_health.await_count), bool, 1, "health")
+        await asyncio.sleep(0.01)
+        assert not entered.is_set(), "a closing reservation was mistaken for a listed chart"
+        observations.append(SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=3, symbol="S3"))
+        await asyncio.wait_for(entered.wait(), 1)
+    finally:
+        released.set()
+        await asyncio.gather(pending)
 
 
 async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
