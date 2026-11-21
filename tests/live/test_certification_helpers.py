@@ -1,6 +1,7 @@
 """Terminal-free tests of certification's client-side preparation."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -115,6 +116,55 @@ async def test_fresh_publisher_selection_excludes_the_history_resync_symbol(monk
         logs=AsyncMock(return_value=""),
     )
     assert await hub_certification.symbols_for(object(), 1, control) == ["OTHER"]
+
+
+async def test_overlap_is_verified_while_the_canonical_history_read_is_deferred(monkeypatch):
+    resumed = asyncio.Event()
+    subscribed = asyncio.Event()
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"INFO chart close pending: history HISTORY\n")
+    log = "\n".join(
+        [
+            "INFO re-sync of HISTORY: due",
+            "INFO chart close pending: history HISTORY",
+            "INFO chart open sent: publisher OTHER",
+            "INFO the spawner opened the publisher chart of OTHER",
+            "INFO chart close answered: history HISTORY",
+        ]
+    )
+
+    @asynccontextmanager
+    async def follow_logs(since):
+        yield reader
+
+    async def history(*args, **kwargs):
+        await resumed.wait()
+        return SimpleNamespace(result=SimpleNamespace(first_tick=1))
+
+    async def subscribe(*args):
+        subscribed.set()
+
+    session = SimpleNamespace(deferring=history, subscribe=subscribe, unsubscribe=AsyncMock())
+    control = SimpleNamespace(
+        resync_symbol="HISTORY",
+        container="owned-test",
+        run=AsyncMock(return_value='{"files": [], "recorded": false}'),
+        follow_logs=follow_logs,
+        logs=AsyncMock(return_value=log),
+        history_snapshot=AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=["OTHER"]))
+    pending = asyncio.create_task(
+        hub_certification.test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(
+            (session, object()), control
+        )
+    )
+    try:
+        await asyncio.wait_for(subscribed.wait(), 1)
+        control.logs.assert_awaited_once()
+    finally:
+        resumed.set()
+        await pending
 
 
 def test_pending_close_log_is_keyed_by_role_and_symbol_and_reopens_after_a_new_send():
