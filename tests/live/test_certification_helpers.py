@@ -145,6 +145,7 @@ async def test_log_follower_is_closed_with_its_fixture(monkeypatch):
     control = object.__new__(Throwaway)
     control.runtime = "runtime"
     control.container = "owned-test"
+    control.log_file = None
     async with control.follow_logs(123) as stream:
         assert await stream.readline() == b"hub event\n"
         process.terminate.assert_not_called()
@@ -159,6 +160,31 @@ async def test_log_follower_is_closed_with_its_fixture(monkeypatch):
         "123",
         "owned-test",
     )
+
+
+async def test_file_log_follower_waits_for_a_complete_new_record_and_closes(tmp_path, monkeypatch):
+    line = b"2026-11-21T00:00:01+00:00 stderr F chart close pending: history TEST\n"
+    path = tmp_path / "container.log"
+    path.write_bytes(b"2026-11-20T00:00:00+00:00 stderr F old record\n" + line[:30])
+    wrong = asyncio.StreamReader()
+    wrong.feed_data(b"runtime log arrived late\n")
+    process = SimpleNamespace(
+        stdout=wrong, returncode=None, terminate=MagicMock(), wait=AsyncMock(return_value=0)
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    control = object.__new__(Throwaway)
+    control.runtime = "runtime"
+    control.container = "owned-test"
+    control.log_file = path
+    since = datetime(2026, 11, 21, tzinfo=UTC).timestamp()
+    async with control.follow_logs(since) as stream:
+        pending = asyncio.create_task(stream.readline())
+        await asyncio.sleep(0)
+        with path.open("ab") as file:
+            file.write(line[30:])
+        assert await asyncio.wait_for(pending, 1) == line
+    with pytest.raises(ValueError, match="closed file"):
+        await stream.readline()
 
 
 async def test_container_logs_keep_hub_stderr_with_terminal_stdout(monkeypatch):

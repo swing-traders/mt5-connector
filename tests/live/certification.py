@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum, StrEnum
 from http import HTTPStatus
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import urlopen
@@ -179,6 +179,28 @@ class Observation:
     chart_count: int = 0
 
 
+class _LogFile:
+    """A growing container log as an asynchronous line reader."""
+
+    def __init__(self, source: io.BufferedReader, since: float):
+        self._source = source
+        self._since = since
+
+    async def readline(self):
+        pending = b""
+        while True:
+            chunk = self._source.readline()
+            if chunk:
+                pending += chunk
+                if pending.endswith(b"\n"):
+                    line = pending
+                    pending = b""
+                    if container_log_time(line.decode()) >= self._since:
+                        return line
+            else:
+                await asyncio.sleep(0.001)
+
+
 class Throwaway:
     """An explicitly named certification container and its terminal probe."""
 
@@ -186,6 +208,10 @@ class Throwaway:
         self.container = os.environ["MT5_CERT_CONTAINER"]
         self.network = os.environ["MT5_CERT_NETWORK"]
         self.probe_file = os.environ["MT5_CERT_PROBE_FILE"]
+        log_file = os.environ.get("MT5_CERT_LOG_FILE")
+        self.log_file = Path(log_file) if log_file is not None else None
+        if self.log_file is not None and not self.log_file.is_file():
+            raise ValueError("MT5_CERT_LOG_FILE must name an existing file")
         self.control_file = str(
             PurePosixPath(self.probe_file).with_name("connector-chart-probe.commands.tsv")
         )
@@ -222,27 +248,32 @@ class Throwaway:
 
     @asynccontextmanager
     async def follow_logs(self, since):
-        process = await asyncio.create_subprocess_exec(
-            self.runtime,
-            "logs",
-            "--follow",
-            "--timestamps",
-            "--since",
-            str(since),
-            self.container,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        try:
-            yield process.stdout
-        finally:
-            if process.returncode is None:
-                process.terminate()
+        # A pending close can finish before the runtime forwards its journal entry.
+        if self.log_file is not None:
+            with self.log_file.open("rb") as source:
+                yield _LogFile(source, since)
+        else:
+            process = await asyncio.create_subprocess_exec(
+                self.runtime,
+                "logs",
+                "--follow",
+                "--timestamps",
+                "--since",
+                str(since),
+                self.container,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
             try:
-                await asyncio.wait_for(process.wait(), 5)
-            except TimeoutError:
-                process.kill()
-                await process.wait()
+                yield process.stdout
+            finally:
+                if process.returncode is None:
+                    process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), 5)
+                except TimeoutError:
+                    process.kill()
+                    await process.wait()
 
     async def observations(self):
         contents = await self.run(
