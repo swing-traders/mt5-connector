@@ -213,14 +213,21 @@ class HeldSocket:
             await self.released.wait()
 
 
-async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect(monkeypatch):
+@pytest.mark.parametrize("active", [False, True], ids=["closed", "active-reconnecting"])
+async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect(
+    monkeypatch, active
+):
     class DroppedSocket(HeldSocket):
         def __init__(self):
             super().__init__(lambda frame: False)
             self.active = True
+            self.reconnecting = False
 
         def is_active(self):
             return self.active
+
+        def is_reconnecting(self):
+            return self.reconnecting
 
         async def disconnect(self):
             self.active = False
@@ -241,7 +248,8 @@ async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect
             lambda: len([frame for frame in socket.sent if isinstance(frame, binary.Request)]) == 2
         )
         timers = [flight.timer for flight in hub_session._in_flight.values()]
-        socket.active = False
+        socket.active = active
+        socket.reconnecting = active
         for read in reads:
             with pytest.raises(ResponseLost, match="connection dropped"):
                 await asyncio.wait_for(asyncio.shield(read), 1.5)
@@ -249,13 +257,15 @@ async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect
         assert all(timer.cancelled() for timer in timers)
         assert owner.reconnects == 0
         sent = list(socket.sent)
-        with pytest.raises(errors.NotSent):
-            await asyncio.wait_for(
-                hub_session.order_send(
-                    request={"action": mirror.TRADE_ACTION_DEAL, "symbol": "EURUSD"}
-                ),
-                0.05,
-            )
+        for call, arguments in (
+            (Call.ACCOUNT_INFO, {}),
+            (
+                Call.ORDER_SEND,
+                {"request": {"action": mirror.TRADE_ACTION_DEAL, "symbol": "EURUSD"}},
+            ),
+        ):
+            with pytest.raises(errors.NotSent):
+                await asyncio.wait_for(hub_session.request(call, **arguments), 0.05)
         assert socket.sent == sent
     finally:
         for read in reads:
