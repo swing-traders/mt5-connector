@@ -75,6 +75,7 @@ async def symbols_for(session, count, control=None):
     listing = (await ask(session, Call.SYMBOLS_GET)).result
     excluded = {SYMBOL} | set(json.loads(os.environ.get("MT5_CERT_EXCLUDED_SYMBOLS", "[]")))
     if control is not None:
+        excluded.add(control.resync_symbol)
         rows = await control.observations()
         excluded |= set(selected_symbols(rows)) | set(listed_charts(rows).values())
         now = time.time()
