@@ -194,6 +194,9 @@ void Send(BinaryWriter &frame)
 
 void SendHello()
 {
+    // Request ids belong to the hub connection that issued them.
+    DropAllHistory();
+    DropAllAccount();
     BinaryWriter frame;
     frame.Begin(HUB_FRAME_HELLO, 0, 0);
     frame.String(HUB_ROLE_EA);
@@ -4262,9 +4265,6 @@ void Reconnect()
     g_helloSent = false;
     g_refused = false;
     ClearWanted();
-    // The hub answered every request of the connection that left.
-    DropAllHistory();
-    DropAllAccount();
     Print("Reconnecting");
     if (!wss.open())
         Print("Failed to reconnect to server");
