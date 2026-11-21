@@ -8,7 +8,7 @@ from http import HTTPStatus
 from statistics import median
 
 import pytest
-from certification import ProbeCommand, container_log_time, health, until
+from certification import ProbeCommand, container_log_time, health, listed_charts, until
 from test_hub_certification import live as live
 from test_hub_certification import subscribe, symbols_for, unsubscribe
 from test_hub_certification import throwaway as throwaway
@@ -85,13 +85,16 @@ async def loaded_charts(session, control, pairs, extra_publisher=False):
             for task in tasks.values():
                 if task.done():
                     task.result()
-            return await health(HUB_URL)
+            status, body = await health(HUB_URL)
+            listed = len(listed_charts(await control.observations()))
+            return status, body, listed
 
         expected = 2 + 2 * pairs + int(extra_publisher)
         await until(
             charts,
             lambda result: result[0] is HTTPStatus.OK
-            and result[1]["result"]["chart_count"] == expected,
+            and result[1]["result"]["chart_count"] == expected
+            and result[2] == expected,
             CHART_SETUP_S,
             f"the owned terminal's {expected} listed charts",
             interval=1,
@@ -134,8 +137,12 @@ async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live
 
 async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
     session, _ = live
-    async with loaded_charts(session, throwaway, 49) as (old, candidates, holders):
-        fresh = candidates[0]
+    async with loaded_charts(session, throwaway, 48, extra_publisher=True) as (
+        old,
+        candidates,
+        holders,
+    ):
+        last_slot, fresh = candidates[:2]
         since = time.time()
         retry_s = float(
             await throwaway.run(
@@ -148,12 +155,20 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             )
         )
         try:
+            await session.subscribe(Subscription(Stream.TICKS, last_slot))
+            await until(
+                lambda: health(HUB_URL),
+                lambda result: result[0] is HTTPStatus.OK
+                and result[1]["result"]["chart_count"] == 100,
+                CHART_SETUP_S,
+                "the final listed chart filling the terminal",
+            )
             status, body = await health(HUB_URL)
             assert status is HTTPStatus.OK and body["result"]["chart_limit"], body
             await session.subscribe(Subscription(Stream.TICKS, fresh))
             log = await until(
                 lambda: throwaway.logs(since),
-                lambda text: f"cannot open '{fresh}': ChartOpen failed:" in text
+                lambda text: f"cannot open '{fresh}': chart capacity is " in text
                 and "the terminal's chart limit is 100" in text
                 and f"cannot open the publisher chart of {fresh}" in text,
                 POLL_S + calls.READ_DEADLINE_S,
@@ -213,7 +228,7 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             assert status is HTTPStatus.OK and body["result"]["spawner"], body
             assert "pong is overdue" not in await throwaway.logs(since)
         finally:
-            await unsubscribe(session, [fresh])
+            await unsubscribe(session, [last_slot, fresh])
 
 
 async def test_account_queue_streams_its_first_part_and_keeps_a_publisher_responsive(

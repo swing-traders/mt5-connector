@@ -42,13 +42,14 @@ input int HubPingTimeoutSec = 50;
 
 enum ENUM_PASS_STEP
 {
-    PASS_DRAIN, PASS_OPEN, PASS_CLOSE, PASS_CURSOR, PASS_RELAY,
+    PASS_DRAIN, PASS_OPEN, PASS_SYMBOL_SELECT, PASS_CHART_OPEN, PASS_TEMPLATE_APPLY,
+    PASS_CLOSE, PASS_CURSOR, PASS_RELAY,
     PASS_TICKS, PASS_BARS, PASS_ACCOUNT, PASS_HISTORY, PASS_RECONNECT
 };
 enum ENUM_CHART_OPEN_CALL
 {
     OPEN_CALL_NONE, OPEN_CALL_SYMBOL_EXIST, OPEN_CALL_SYMBOL_SELECT,
-    OPEN_CALL_CHART_OPEN, OPEN_CALL_TEMPLATE
+    OPEN_CALL_CHART_OPEN, OPEN_CALL_TEMPLATE, OPEN_CALL_LIMIT
 };
 ENUM_PASS_STEP g_longestStep = PASS_DRAIN;
 ulong g_longestStepMs = 0;
@@ -217,14 +218,19 @@ void SendServerTime()
     Send(frame);
 }
 
-void SendChartStatus()
+uint ChartCount()
 {
-    uint count = 0;
+    uint count = (uint)ArraySize(g_closingCharts);
     for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
         count++;
+    return count;
+}
+
+void SendChartStatus()
+{
     BinaryWriter frame;
     frame.Begin(HUB_FRAME_CHART_STATUS, 0, 0);
-    frame.U32(count);
+    frame.U32(ChartCount());
     frame.U32(CHARTS_MAX);
     frame.Seal(0);
     Send(frame);
@@ -3776,6 +3782,39 @@ string TemplateOf(const ENUM_CHART_ROLE role)
         return ChartTemplate;
 }
 
+void CreateChart(const ENUM_CHART_ROLE role, const string symbol,
+                 ENUM_CHART_OPEN_CALL &failing, int &error)
+{
+    ResetLastError();
+    const ulong openedAt = GetTickCount64();
+    const long chart = ChartOpen(symbol, PERIOD_M1);
+    error = GetLastError();
+    ObserveStep(PASS_CHART_OPEN, openedAt);
+    if (chart == 0)
+    {
+        failing = OPEN_CALL_CHART_OPEN;
+    }
+    else
+    {
+        ResetLastError();
+        const ulong templateAt = GetTickCount64();
+        const bool applied = ChartApplyTemplate(chart, TemplateOf(role));
+        error = GetLastError();
+        ObserveStep(PASS_TEMPLATE_APPLY, templateAt);
+        if (!applied)
+        {
+            failing = OPEN_CALL_TEMPLATE;
+            Push(g_templateFailedCharts, chart);
+            Push(g_templateFailedSymbols, symbol);
+        }
+        else
+        {
+            RememberOpened(chart, role, symbol);
+            PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
+        }
+    }
+}
+
 void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
 {
     ForgetClosedCharts();
@@ -3784,6 +3823,11 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
     if (OpenedIndex(role, symbol) >= 0)
     {
         PrintFormat("ticks: the %s chart of '%s' is loading its EA", ChartRoleName(role), symbol);
+    }
+    else if (ChartCount() >= CHARTS_MAX)
+    {
+        failing = OPEN_CALL_LIMIT;
+        error = ERR_CHART_CANNOT_OPEN;
     }
     else
     {
@@ -3794,30 +3838,20 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
             failing = OPEN_CALL_SYMBOL_EXIST;
             error = ERR_MARKET_UNKNOWN_SYMBOL;
         }
-        else if (!SymbolSelect(symbol, true))
-        {
-            failing = OPEN_CALL_SYMBOL_SELECT;
-            error = GetLastError();
-        }
         else
         {
-            const long chart = ChartOpen(symbol, PERIOD_M1);
-            if (chart == 0)
+            ResetLastError();
+            const ulong selectedAt = GetTickCount64();
+            const bool selected = SymbolSelect(symbol, true);
+            error = GetLastError();
+            ObserveStep(PASS_SYMBOL_SELECT, selectedAt);
+            if (!selected)
             {
-                failing = OPEN_CALL_CHART_OPEN;
-                error = GetLastError();
-            }
-            else if (!ChartApplyTemplate(chart, TemplateOf(role)))
-            {
-                failing = OPEN_CALL_TEMPLATE;
-                error = GetLastError();
-                Push(g_templateFailedCharts, chart);
-                Push(g_templateFailedSymbols, symbol);
+                failing = OPEN_CALL_SYMBOL_SELECT;
             }
             else
             {
-                RememberOpened(chart, role, symbol);
-                PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
+                CreateChart(role, symbol, failing, error);
             }
         }
     }
@@ -3827,7 +3861,10 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
     }
     else
     {
-        if (failing == OPEN_CALL_CHART_OPEN)
+        if (failing == OPEN_CALL_LIMIT)
+            PrintFormat("ticks: cannot open '%s': chart capacity is %u "
+                        "(the terminal's chart limit is %d)", symbol, ChartCount(), CHARTS_MAX);
+        else if (failing == OPEN_CALL_CHART_OPEN)
             PrintFormat("ticks: cannot open '%s': ChartOpen failed: %d "
                         "(the terminal's chart limit is %d)", symbol, error, CHARTS_MAX);
         else
@@ -4012,12 +4049,17 @@ void ServeChartFrame()
             && !HasClosingChart(g_chartFrameSymbols[i])
             && !NeedsIdentification(g_chartFrameSymbols[i]))
         {
-            if (PrepareOpen(g_chartFrameSymbols[i]))
+            const bool closingAtLimit = ArraySize(g_closingCharts) > 0
+                                       && ChartCount() >= CHARTS_MAX
+                                       && OpenedIndex(g_chartFrameRoles[i],
+                                                      g_chartFrameSymbols[i]) < 0;
+            const bool prepared = !closingAtLimit && PrepareOpen(g_chartFrameSymbols[i]);
+            ObserveStep(PASS_OPEN, openedAt);
+            if (prepared)
             {
                 OpenChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
                 ForgetChartFrame(i);
             }
-            ObserveStep(PASS_OPEN, openedAt);
             break;
         }
         ObserveStep(PASS_OPEN, openedAt);
