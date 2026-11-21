@@ -6,6 +6,8 @@ Run one case from the declared development environment, with Podman, Bun 1.4 or 
 
 `--evidence` must name a new directory. Its case directory contains inputs, pytest log and XML, bounded container log, probe rows, metrics, verdict, and cleanup proof. A skipped case is not a pass. `--keep` retains the container, volume and network for inspection; demo holdings are still cleared.
 
+Owned containers use Podman's file log driver. Pending-close observers follow that file directly so journal delivery cannot hide the interval; collected evidence still uses the runtime's log command.
+
 Run inside a nice-10 user service and retain its exit status:
 
 ```sh

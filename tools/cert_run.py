@@ -279,6 +279,7 @@ class Server:
             "--network",
             self.network,
             "--restart=no",
+            "--log-driver=k8s-file",
             "--stop-timeout",
             "190",
             "-p",
@@ -418,6 +419,9 @@ class Server:
                 MT5_CERT_CONTAINER=self.name,
                 MT5_CERT_NETWORK=self.network,
                 MT5_CERT_PROBE_FILE=PROBE,
+                MT5_CERT_LOG_FILE=pod(
+                    "inspect", "--format", "{{.HostConfig.LogConfig.Path}}", self.name
+                ).stdout.strip(),
                 MT5_CERT_IDLE_SECONDS=str(self.idle),
                 MT5_CERT_RESYNC_SYMBOL=resync_symbol,
             )
