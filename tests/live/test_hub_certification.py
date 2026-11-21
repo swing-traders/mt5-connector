@@ -19,6 +19,7 @@ from certification import (
     journal_event_time,
     listed_charts,
     observed_pending,
+    pending_chart_close,
     publisher_ready,
     retained_publisher_closes,
     selected_symbols,
@@ -393,35 +394,51 @@ async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, t
         assert (
             not prepared["files"] and not prepared["recorded"]
         ), "the re-sync setup requires a symbol with no tick store or first-download record"
-        ranges = await session.deferring(
-            Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
-        )
-        assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
-        snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
-        print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: (
-                f"closed the history chart of '{throwaway.resync_symbol}'" in log
-                and any(
-                    "re-sync" in line and throwaway.resync_symbol in line
-                    for line in log.splitlines()
+        async with throwaway.follow_logs(since) as stream:
+
+            async def open_while_pending():
+                while True:
+                    raw = await stream.readline()
+                    assert raw, "hub log follower ended before the re-sync close"
+                    line = raw.decode().rstrip()
+                    if line.endswith(
+                        f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}"
+                    ):
+                        began = time.monotonic()
+                        await session.subscribe(Subscription(Stream.TICKS, fresh))
+                        return began
+
+            opening = asyncio.create_task(open_while_pending())
+            try:
+                ranges = await session.deferring(
+                    Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
                 )
-            ),
-            ANSWERED_S,
-            "the prepared symbol's re-sync close",
-        )
-        charts = listed_charts(await throwaway.observations())
-        assert throwaway.resync_symbol in charts.values(), "the own close is no longer listed"
-        began = time.monotonic()
-        await session.subscribe(Subscription(Stream.TICKS, fresh))
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: f"the spawner opened the publisher chart of {fresh}" in log,
-            2,
-            "the unrelated publisher's chart-open acknowledgement",
-        )
-        assert time.monotonic() - began <= 2
+                assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
+                began = await asyncio.wait_for(opening, ANSWERED_S)
+                log = await until(
+                    lambda: throwaway.logs(since),
+                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text,
+                    max(0, 2 - (time.monotonic() - began)),
+                    "the unrelated publisher's chart-open acknowledgement",
+                )
+                assert time.monotonic() - began <= 2
+                lines = log.splitlines()
+                opened = next(
+                    index
+                    for index, line in enumerate(lines)
+                    if line.endswith(f"chart open sent: {ChartRole.PUBLISHER} {fresh}")
+                )
+                before_open = "\n".join(lines[:opened])
+                assert f"re-sync of {throwaway.resync_symbol}:" in before_open
+                assert pending_chart_close(
+                    before_open, ChartRole.HISTORY, throwaway.resync_symbol
+                ), "the re-sync close was answered before the unrelated open"
+                snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
+                print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
+            finally:
+                if not opening.done():
+                    opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
     finally:
         await unsubscribe(session, [fresh])
 
