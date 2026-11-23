@@ -315,6 +315,12 @@ class Server:
         started = time.monotonic()
         deadline = started + 900
         while time.monotonic() < deadline:
+            state = json.loads(pod("inspect", "--format", "{{json .State}}", self.name).stdout)
+            if not state["Running"]:
+                raise RuntimeError(
+                    f"{self.name}: container exited with code {state['ExitCode']} "
+                    "before health became 200"
+                )
             try:
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{self.port}/health", timeout=5

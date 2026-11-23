@@ -74,6 +74,40 @@ def test_certification_requires_the_registry_reader(cert_cli, monkeypatch):
         cli["arguments"]([*flags, "--case", "fresh"])
 
 
+def test_readiness_fails_when_the_owned_container_has_exited(cert_cli, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    cli, _ = cert_cli
+    probes = []
+    moments = iter([0, 0, 901])
+
+    def not_ready(*args, **kwargs):
+        probes.append(True)
+        raise ConnectionRefusedError("not listening")
+
+    globals_ = cli["Server"].healthy.__globals__
+    monkeypatch.setitem(
+        globals_,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(moments), sleep=lambda _: None),
+    )
+    monkeypatch.setitem(
+        globals_, "urllib", SimpleNamespace(request=SimpleNamespace(urlopen=not_ready))
+    )
+    monkeypatch.setitem(
+        globals_,
+        "pod",
+        lambda *args: SimpleNamespace(stdout='{"Running":false,"ExitCode":1}'),
+    )
+    server = object.__new__(cli["Server"])
+    server.name = "owned"
+    server.port = 12345
+    server.root = tmp_path
+    with pytest.raises(RuntimeError, match="container exited with code 1"):
+        server.healthy()
+    assert not probes
+
+
 def test_certification_controls_keep_the_owned_container_runtime(monkeypatch):
     from certification import Throwaway
 
