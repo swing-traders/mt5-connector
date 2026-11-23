@@ -47,6 +47,24 @@ def stream_record(kind):
 
 
 def pytest_configure(config):
+    original_run = certification.Throwaway.run
+
+    async def run(self, *args, **kwargs):
+        if args == ("kill", "--signal", "KILL", self.container):
+            # Restart restores AppData, including Common Files, from the baked image.
+            contents = await original_run(
+                self,
+                "exec",
+                self.container,
+                "python3",
+                "-c",
+                "import pathlib,sys;print(pathlib.Path(sys.argv[1]).read_text())",
+                self.probe_file,
+            )
+            (root / "probe-before-restart.tsv").write_text(contents)
+        return await original_run(self, *args, **kwargs)
+
+    certification.Throwaway.run = run
     if root.name.startswith("ro-"):
         import test_hub_certification
 

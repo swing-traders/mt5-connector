@@ -105,6 +105,74 @@ def test_redacted_junit_remains_parseable(cert_cli, tmp_path):
     )
 
 
+@pytest.mark.parametrize("case", ["restart", "fresh"])
+def test_collection_uses_the_restart_snapshot_and_requires_live_probes(
+    cert_cli, tmp_path, monkeypatch, case
+):
+    from types import SimpleNamespace
+
+    cli, _ = cert_cli
+    header = "microseconds\tevent"
+    snapshot = f"{header}\n1\tSTART\n2\tCHART_ADDED\n"
+    (tmp_path / "probe-before-restart.tsv").write_text(snapshot)
+    (tmp_path / "case.xml").write_text('<testsuite><testcase name="restart" time="1"/></testsuite>')
+
+    def pod(*args):
+        if args[0] == "logs":
+            return SimpleNamespace(stdout="case log", stderr="")
+        raise FileNotFoundError("probe removed by terminal restart")
+
+    monkeypatch.setitem(cli["collect_case"].__globals__, "pod", pod)
+    server = SimpleNamespace(root=tmp_path, name="owned", secrets=[])
+    spec = cli["CASES"][cli["Case"](case)]
+    if case == "restart":
+        assert cli["collect_case"](server, spec, 1, 2, 2) == []
+        assert (tmp_path / "case-probe.tsv").read_text() == f"{header}\n2\tCHART_ADDED\n"
+        assert (tmp_path / "metrics.json").is_file()
+        (tmp_path / "probe-before-restart.tsv").unlink()
+        with pytest.raises(FileNotFoundError, match="probe-before-restart"):
+            cli["collect_case"](server, spec, 1, 2, 2)
+    else:
+        with pytest.raises(FileNotFoundError, match="probe removed"):
+            cli["collect_case"](server, spec, 1, 2, 2)
+
+
+async def test_restart_observer_snapshots_before_killing_the_terminal(
+    cert_cli, tmp_path, monkeypatch
+):
+    import certification
+
+    cli, _ = cert_cli
+    monkeypatch.setenv("RERUN_EVIDENCE", str(tmp_path))
+    events = []
+
+    async def run(self, *args, **kwargs):
+        events.append(args[0])
+        if args[0] == "exec":
+            return "header\nbefore restart\n"
+        assert (tmp_path / "probe-before-restart.tsv").read_text() == "header\nbefore restart\n"
+        return ""
+
+    monkeypatch.setattr(certification.Throwaway, "run", run)
+    for cls, name in [
+        (certification.Throwaway, "history_snapshot"),
+        (certification, "health"),
+        (certification.Throwaway, "logs"),
+        (certification.Throwaway, "observations"),
+        (certification.Throwaway, "command"),
+    ]:
+        monkeypatch.setattr(cls, name, getattr(cls, name))
+    observer = runpy.run_path(str(Path(cli["WT"]) / "tools/cert_observer.py"))
+    for name in ("subscribe", "unsubscribe"):
+        monkeypatch.setattr(observer["HubSession"], name, getattr(observer["HubSession"], name))
+    observer["pytest_configure"](None)
+    control = object.__new__(certification.Throwaway)
+    control.container = "owned-test"
+    control.probe_file = "/probe/rows.tsv"
+    await control.run("kill", "--signal", "KILL", control.container)
+    assert events == ["exec", "kill"]
+
+
 async def test_isolated_latency_case_declares_its_verdict_stream(monkeypatch):
     import time
     from types import SimpleNamespace

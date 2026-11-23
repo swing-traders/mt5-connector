@@ -69,6 +69,7 @@ class CaseSpec:
     probe: bool = True
     history: bool = False
     ceiling: bool = False
+    restarts: bool = False
 
 
 CASES = {
@@ -92,6 +93,7 @@ CASES = {
         "tests/live/test_hub_certification.py::"
         "test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions",
         history=True,
+        restarts=True,
     ),
     Case.FRESH: CaseSpec(
         "tests/live/test_hub_certification.py::"
@@ -722,14 +724,17 @@ def collect_case(server, spec, began, ended, before):
         redact(logs.stdout + logs.stderr, server.secrets)
     )
     if spec.probe:
-        rows = pod(
-            "exec",
-            server.name,
-            "python3",
-            "-c",
-            "import pathlib,sys;print(pathlib.Path(sys.argv[1]).read_text())",
-            PROBE,
-        ).stdout.splitlines()
+        if spec.restarts:
+            rows = (server.root / "probe-before-restart.tsv").read_text().splitlines()
+        else:
+            rows = pod(
+                "exec",
+                server.name,
+                "python3",
+                "-c",
+                "import pathlib,sys;print(pathlib.Path(sys.argv[1]).read_text())",
+                PROBE,
+            ).stdout.splitlines()
         (server.root / "case-probe.tsv").write_text("\n".join([rows[0], *rows[before:]]) + "\n")
     failures = []
     metrics = []
