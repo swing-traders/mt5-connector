@@ -532,20 +532,31 @@ async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_a
 # ── A reconnect ──────────────────────────────────────────────────────────────
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a request the hub received before the connection dropped is reported not sent, "
-    "not lost",
-)
 async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_asks_outcomes_once(
     node,
+    monkeypatch,
 ):
+    order_received = asyncio.Event()
+    refresh_received = asyncio.Event()
+    refresh_id = None
+    served = node.hub._served
+
+    async def received(ws, request):
+        if request.call == Call.ORDER_SEND:
+            order_received.set()
+        elif request.call == Call.ACCOUNT_INFO and request.request_id == refresh_id:
+            refresh_received.set()
+        await served(ws, request)
+
+    monkeypatch.setattr(node.hub, "_served", received)
     await _subscribe_minute_bars(node)
     await node.stop_placed()
+    await asyncio.wait_for(order_received.wait(), timeout=calls.COMMAND_DEADLINE_S)
     node.hub.unanswered.add(Call.ACCOUNT_INFO)
     loop = asyncio.get_running_loop()
+    refresh_id = node.conn.session._next_request_id
     refresh = loop.create_task(node.exec._refresh_account())
-    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=0)[-1:] != [])
+    await asyncio.wait_for(refresh_received.wait(), timeout=calls.READ_DEADLINE_S)
 
     await drop(node.hub)
     await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
@@ -553,7 +564,7 @@ async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_
 
     with pytest.raises(ResponseLost):
         await refresh
-    assert node.exec._account_owed
+    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
     assert node.hub.hellos() == 2
     assert sorted(node.hub.subscribed(1), key=str) == sorted(
         [TICKS, TRANSACTIONS, MINUTES], key=str
