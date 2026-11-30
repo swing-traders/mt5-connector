@@ -42,6 +42,29 @@ async def test_cancellation_cleanup_cannot_replace_the_original_read_failure():
             await asyncio.gather(first, return_exceptions=True)
 
 
+async def test_definitions_answered_in_reverse_return_in_input_order():
+    venue = SymbolVenue()
+    for symbol in ("EURUSD", "GBPUSD"):
+        venue.add(symbol_info(name=symbol), bid=1.08, ask=1.09)
+    provider = provider_for(venue, "EURUSD", "GBPUSD")
+    original = venue.request
+    second_answered = asyncio.Event()
+
+    async def request(call, **arguments):
+        if call is calls.Call.SYMBOL_INFO and arguments["symbol"] == "EURUSD":
+            await second_answered.wait()
+            return await original(call, **arguments)
+        answered = await original(call, **arguments)
+        if call is calls.Call.SYMBOL_INFO and arguments["symbol"] == "GBPUSD":
+            second_answered.set()
+        return answered
+
+    venue.request = request
+    instruments = await asyncio.wait_for(provider._load(["EURUSD", "GBPUSD"]), 1)
+
+    assert [instrument.raw_symbol.value for instrument in instruments] == ["EURUSD", "GBPUSD"]
+
+
 async def test_a_refused_definition_cancels_a_siblings_unbounded_deferrals():
     venue = SymbolVenue()
     for symbol in ("EURUSD", "GBPUSD"):
