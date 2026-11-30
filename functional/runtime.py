@@ -153,19 +153,22 @@ class Runtime:
             f"the EA did not report both trading permissions as true; observed: {reported}"
         )
 
-    def stop(self, name):
-        try:
-            self.observe(name)
-            self.command(self.program, "stop", "--time", "190", name, timeout=210)
-        finally:
-            self.command(self.program, "rm", "-f", "-v", name)
-            self.containers.remove(name)
+    def stop(self, name, *, force=False):
+        self.observe(name)
+        self.command(self.program, "stop", "--time", "0" if force else "190", name, timeout=210)
+
+    def start(self, name):
+        self.command(self.program, "start", name)
 
     def cleanup(self):
         failures = []
         for name in self.containers.copy():
             try:
-                self.stop(name)
+                try:
+                    self.stop(name)
+                finally:
+                    self.command(self.program, "rm", "-f", "-v", name)
+                    self.containers.remove(name)
             except (RuntimeError, subprocess.TimeoutExpired) as failure:
                 failures.append(type(failure).__name__)
         if failures:
