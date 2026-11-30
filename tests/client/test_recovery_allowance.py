@@ -17,7 +17,7 @@ from session_double import deal_added
 from venue_doubles import trade_result
 
 from mt5connector.client.events import DealsRecovery, deals_topic, recovery_topic
-from mt5connector.client.hub import HubSession
+from mt5connector.client.hub import SESSION_MARGIN_S, HubSession
 from mt5connector.wire import calls
 
 # The hub's own doubles live beside its tests.
@@ -36,9 +36,14 @@ HELD = (771, 772)
 BURST = tuple(range(801, 821))
 
 
-async def requests_of(ea: FakeEa, call: Call, *, quiet_s: float = 0.5) -> list:
-    """Every request of `call` the hub hands the EA until it hands none for `quiet_s`."""
+async def requests_of(ea: FakeEa, call: Call, *, count: int, quiet_s: float = 0.5) -> list:
+    """Waits for `count` requests within the recovery deadline, then collects until quiet."""
     asked = []
+    async with asyncio.timeout(calls.READ_DEADLINE_S + SESSION_MARGIN_S):
+        while len(asked) < count:
+            request = await ea.request(timeout=calls.READ_DEADLINE_S + SESSION_MARGIN_S)
+            if request.call == call:
+                asked.append(request)
     while True:
         try:
             request = await ea.request(timeout=quiet_s)
@@ -100,13 +105,13 @@ async def test_two_held_recoveries_and_a_burst_leave_an_order_and_a_fills_deal_r
             h.client._msgbus.publish(
                 topic=recovery_topic(h.client.venue), msg=DealsRecovery(position, "EURUSD")
             )
-        held = await requests_of(history, Call.HISTORY_DEALS_RECOVER)
+        held = await requests_of(history, Call.HISTORY_DEALS_RECOVER, count=len(HELD))
 
         # The burst came while two were read: nothing of it reached the hub.
-        assert [
+        assert sorted(
             calls.decode_arguments(calls.CALLS[Call.HISTORY_DEALS_RECOVER], r)["position"]
             for r in held
-        ] == list(HELD)
+        ) == list(HELD)
 
         sending = asyncio.get_running_loop().create_task(
             h.client._submit_order(

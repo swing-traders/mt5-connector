@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from ea_wire import FakeEa, answer, arguments_of, zeroed
-from hub_doubles import Consumer, eventually, health, health_of, run_hub, verified_by
+from hub_doubles import SAMPLE_EVERY_S, Consumer, eventually, health, health_of, run_hub, sample
 
 from mt5connector.server import ws_server
 from mt5connector.server.wire import binary, calls
@@ -15,17 +15,37 @@ from mt5connector.server.wire.push_wire import ChartRole, Stream, Subscription
 
 
 @pytest.fixture
-async def account_hub():
+async def account_hub(monkeypatch):
     hub, server, port = await run_hub()
+    clock_verified = asyncio.Event()
+    evaluate = hub._gate._evaluate
+
+    def evaluated():
+        evaluate()
+        if hub._gate.verification is not None:
+            clock_verified.set()
+
+    monkeypatch.setattr(hub._gate, "_evaluate", evaluated)
     spawner = await FakeEa.connect(port, ChartRole.SPAWNER, "EURUSD")
     consumer = await Consumer.connect(port)
     peers = [spawner, consumer]
+
+    async def relay():
+        while True:
+            await spawner.send(sample(spawner.symbol))
+            await asyncio.sleep(SAMPLE_EVERY_S)
+
+    relaying = None
     try:
         opened = await spawner.received()
         assert opened == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
-        async with verified_by(spawner):
-            yield hub, port, spawner, consumer, peers
+        relaying = asyncio.create_task(relay())
+        await asyncio.wait_for(clock_verified.wait(), timeout=2.0)
+        yield hub, port, spawner, consumer, peers
     finally:
+        if relaying is not None:
+            relaying.cancel()
+            await asyncio.gather(relaying, return_exceptions=True)
         await asyncio.gather(*(peer.close() for peer in peers))
         server.close()
         await server.wait_closed()
