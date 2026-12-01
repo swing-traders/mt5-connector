@@ -43,7 +43,7 @@ from mt5connector.client.config import MT5Config
 from mt5connector.client.connection import MT5Connection
 from mt5connector.client.constants import MT5_VENUE
 from mt5connector.client.data import MT5DataClient
-from mt5connector.client.errors import EaError, ProtocolError, ResponseLost
+from mt5connector.client.errors import EaError, NotSent, ProtocolError, ResponseLost
 from mt5connector.client.events import DealsRecovery, deals_topic, recovery_topic
 from mt5connector.client.execution import MT5LiveExecutionClient, SendOutcome
 from mt5connector.client.parsing import venue_series
@@ -456,8 +456,8 @@ async def test_each_frame_reaches_the_client_it_concerns_and_one_no_client_takes
 # ── An outage before the reconnect ───────────────────────────────────────────
 
 
-async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_are_never_resent(
-    node, monkeypatch, caplog
+async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_are_never_resent(
+    node, monkeypatch
 ):
     ended: list[tuple[Call, str, float]] = []
     loop = asyncio.get_running_loop()
@@ -487,34 +487,34 @@ async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_
     node.cache.add_order(order)
     await outage(node.hub)
     await asyncio.sleep(1.0)
-    with caplog.at_level(logging.INFO, logger=CONNECTION_LOG):
-        refresh = loop.create_task(node.exec._refresh_account())
-        submitting = loop.create_task(
-            node.exec._submit_order(
-                SubmitOrder(
-                    trader_id=TRADER_ID,
-                    strategy_id=STRATEGY_ID,
-                    order=order,
-                    command_id=UUID4(),
-                    ts_init=0,
-                )
+    refresh = loop.create_task(node.exec._refresh_account())
+    submitting = loop.create_task(
+        node.exec._submit_order(
+            SubmitOrder(
+                trader_id=TRADER_ID,
+                strategy_id=STRATEGY_ID,
+                order=order,
+                command_id=UUID4(),
+                ts_init=0,
             )
         )
-        with pytest.raises(ResponseLost):
-            await refresh
-        await submitting
+    )
+    with pytest.raises(NotSent):
+        await refresh
+    await submitting
 
-    # A command's deadline is 1 s and a read's 5 s, each with the session's 5 s margin.
+    # Refused before any deadline: a command's is 1 s and a read's 5 s.
     [(name, after)] = [(name, after) for call, name, after in ended if call is Call.ORDER_SEND]
-    assert name == "ResponseLost" and 5.5 < after < 7.5
+    assert name == "NotSent" and after < calls.COMMAND_DEADLINE_S
     reads = [(name, after) for call, name, after in ended if call is Call.ACCOUNT_INFO]
     assert reads != []
-    assert all(name == "ResponseLost" and 9.5 < after < 11.5 for name, after in reads)
-    assert any("a frame not sent" in record.getMessage() for record in caplog.records)
-    assert classified == [SendOutcome.LOST]
+    assert all(name == "NotSent" and after < calls.READ_DEADLINE_S for name, after in reads)
+    assert classified == [SendOutcome.NOT_SENT]
     assert node.exec._account_owed
-    # Left to reconciliation: neither accepted nor rejected.
-    assert [name for name in node.names() if name.startswith("Order")] == ["OrderSubmitted"]
+    assert [name for name in node.names() if name.startswith("Order")] == [
+        "OrderSubmitted",
+        "OrderRejected",
+    ]
 
     due_before = node.exec._account_due_ns
     await back(node.hub)
@@ -534,13 +534,29 @@ async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_
 
 async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_asks_outcomes_once(
     node,
+    monkeypatch,
 ):
+    order_received = asyncio.Event()
+    refresh_received = asyncio.Event()
+    refresh_id = None
+    served = node.hub._served
+
+    async def received(ws, request):
+        if request.call == Call.ORDER_SEND:
+            order_received.set()
+        elif request.call == Call.ACCOUNT_INFO and request.request_id == refresh_id:
+            refresh_received.set()
+        await served(ws, request)
+
+    monkeypatch.setattr(node.hub, "_served", received)
     await _subscribe_minute_bars(node)
     await node.stop_placed()
+    await asyncio.wait_for(order_received.wait(), timeout=calls.COMMAND_DEADLINE_S)
     node.hub.unanswered.add(Call.ACCOUNT_INFO)
     loop = asyncio.get_running_loop()
+    refresh_id = node.conn.session._next_request_id
     refresh = loop.create_task(node.exec._refresh_account())
-    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=0)[-1:] != [])
+    await asyncio.wait_for(refresh_received.wait(), timeout=calls.READ_DEADLINE_S)
 
     await drop(node.hub)
     await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
@@ -548,7 +564,7 @@ async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_
 
     with pytest.raises(ResponseLost):
         await refresh
-    assert node.exec._account_owed
+    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
     assert node.hub.hellos() == 2
     assert sorted(node.hub.subscribed(1), key=str) == sorted(
         [TICKS, TRANSACTIONS, MINUTES], key=str

@@ -5,11 +5,11 @@ hub keeps nothing for a consumer that left.
 State: the subscriptions wanted, in the order they were first wanted; the next op id and request id;
 each request in flight with its call, its answer's parts so far, its deadline and the future its
 caller awaits; each command sent and not yet settled, by its MQL5 request id, with its symbol, kept
-across a disconnect; the reconnects NT's client has made, and the one the last hello greeted. An op
-or a request waits for its connection's hello, which the hub needs before any other frame. A change
-of the wanted set and the resend hold one lock across their sends, so the hub receives them in the
-order the set changed. A request in flight when NT's client reconnects fails at once: the hub
-answers nothing asked on a connection that left."""
+across a disconnect; the reconnects NT's client has made, and the one the last hello greeted.
+Requests are sent immediately or fail unsent before their connection's hello. The wanted set is
+the session's desired state: its changes and replay hold one lock across their sends, in the order
+the set changed. A heartbeat check fails requests whose connection dropped: the hub answers nothing
+asked on a connection that left."""
 
 from __future__ import annotations
 
@@ -35,13 +35,14 @@ from mt5connector.client.errors import (
     InvalidWindow,
     NoPublisher,
     NotReady,
+    NotSent,
+    NotServed,
     Overflow,
     ProtocolError,
     ResponseLost,
     ServerUnreachable,
     Syncing,
 )
-from mt5connector.client.history import OnSyncing
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind
 from mt5connector.wire.history_wire import bar_series
@@ -144,7 +145,6 @@ class HubSession:
         self._ws: WebSocketClient | None = None
         self._wanted: list[Subscription] = []
         self._wanting = asyncio.Lock()
-        self._greeting = asyncio.Event()
         self._next_op_id = 1
         self._next_request_id = 1
         self._in_flight: dict[int, _InFlight] = {}
@@ -152,6 +152,7 @@ class HubSession:
         self._reconnects = 0
         self._greeted: int | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._connection_watch: asyncio.Task | None = None
 
     @property
     def connected(self) -> bool:
@@ -193,6 +194,7 @@ class HubSession:
             self._on_message,
             post_reconnection=self._on_reconnected_off_loop,
         )
+        self._connection_watch = self._loop.create_task(self._watch_connection())
         try:
             await self._send_wanted()
         except BaseException:
@@ -207,11 +209,13 @@ class HubSession:
             raise RuntimeError("hub session: not connected")
         for task in self._tasks:
             task.cancel()
+        self._connection_watch.cancel()
+        await asyncio.gather(self._connection_watch, return_exceptions=True)
+        self._connection_watch = None
         self._fail_in_flight(ResponseLost, "unanswered: the session disconnected")
         await self._ws.disconnect()
         self._ws = None
         self._greeted = None
-        self._greeting.clear()
 
     async def subscribe(self, subscription: Subscription) -> None:
         """Wants a stream, and subscribes it once the connection it rides has had its hello; the
@@ -233,10 +237,10 @@ class HubSession:
 
     async def request(self, call: calls.Call, **arguments: object) -> Answered:
         """The answer to a call, its parts assembled; raises the HubAnswerError of the answer's
-        error kind, ResponseLost when no answer comes within the session's deadline or across a
-        reconnect, and ValueError for arguments the call does not take, a bar read's timeframe among
-        them. An order_send's request names the MqlTradeRequest fields it sets; every other member
-        is zero."""
+        error kind, NotSent when its connection cannot send it now, ResponseLost when no answer
+        comes within the session's deadline or across a reconnect, and ValueError for arguments the
+        call does not take. An order_send's request names the MqlTradeRequest fields it sets; every
+        other member is zero."""
         if self._ws is None:
             raise RuntimeError("hub session: not connected")
         row = calls.CALLS[call]
@@ -245,7 +249,13 @@ class HubSession:
         count, body = calls.encode_arguments(row, arguments)
         if row.shape is calls.Shape.RATES:
             bar_series(arguments["timeframe"])
-        await self._greeting.wait()
+        if not self._is_greeted():
+            if self._reconnects or not self._ws.is_active():
+                raise NotSent(
+                    f"hub session: {call.name.lower()}: not sent: the connection is reconnecting"
+                )
+            else:
+                raise NotSent(f"hub session: {call.name.lower()}: not sent: awaiting its hello")
         request_id = self._next_request_id
         self._next_request_id += 1
         timer = self._loop.call_later(
@@ -256,7 +266,15 @@ class HubSession:
             flight.symbol = arguments["request"]["symbol"]
         self._in_flight[request_id] = flight
         try:
-            await self._send(binary.encode(binary.Request(request_id, call, count, body)))
+            sent = await self._send(binary.encode(binary.Request(request_id, call, count, body)))
+            if not sent:
+                if request_id in self._in_flight:
+                    self._end(request_id)
+                if flight.future.done():
+                    flight.future.exception()
+                else:
+                    flight.future.cancel()
+                raise NotSent(f"hub session: {call.name.lower()}: not sent: the write was refused")
         except asyncio.CancelledError:
             # A flight whose request may not have gone out is withdrawn; one whose request went out
             # is the session's to finish, its answer taken as any other once its caller has gone.
@@ -266,19 +284,13 @@ class HubSession:
             raise
         return await flight.future
 
-    async def deferring(
-        self, call: calls.Call, *, on_syncing: OnSyncing = OnSyncing.WAIT, **arguments: object
-    ) -> Answered:
+    async def deferring(self, call: calls.Call, **arguments: object) -> Answered:
         """The answer to a call, asked again after the delay each deferring answer gives until it is
         answered otherwise or the caller cancels."""
-        if not isinstance(on_syncing, OnSyncing):
-            raise ValueError("on_syncing is not an OnSyncing member")
         while True:
             try:
                 return await self.request(call, **arguments)
             except Deferred as deferred:
-                if isinstance(deferred, Syncing) and on_syncing is OnSyncing.RAISE:
-                    raise
                 self._log.debug(f"hub session: {deferred}; asking again")
                 await asyncio.sleep(deferred.retry_after_s)
 
@@ -294,25 +306,24 @@ class HubSession:
     async def _send_wanted(self) -> None:
         async with self._wanting:
             reconnects = self._reconnects
-            await self._send(binary.encode(binary.AdapterHello()))
-            for subscription in self._wanted:
-                await self._send(binary.encode(binary.Subscribe(self._op_id(), subscription)))
-            self._greeted = reconnects
-            # A reconnect while this resend ran leaves the next connection to its own hello.
-            if reconnects == self._reconnects:
-                self._greeting.set()
+            if await self._send(binary.encode(binary.AdapterHello())):
+                self._greeted = reconnects
+                for subscription in self._wanted:
+                    await self._send(binary.encode(binary.Subscribe(self._op_id(), subscription)))
 
-    async def _send(self, raw: bytes) -> None:
-        """Sends a frame, logging one NT's client refuses. It refuses at once while it holds the
-        connection not active, and the request that frame carried ends at its own deadline; a frame
-        it accepts before it notices a dropped link goes to its writer, which may hold it and send
-        it on the reconnected socket. NT's client turns a reconnected socket active before it calls
-        back, so a frame sent then can precede the hello: the hub refuses it and closes, and the
-        reconnect that follows starts over."""
+    async def _send(self, raw: bytes) -> bool:
+        """Sends a frame; one the connection drops is lost with it, and the reconnect resends the
+        wanted set and fails every request in flight. NT's client turns a reconnected socket active
+        before it calls back, and sends a frame it held through the outage at once, so that frame
+        can precede the hello: the hub refuses it and closes, and the reconnect that follows starts
+        over."""
         try:
             await self._ws.send(raw)
         except (WebSocketClientError, RuntimeError) as exc:
             self._log.info(f"hub session: a frame not sent, the reconnect starts over: {exc}")
+            return False
+        else:
+            return True
 
     def _on_message(self, raw: bytes) -> None:
         """Takes a frame from the hub: an answer to its request, a stream frame to the owner; logs a
@@ -429,11 +440,9 @@ class HubSession:
         self._loop.call_soon_threadsafe(self._on_reconnected)
 
     def _on_reconnected(self) -> None:
-        """Holds back every op and request until the new connection's hello, fails the requests in
-        flight, tells the owner, then sends the hello and the whole wanted set again and asks the
-        outcomes of the commands not yet settled."""
+        """Fails the requests in flight, tells the owner, then reasserts the session's desired
+        subscriptions after a new hello and asks the outcomes of unsettled commands."""
         self._reconnects += 1
-        self._greeting.clear()
         self._fail_in_flight(ResponseLost, "unanswered: the hub connection was lost")
         self._log.info("hub session: reconnected, subscribing again what is wanted")
         if self._on_reconnect is not None:
@@ -443,6 +452,14 @@ class HubSession:
     def _track(self, task: asyncio.Task) -> None:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _watch_connection(self) -> None:
+        # NT's pinned WebSocket API notifies reconnection, but offers no disconnection callback.
+        while True:
+            await asyncio.sleep(PING_INTERVAL_S)
+            if not self._ws.is_active() or self._ws.is_reconnecting():
+                self._greeted = None
+                self._fail_in_flight(ResponseLost, "unanswered: the connection dropped")
 
     async def _resume(self) -> None:
         await self._send_wanted()
@@ -506,6 +523,8 @@ def _raised(call: calls.Call, error: binary.AnswerError, last_error: int) -> Hub
         return NotReady(message, last_error, error.retry_after_ms / 1000)
     elif error.kind is ErrorKind.NO_PUBLISHER:
         return NoPublisher(message, last_error, error.retry_after_ms / 1000)
+    elif error.kind is ErrorKind.NOT_SERVED:
+        return NotServed(message, last_error)
     elif error.kind is ErrorKind.INVALID_WINDOW:
         return InvalidWindow(message, last_error)
     elif error.kind is ErrorKind.OVERFLOW:

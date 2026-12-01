@@ -51,8 +51,8 @@ void BeginBuild(const string phase, HistoryRequest *r)
 {
     probePhase = phase;
     probeClock = 0;
-    r.busyAt = 0;
-    FileWrite(probeFile, probePhase, "busy", probeClock, HUB_HISTORY_BUSY_S);
+    g_buildBusyAt = 0;
+    FileWrite(probeFile, probePhase, "busy", probeClock, BUSY_BUILD_S);
 }
 
 void EndBuild()

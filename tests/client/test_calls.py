@@ -14,7 +14,7 @@ ArgType = calls.ArgType
 _TICKS = np.dtype(list(mirror.TICKS.dtype))
 _BARS = np.dtype(list(BARS.dtype))
 
-SPAWNER_CALLS = {
+ACCOUNT_CALLS = {
     Call.ACCOUNT_INFO,
     Call.TERMINAL_INFO,
     Call.SYMBOLS_GET,
@@ -28,7 +28,8 @@ SPAWNER_CALLS = {
 HISTORY_CALLS = {Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE, Call.RANGES}
 # A position's deals, which the history EA answers at once.
 HISTORY_DEALS_CALLS = {Call.HISTORY_DEALS_RECOVER}
-PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK, Call.ORDER_SEND, Call.OUTCOMES}
+PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK, Call.OUTCOMES}
+EXECUTION_CALLS = {Call.ORDER_SEND}
 HUB_CALLS = {Call.COMMISSION_SCHEDULE, Call.TRADING_SESSIONS}
 
 
@@ -111,8 +112,9 @@ def test_each_call_is_served_by_the_role_the_design_gives_it():
         served.setdefault(row.role, set()).add(call)
 
     assert served == {
-        ChartRole.SPAWNER: SPAWNER_CALLS,
+        ChartRole.ACCOUNT: ACCOUNT_CALLS,
         ChartRole.PUBLISHER: PUBLISHER_CALLS,
+        ChartRole.EXECUTION: EXECUTION_CALLS,
         ChartRole.HISTORY: HISTORY_CALLS | HISTORY_DEALS_CALLS,
         None: HUB_CALLS,
     }
@@ -282,11 +284,11 @@ def test_a_terminal_info_drops_the_member_no_mql5_property_backs_and_a_result_it
             "XAUUSD",
         ),
         (Call.ORDER_SEND, {"request": calls.trade_request({"symbol": "US500#"})}, "US500#"),
-        (Call.POSITIONS_GET, {"symbol": "EURUSD"}, None),
+        (Call.POSITIONS_GET, {"symbol": "EURUSD"}, "EURUSD"),
         (Call.RANGES, {"symbol": "GBPUSD"}, "GBPUSD"),
         (Call.HISTORY_DEALS_RECOVER, {"position": 9001, "symbol": "AUDCAD"}, "AUDCAD"),
     ],
-    ids=["read", "history", "command", "spawner", "ranges", "recovery"],
+    ids=["read", "history", "command", "symbol-positions", "ranges", "recovery"],
 )
 def test_a_request_is_routed_by_its_calls_symbol(call, arguments, symbol):
     assert calls.routed_symbol(calls.CALLS[call], arguments) == symbol

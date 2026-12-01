@@ -434,7 +434,7 @@ async def test_a_running_read_finishes_and_the_chart_then_closes_at_once(
         assert not path.exists()
 
 
-async def test_the_pass_runs_once_at_broker_one_each_day_after_the_start_pass(
+async def test_daily_passes_and_same_day_file_changes_each_dispatch_due_months(
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
@@ -463,9 +463,25 @@ async def test_the_pass_runs_once_at_broker_one_each_day_after_the_start_pass(
         await chart_closed(ea, run_server)
         clock[1] += 700
         clock[0] = epoch("2026-11-11T03:00:00")
-        # An unrecorded month would be due if the scheduler incorrectly began another pass.
-        october = month_file(tmp_path, "202610")
         await no_chart_message(spawner)
+        assert path.exists()
+        october = month_file(tmp_path, "202610")
+        await eventually(lambda: not october.exists(), timeout=SWEEP_BOUND_S)
+        clock[1] += 600
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        october.write_bytes(b"downloaded")
+        await measured(ea)
+        await verify_month(ea, empty=True)
+        await eventually(lambda: "202610" in stored(tmp_path)["months"])
+        clock[1] += 900
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        await chart_closed(ea, run_server)
+        clock[1] += 700
         assert path.exists()
         assert october.exists()
         clock[0] = epoch("2026-11-11T23:00:00")
@@ -473,7 +489,7 @@ async def test_the_pass_runs_once_at_broker_one_each_day_after_the_start_pass(
             ChartRole.HISTORY, "EURUSD"
         )
         assert not path.exists()
-        assert not october.exists()
+        assert october.exists()
 
 
 async def test_an_empty_store_has_no_tick_era_claim_or_failure(tmp_path, clock, run_server):
@@ -886,6 +902,7 @@ async def test_deleting_one_symbols_months_does_not_wait_for_anothers(
         verified(port) as spawner,
     ):
         try:
+            account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
             await eventually(entered.is_set, timeout=SWEEP_BOUND_S)
             await eventually(lambda: not eurusd.exists(), timeout=1)
             assert audcad.exists()
@@ -919,6 +936,7 @@ async def test_deleting_one_symbols_months_does_not_wait_for_anothers(
                 await ea.close()
         finally:
             released.set()
+            await account.close()
 
 
 def test_dispatch_on_a_symbol_that_has_a_machine_raises(tmp_path):
@@ -1583,6 +1601,64 @@ async def test_a_consumer_leaving_first_download_does_not_lose_its_end(
             await chart_closed(ea, run_server)
             await eventually(lambda: not november.exists())
             assert october.exists()
+        finally:
+            await consumer.close()
+            await ea.close()
+
+
+async def test_an_empty_tick_directory_then_first_files_dispatches_in_the_same_day(
+    tmp_path, clock, run_server, monkeypatch, caplog
+):
+    symbol = "XAUUSD+"
+    directory = tmp_path / "broker" / "ticks" / symbol
+    directory.mkdir(parents=True)
+    swept = asyncio.Event()
+    recorded = asyncio.Event()
+    listing = TickStore.listing
+    persist = TickStore.persist
+
+    async def observed_listing(store):
+        result = await listing(store)
+        swept.set()
+        return result
+
+    async def observed_persist(store, records):
+        await persist(store, records)
+        if "202610" in records.get(symbol, {}).get("months", {}):
+            recorded.set()
+
+    monkeypatch.setattr(TickStore, "listing", observed_listing)
+    monkeypatch.setattr(TickStore, "persist", observed_persist)
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    async with run_server(history_store=tmp_path) as port, verified(port):
+        await asyncio.wait_for(swept.wait(), SWEEP_BOUND_S)
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, symbol)
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol=symbol)
+            request = await ea.request()
+            await ea.send(
+                answer(
+                    request.request_id,
+                    calls.Call.RANGES,
+                    (100_000, [], CLOCK.to_broker(epoch("2026-10-01T00:00:00"))),
+                )
+            )
+            await consumer.received()
+            persisted = tmp_path / ".mt5-connector/resync.json"
+            await eventually(persisted.exists, timeout=SWEEP_BOUND_S)
+            assert json.loads(persisted.read_text())[symbol]["synced_through"] == clock[0]
+            month_file(tmp_path, "202610", symbol=symbol)
+            month_file(tmp_path, "202611", symbol=symbol)
+            await eventually(
+                lambda: f"re-sync of {symbol}: due 202611" in caplog.text
+                and Cause.STORE.value in caplog.text,
+                timeout=SWEEP_BOUND_S,
+            )
+            await consumer.ask(2, calls.Call.RANGES, symbol=symbol)
+            assert (await consumer.received()).error.kind is binary.ErrorKind.SYNCING
+            await asyncio.wait_for(recorded.wait(), SWEEP_BOUND_S)
+            assert json.loads(persisted.read_text())[symbol]["months"] == {"202610": clock[0]}
         finally:
             await consumer.close()
             await ea.close()

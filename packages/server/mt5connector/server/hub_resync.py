@@ -93,11 +93,13 @@ class TickStore:
         self._root = root
 
     def snapshot(self) -> dict[str, set[str]]:
-        return {
-            path.name: {month.stem for month in path.glob("*.tkc")}
-            for path in sorted(self._root.glob("*/ticks/*"))
-            if path.is_dir()
-        }
+        listing = {}
+        for path in sorted(self._root.glob("*/ticks/*")):
+            if path.is_dir():
+                months = {month.stem for month in path.glob("*.tkc") if month.is_file()}
+                if months:
+                    listing[path.name] = months
+        return listing
 
     async def listing(self) -> dict[str, set[str]]:
         return await asyncio.to_thread(self.snapshot)
@@ -270,13 +272,13 @@ class Resync:
         self._expire_first_download(symbol)
         if (
             symbol in self._first_downloads
-            or symbol not in self._listing
+            or (symbol not in self._listing and symbol not in self._records)
             or symbol in self._machines
         ):
             return
         record = self._records.get(symbol, _Record())
         if record.synced_through:
-            for month in self._listing[symbol]:
+            for month in self._listing.get(symbol, set()):
                 if month not in record.months and _month_bounds(month)[1] <= self._clock.to_broker(
                     record.synced_through
                 ):
@@ -286,10 +288,10 @@ class Resync:
         appeared = record.synced_through > 0 and max(record.months.values(), default=0) <= (
             record.synced_through
         )
-        changed = self._examined_months.get(symbol) != self._listing[symbol]
-        if again or self._examined_day.get(symbol, -1) < scheduled or (appeared and changed):
+        changed = self._examined_months.get(symbol) != self._listing.get(symbol, set())
+        if again or self._examined_day.get(symbol, -1) < scheduled or changed:
             self._examined_day[symbol] = scheduled
-            self._examined_months[symbol] = set(self._listing[symbol])
+            self._examined_months[symbol] = set(self._listing.get(symbol, set()))
             due = self._due(symbol, scheduled * _DAY_S)
             if due:
                 self.dispatch(symbol, due, Cause.STORE if appeared else Cause.PASS)
@@ -308,7 +310,7 @@ class Resync:
         self._listing = await self._store.listing()
         for symbol in list(self._first_downloads):
             self._expire_first_download(symbol)
-        for symbol in self._listing:
+        for symbol in self._listing.keys() | self._records.keys():
             self._examine(symbol, now)
         for machine in list(self._machines.values()):
             deletion = self._retiring.get(machine.symbol, machine.deleting)
@@ -346,7 +348,11 @@ class Resync:
                     except Exception as failure:
                         self._failed(machine, str(failure), now)
                     else:
-                        self._listing[machine.symbol].difference_update(machine.months)
+                        remaining = self._listing.get(machine.symbol, set()) - set(machine.months)
+                        if remaining:
+                            self._listing[machine.symbol] = remaining
+                        else:
+                            self._listing.pop(machine.symbol, None)
                         for month in machine.written_back:
                             logger.info(
                                 "re-sync of %s: %s was written back during the wait; deleted again",
@@ -354,7 +360,7 @@ class Resync:
                                 month,
                             )
                         machine.written_back = ()
-                        machine.present = set(self._listing[machine.symbol])
+                        machine.present = remaining
                         elapsed = self._monotonic() - self._closed_at(machine.symbol)
                         self._transition(
                             machine,
@@ -370,7 +376,11 @@ class Resync:
                 ):
                     if not machine.opening:
                         machine.written_back = tuple(
-                            sorted(self._listing[machine.symbol].intersection(machine.months))
+                            sorted(
+                                self._listing.get(machine.symbol, set()).intersection(
+                                    machine.months
+                                )
+                            )
                         )
                     if machine.written_back:
                         self._transition(
@@ -436,7 +446,7 @@ class Resync:
 
     def _due(self, symbol: str, today: int) -> list[str]:
         record = self._records.get(symbol, _Record())
-        present = self._listing[symbol]
+        present = self._listing.get(symbol, set())
         months = present | record.months.keys()
         if record.outcome is Outcome.FAILED:
             months.add(record.month)
@@ -450,7 +460,7 @@ class Resync:
 
     def _ask(self, download: _Machine) -> None:
         if download.stage is Stage.WAITING and not download.opening:
-            download.present = set(self._listing[download.symbol])
+            download.present = set(self._listing.get(download.symbol, set()))
             download.opening = True
         if download.read is _Read.MEASURE:
             call = calls.Call.RANGES
@@ -490,7 +500,9 @@ class Resync:
                 self._failed(download, frame.error.message, now)
         elif download.read is _Read.MEASURE:
             missing = [
-                month for month in download.months if month not in self._listing[download.symbol]
+                month
+                for month in download.months
+                if month not in self._listing.get(download.symbol, set())
             ]
             if missing:
                 self._failed(download, f"the measurement did not restore {', '.join(missing)}", now)
@@ -562,7 +574,7 @@ class Resync:
             self._dirty = True
             del self._machines[download.symbol]
             self._examined_day[download.symbol] = self._scheduled(now)
-            self._examined_months[download.symbol] = set(self._listing[download.symbol])
+            self._examined_months[download.symbol] = set(self._listing.get(download.symbol, set()))
         else:
             download.attempt += 1
             download.read = _Read.MEASURE
@@ -579,7 +591,7 @@ class Resync:
         # A month present before the reopen can still be the terminal's local recording.
         restored = {
             month
-            for month in self._listing[download.symbol] - download.present
+            for month in self._listing.get(download.symbol, set()) - download.present
             if month in download.months
             or _month_bounds(month)[1] <= self._clock.to_broker(download.fetched_at)
         }

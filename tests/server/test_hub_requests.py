@@ -34,7 +34,7 @@ from mt5connector.server.hub_resync import Resync
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import ErrorKind
 from mt5connector.server.wire.history_wire import TICK_TIMEFRAME, Series
-from mt5connector.server.wire.push_wire import ChartRole, TransactionType
+from mt5connector.server.wire.push_wire import ChartRole, Stream, Subscription, TransactionType
 
 Call = calls.Call
 # Mid-July 2025 the broker's clock runs three hours ahead of true UTC.
@@ -124,6 +124,9 @@ async def test_before_a_verifying_sample_every_request_is_answered_not_ready_and
     assert body["ok"] is False
     assert body["result"] | {"sample_age_s": None} == {
         "spawner": False,
+        "account": False,
+        "chart_count": None,
+        "chart_limit": False,
         "clock": None,
         "sample_age_s": None,
         "bootstrap_missed": False,
@@ -137,10 +140,11 @@ async def test_before_a_verifying_sample_every_request_is_answered_not_ready_and
 async def test_after_a_verifying_sample_a_request_reaches_its_ea_and_health_is_200_with_the_load():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
+        account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
         consumer = await Consumer.connect(port)
 
         await consumer.ask(7, Call.ACCOUNT_INFO)
-        request = await spawner.request()
+        request = await account.request()
         status, body = await health_of(port)
 
         assert arguments_of(request) == (Call.ACCOUNT_INFO, {})
@@ -151,12 +155,14 @@ async def test_after_a_verifying_sample_a_request_reaches_its_ea_and_health_is_2
             1,
             False,
         )
-        assert result["pending"] == [{"role": "spawner", "symbol": "EURUSD", "requests": 1}]
+        assert result["account"] is True
+        assert result["pending"] == [{"role": "account", "symbol": "EURUSD", "requests": 1}]
         assert 0 <= result["sample_age_s"] < MAX_AGE_S
         assert result["clock"]["symbol"] == "EURUSD"
         assert abs(result["clock"]["skew_s"]) <= 1
         assert result["clock"]["offset_s"] == CLOCK.offset_at(int(time.time())).total_seconds()
         await consumer.close()
+        await account.close()
         await spawner.close()
     server.close()
 
@@ -213,6 +219,70 @@ async def test_health_answers_get_alone():
 
 
 # ── Routing ───────────────────────────────────────────────────────────────────
+
+
+async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its_chart():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        consumer = await Consumer.connect(port)
+        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
+        refused = await consumer.received(timeout=0.2)
+
+        assert refused.error.kind is ErrorKind.NOT_SERVED
+        assert refused.error.retry_after_ms is None
+        assert refused.error.message == "no execution EA is connected; chart requested"
+        assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
+
+        ea = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
+        request = await ea.request()
+        assert arguments_of(request)[0] is Call.ORDER_SEND
+        sent = zeroed(
+            calls.CALLS[Call.ORDER_SEND].layout,
+            retcode=mirror.TRADE_RETCODE_PLACED,
+            request_id=41,
+        )
+        await ea.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        reply = await consumer.received()
+        assert reply.error is None
+        assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == sent
+        await ea.close()
+        await consumer.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_the_command_guard_refuses_an_unverified_clock_while_a_read_still_defers():
+    hub, server, port = await run_hub()
+    consumer = await Consumer.connect(port)
+    await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
+    await consumer.ask(2, Call.SYMBOL_INFO_TICK, symbol="GUARD")
+    command, read = await consumer.received(), await consumer.received()
+
+    assert command.error.kind is ErrorKind.NOT_SERVED
+    assert command.error.retry_after_ms is None
+    assert command.error.message == "the broker clock is not verified"
+    assert error_of(read) == deferred(ErrorKind.NOT_READY)
+    await consumer.close()
+    server.close()
+
+
+async def test_an_ea_answering_not_served_is_refused_as_a_broken_frame():
+    hub, server, port = await run_hub()
+    ea = await publisher(port, "GUARD")
+    payload = b"\x00" * 8 + b"\x09\x00\x00"
+    raw = (
+        binary.HEADER.pack(binary.VERSION, binary.FrameKind.ANSWER, 2, 42, 0, len(payload))
+        + payload
+    )
+    await ea.ws.send(raw)
+
+    refusal = await ea.received()
+
+    assert isinstance(refusal, binary.Refusal)
+    assert "an EA answering not_served" in refusal.message
+    await ea.close()
+    server.close()
 
 
 async def test_a_request_no_ea_of_its_role_serves_is_deferred_at_once_and_its_chart_asked_once():
@@ -450,6 +520,7 @@ async def test_a_busy_holds_a_read_past_its_deadline_and_its_answer_within_the_b
 
 async def test_an_ea_whose_pongs_stop_is_dropped_and_its_requests_answered_ea_gone(monkeypatch):
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(ws_server, "PUBLISHER_PONG_TIMEOUT_S", 0.06)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -463,8 +534,22 @@ async def test_an_ea_whose_pongs_stop_is_dropped_and_its_requests_answered_ea_go
     await _end(peers, tasks)
 
 
+async def test_a_cold_publishers_pong_allowance_outlasts_the_ordinary_peer_timeout(monkeypatch):
+    monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(ws_server, "PUBLISHER_PONG_TIMEOUT_S", 0.12, raising=False)
+    hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
+    try:
+        await asyncio.sleep(0.09)
+        assert eurusd.closed is None
+        await eventually(lambda: eurusd.closed is not None)
+        assert _answers(peers[-1]) == [(9, ErrorKind.EA_GONE)]
+    finally:
+        await _end(peers, tasks)
+
+
 async def test_a_busy_holds_off_the_keepalive_until_its_bound_and_margin_pass(monkeypatch):
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(ws_server, "PUBLISHER_PONG_TIMEOUT_S", 0.06)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
     loop = asyncio.get_running_loop()
@@ -551,6 +636,7 @@ async def _end(peers, tasks) -> None:
 async def test_the_consumers_request_past_its_pending_bound_is_answered_overflow_at_once():
     hub, server, port = await run_hub(pending_bound=2)
     async with verified(port) as spawner:
+        account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
         consumer = await Consumer.connect(port)
 
         for request_id in (1, 2, 3):
@@ -559,6 +645,7 @@ async def test_the_consumers_request_past_its_pending_bound_is_answered_overflow
 
         assert (refused.request_id, error_of(refused)) == (3, (ErrorKind.OVERFLOW, None))
         await consumer.close()
+        await account.close()
         await spawner.close()
     server.close()
 
@@ -566,9 +653,11 @@ async def test_the_consumers_request_past_its_pending_bound_is_answered_overflow
 async def test_a_request_its_eas_queue_has_no_room_for_is_answered_overflow():
     hub = ws_server.Hub(CLOCK, settings(ea_queue_bound=1))
     spawner = Peer(stuck=True)
+    account = Peer(stuck=True)
     consumer = Peer()
-    tasks = [asyncio.create_task(hub.handler(peer)) for peer in (spawner, consumer)]
+    tasks = [asyncio.create_task(hub.handler(peer)) for peer in (spawner, account, consumer)]
     spawner.put_ea(binary.EaHello(ChartRole.SPAWNER, "EURUSD"))
+    account.put_ea(binary.EaHello(ChartRole.ACCOUNT, "EURUSD"))
     consumer.put_frame(binary.AdapterHello())
     for _ in range(8):
         spawner.put_ea(sample("EURUSD"))
@@ -582,9 +671,7 @@ async def test_a_request_its_eas_queue_has_no_room_for_is_answered_overflow():
     await settle()
 
     assert _answers(consumer) == [(3, ErrorKind.OVERFLOW)]
-    await consumer.close()
-    await asyncio.wait_for(tasks[1], timeout=1)
-    tasks[0].cancel()
+    await _end((spawner, account, consumer), tasks)
 
 
 # ── Answers ───────────────────────────────────────────────────────────────────
@@ -783,9 +870,29 @@ def ranges_store(tmp_path):
 
 def assert_ranges_facts(ranges):
     assert ranges.first_tick == UTC_EPOCH + 30
-    # The first tick is July 15 09:00:30 UTC; no month in that era has been verified.
-    assert ranges.claimable_through == 1_752_537_600
+    # The fixture has no tick files, so no store has appeared yet.
+    assert ranges.claimable_through == 0
     assert ranges.resync_failure == ""
+
+
+@pytest.mark.parametrize("has_file", [False, True], ids=["empty-directory", "first-file"])
+def test_a_claimable_store_edge_appears_with_its_first_tick_file(ranges_store, has_file):
+    if has_file:
+        (ranges_store / "broker/ticks/EURUSD/202507.tkc").write_bytes(b"tick history")
+    resync = Resync(
+        CLOCK,
+        settings(history_store=ranges_store),
+        ready=lambda: False,
+        release=lambda symbol: True,
+        closed_at=lambda symbol: 0,
+        monotonic=lambda: 0,
+        request=lambda call, arguments: False,
+    )
+    edge = resync.claimable_through("EURUSD", UTC_EPOCH + 30, int(time.time()))
+    if has_file:
+        assert edge == 1_752_537_600
+    else:
+        assert edge == 0
 
 
 def test_the_ranges_answer_names_the_records_latest_failure(ranges_store):
@@ -1086,10 +1193,10 @@ async def test_a_session_ending_at_0_is_kept_whatever_its_start():
     server.close()
 
 
-async def test_an_order_reaches_its_symbols_publisher_with_its_expiration_on_the_brokers_clock():
+async def test_an_order_reaches_the_execution_ea_with_its_expiration_on_the_brokers_clock():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
-        eurusd = await publisher(port)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
         consumer = await Consumer.connect(port)
         order = calls.trade_request(
             {"action": 5, "symbol": "EURUSD", "volume": 0.1, "price": 1.08, "type": 2}
@@ -1097,9 +1204,9 @@ async def test_an_order_reaches_its_symbols_publisher_with_its_expiration_on_the
         )
 
         await consumer.ask(6, Call.ORDER_SEND, request=order)
-        request = await eurusd.request()
+        request = await execution.request()
         sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
-        await eurusd.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
         reply = await consumer.received()
 
         assert arguments_of(request) == (
@@ -1108,7 +1215,82 @@ async def test_an_order_reaches_its_symbols_publisher_with_its_expiration_on_the
         )
         assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == sent
         await consumer.close()
-        await eurusd.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+def order_timing_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith(("order timing:", "transaction from:"))
+    ]
+
+
+async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
+    caplog.set_level(logging.INFO, logger=ws_server.__name__)
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        await consumer.subscribed(10, Subscription(Stream.TRADE_TRANSACTIONS))
+
+        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"comment": "one"}))
+        request = await execution.request()
+        held = dict(hub._order_timings)
+        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        await consumer.received()
+        await spawner.send(
+            binary.TradeTransaction(
+                zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+                zeroed(binary.TRADE_REQUEST, comment="one"),
+                zeroed(binary.TRADE_RESULT, request_id=11),
+            )
+        )
+        await consumer.received()
+
+        assert held == {}
+        assert hub._order_timings == {}
+        assert order_timing_lines(caplog) == []
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_with_order_timing_on_each_order_is_logged_and_dropped_as_it_ends(caplog):
+    caplog.set_level(logging.INFO, logger=ws_server.__name__)
+    hub, server, port = await run_hub(order_timing=True)
+    async with verified(port) as spawner:
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
+
+        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"comment": "one"}))
+        await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"comment": "two"}))
+        first, second = await execution.request(), await execution.request()
+        both = set(hub._order_timings)
+        await execution.send(answer(first.request_id, Call.ORDER_SEND, sent))
+        await consumer.received()
+        after_first = set(hub._order_timings)
+        lines_after_first = order_timing_lines(caplog)
+        await execution.send(answer(second.request_id, Call.ORDER_SEND, sent))
+        await consumer.received()
+
+        assert both == {first.request_id, second.request_id}
+        assert after_first == {second.request_id}
+        assert len(lines_after_first) == 1
+        assert f"hub_id={first.request_id} " in lines_after_first[0]
+        assert "comment=one " in lines_after_first[0]
+        assert hub._order_timings == {}
+        lines = order_timing_lines(caplog)
+        assert len(lines) == 2
+        assert "comment=two " in lines[1]
+        assert "H_WRITE=None" not in lines[1] and "H_ANSWER=None" not in lines[1]
+        await consumer.close()
+        await execution.close()
         await spawner.close()
     server.close()
 
@@ -1243,15 +1425,17 @@ async def test_a_last_part_the_hub_cannot_convert_still_ends_its_request_with_ea
 async def test_while_the_gate_is_shut_a_request_at_the_pending_bound_is_answered_not_ready():
     hub, server, port = await run_hub(pending_bound=1)
     async with verified(port) as spawner:
+        account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
         consumer = await Consumer.connect(port)
         await consumer.ask(1, Call.ACCOUNT_INFO)
-        await spawner.request()
+        await account.request()
     await asyncio.sleep(MAX_AGE_S * 1.5)
 
     await consumer.ask(2, Call.ACCOUNT_INFO)
 
     assert error_of(await consumer.received()) == deferred(ErrorKind.NOT_READY)
     await consumer.close()
+    await account.close()
     await spawner.close()
     server.close()
 

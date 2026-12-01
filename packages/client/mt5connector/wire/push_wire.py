@@ -13,6 +13,8 @@ from .history_wire import Series
 PING_INTERVAL_S = 10
 PING_TIMEOUT_INTERVALS = 3
 CLOSE_TIMEOUT_S = 10
+# A cold publisher's cursor read may synchronize for 45 s before it can answer a pong.
+PUBLISHER_PONG_TIMEOUT_S = 60
 
 # The hub's liveness route.
 HEALTH_PATH = "/health"
@@ -27,12 +29,14 @@ class Role(StrEnum):
 
 
 class ChartRole(StrEnum):
-    """What an EA serves, as its chart's template sets it: the spawner the account and the charts, a
-    publisher its symbol but its history, which a history EA serves."""
+    """What an EA serves: chart control, account reads, a symbol's live data, its history, or every
+    symbol's orders."""
 
     SPAWNER = "spawner"
     PUBLISHER = "publisher"
     HISTORY = "history"
+    ACCOUNT = "account"
+    EXECUTION = "execution"
 
 
 class ChartState(StrEnum):

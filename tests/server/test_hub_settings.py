@@ -36,6 +36,7 @@ def test_hub_settings_read_the_environment_with_defaults(tmp_path):
     assert settings.broker_tz == ZoneInfo("America/New_York")
     assert settings.broker_offset_hours == 7
     assert settings.chart_idle_seconds == 900
+    assert settings.order_timing is False
 
 
 def test_hub_settings_take_overrides(tmp_path):
@@ -46,11 +47,13 @@ def test_hub_settings_take_overrides(tmp_path):
             "MT5_BROKER_TZ": "Europe/Helsinki",
             "MT5_BROKER_OFFSET_HOURS": "0",
             "MT5_CHART_IDLE_SECONDS": "60",
+            "MT5_HUB_ORDER_TIMING": "1",
         }
     )
     assert settings.hub_port == 9100
     assert (settings.broker_tz, settings.broker_offset_hours) == (ZoneInfo("Europe/Helsinki"), 0)
     assert settings.chart_idle_seconds == 60
+    assert settings.order_timing is True
 
 
 @pytest.mark.parametrize("value", ["Mars/Olympus", "", "../etc/zone"])
@@ -94,6 +97,8 @@ def test_hub_settings_refuse_a_clock_setting_that_is_not_an_integer(variable, va
         ("MT5_HUB_CONSUMER_QUEUE_BOUND", "many"),
         ("MT5_HUB_EA_QUEUE_BOUND", "0"),
         ("MT5_HUB_PENDING_BOUND", "0"),
+        ("MT5_HUB_ORDER_TIMING", "true"),
+        ("MT5_HUB_ORDER_TIMING", "2"),
     ],
 )
 def test_hub_settings_name_the_variable_and_its_value_when_refusing(variable, value, tmp_path):

@@ -5,6 +5,7 @@ without reading the venue again."""
 import asyncio
 from decimal import Decimal
 
+import pytest
 from exec_harness import MAGIC, _history_holding, build, ours_deal
 from hub_double import eventually
 from nautilus_trader.common.enums import LogLevel
@@ -14,7 +15,7 @@ from nautilus_trader.model.identifiers import Venue
 from session_double import deal_added
 from venue_doubles import trade_deal
 
-from mt5connector.client import execution
+from mt5connector.client import errors, execution
 from mt5connector.client.events import (
     DealFigures,
     DealsRecovery,
@@ -126,6 +127,36 @@ async def test_each_reported_fill_publishes_its_deals_figures(exec_venue):
     ]
 
 
+async def test_a_failed_report_read_publishes_no_deals_figures(exec_venue):
+    h = build(exec_venue)
+    await h.connect()
+    ledger = _forwarded(h)
+    h.venue.history_deals_get.return_value = tuple(
+        ours_deal(ticket=7000 + n, order=9000 + n) for n in range(1, 6)
+    )
+
+    def orders(ticket):
+        if ticket == 9003:
+            raise errors.ResponseLost("orders_get: reset")
+        return ()
+
+    h.venue.orders_get.side_effect = orders
+
+    with pytest.raises(errors.ResponseLost):
+        await h.client.generate_fill_reports(
+            GenerateFillReports(
+                instrument_id=None,
+                venue_order_id=None,
+                start=None,
+                end=None,
+                command_id=UUID4(),
+                ts_init=0,
+            )
+        )
+
+    assert _figures(ledger) == []
+
+
 def test_a_deals_raw_row_renders_every_wire_field_as_its_exact_text():
     deal = calls.STRUCT_TYPES[mirror.StructName.TRADE_DEAL](
         **ours_deal(ticket=7331117, profit=-0.15, commission=-0.04, volume=0.01)._asdict()
@@ -225,6 +256,22 @@ async def test_a_recovery_past_the_read_deadline_publishes_nothing_and_is_logged
     assert [line for line in h.logged(LogLevel.WARNING) if "771" in line] == [
         "position 771: its deals were not recovered: TimeoutError()"
     ]
+
+
+async def test_a_recovery_the_hub_defers_is_asked_again_and_publishes_once(exec_venue):
+    h = build(exec_venue)
+    await h.connect()
+    ledger = _forwarded(h)
+    h.venue.history_deals_recover.side_effect = [
+        errors.NoPublisher("history_deals_recover: no history EA yet", 0, 0.005),
+        (ours_deal(ticket=871, order=771, position_id=771),),
+    ]
+
+    _recover(h, 771)
+    await h.drained()
+
+    assert h.venue.history_deals_recover.call_count == 2
+    assert [f.ticket for f in _figures(ledger)] == [871]
 
 
 async def test_a_malformed_recovery_publishes_nothing_of_it(exec_venue):

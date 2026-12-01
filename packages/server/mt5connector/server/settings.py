@@ -32,6 +32,7 @@ _VARIABLES = {
     "history_store": _Variable(
         "MT5_HISTORY_STORE", "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5/Bases"
     ),
+    "order_timing": _Variable("MT5_HUB_ORDER_TIMING", "0"),
 }
 _POSITIVE = (
     "chart_idle_seconds",
@@ -66,6 +67,8 @@ class HubSettings:
     resync_hour: int
     resync_reopen_seconds: float
     history_store: Path
+    # The burst test's timing records of each order, logged as it ends.
+    order_timing: bool
 
     def __post_init__(self) -> None:
         """Refuses a setting out of range, naming its environment variable and its value."""
@@ -96,6 +99,8 @@ def read_hub_settings(environ: Mapping[str, str]) -> HubSettings:
             values[setting.name] = _zone(variable.name, text)
         elif setting.name == "history_store":
             values[setting.name] = Path(text)
+        elif setting.name == "order_timing":
+            values[setting.name] = _switch(variable.name, text)
         else:
             values[setting.name] = _integer(variable.name, text)
     return HubSettings(**values)
@@ -106,6 +111,15 @@ def _integer(name: str, value: str) -> int:
         return int(value)
     except ValueError:
         raise SettingsError(f"{name}={value!r} is not an integer") from None
+
+
+def _switch(name: str, value: str) -> bool:
+    if value == "1":
+        return True
+    elif value == "0":
+        return False
+    else:
+        raise SettingsError(f"{name}={value!r} is not 0 or 1")
 
 
 def _zone(name: str, value: str) -> ZoneInfo:
