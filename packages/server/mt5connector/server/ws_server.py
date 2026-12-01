@@ -10,7 +10,8 @@ chart opens or its EA says hello; when each chart was last in use, and when the 
 told to close each chart whose close is pending, which outlives the chart's EA; the closes the
 re-sync owns; the UTC open of the last bar fanned out of each series; the latest commission schedule
 and trading sessions relayed for each symbol; the floors learned from ranges answers; the pending
-requests and clock gate. The history re-sync record alone is persisted on the history volume.
+requests and clock gate; with order timing on, the burst test's timing records of the orders in
+flight. The history re-sync record alone is persisted on the history volume.
 Nothing is replayed to a consumer that reconnects."""
 
 import asyncio
@@ -75,10 +76,13 @@ _CLOSE_BOUND_S = 30
 # consumer deferred on the chart asks again within one and is answered the failure.
 _FAILED_HOLD_RETRIES = 2
 _HOUR_S = 3_600
+# The roles one EA serves for the whole terminal, whatever its chart's symbol.
+_TERMINAL_ROLES = (ChartRole.SPAWNER, ChartRole.ACCOUNT, ChartRole.EXECUTION)
 
 logger = logging.getLogger(__name__)
 
 ChartKey = tuple[ChartRole, str | None]
+_EXECUTION = (ChartRole.EXECUTION, None)
 
 
 @dataclass
@@ -101,6 +105,19 @@ class _PassRead:
 
 
 @dataclass
+class _OrderTiming:
+    """The burst test's hub records of one order, in microseconds of the hub's monotonic clock:
+    its consumer frame's receipt, the start of its write to the execution EA, and its answer's
+    receipt."""
+
+    hub_id: int
+    symbol: str
+    comment: str
+    received_us: int
+    written_us: int | None = None
+
+
+@dataclass
 class _Ea:
     chart_role: ChartRole
     symbol: str
@@ -108,8 +125,9 @@ class _Ea:
 
     @property
     def key(self) -> tuple[ChartRole, str | None]:
-        """The role and symbol served; chart control and account reads are terminal-wide."""
-        if self.chart_role in (ChartRole.SPAWNER, ChartRole.ACCOUNT):
+        """The role and symbol served; chart control, account reads and orders are
+        terminal-wide."""
+        if self.chart_role in _TERMINAL_ROLES:
             return self.chart_role, None
         else:
             return self.chart_role, self.symbol
@@ -151,6 +169,10 @@ class Hub:
         self._first_ticks: dict[str, int] = {}
         self._repeated_hours = RepeatedHours()
         self._closing: set[asyncio.Task] = set()
+        # With order timing on, when the frame being handled was received, on the hub's monotonic
+        # clock.
+        self._frame_received_us = 0
+        self._order_timings: dict[int, _OrderTiming] = {}
         self._resync = Resync(
             clock,
             settings,
@@ -260,7 +282,7 @@ class Hub:
 
     def close_idle_charts(self) -> None:
         """Closes idle symbol charts, withdraws their unused opens, and renews pending closes past
-        their bound; the spawner and account charts stay open."""
+        their bound; the spawner, account and execution charts stay open."""
         self._finish_resync_closes()
         now = time.monotonic()
         # The spawner is read per key: a close that overflows its queue drops it mid-sweep.
@@ -286,7 +308,7 @@ class Hub:
             chart_role, symbol = key
             if (
                 self._spawner is not None
-                and chart_role not in (ChartRole.SPAWNER, ChartRole.ACCOUNT)
+                and chart_role not in _TERMINAL_ROLES
                 and key not in self._close_sent
                 and not self._in_use(key, now)
             ):
@@ -312,6 +334,8 @@ class Hub:
     # ── Frames ────────────────────────────────────────────────────────────────
 
     def _on_frame(self, ws, raw: str | bytes) -> None:
+        if self._settings.order_timing:
+            self._frame_received_us = _monotonic_us()
         if isinstance(raw, str):
             raise ValueError("a text frame")
         elif ws in self._eas:
@@ -391,6 +415,8 @@ class Hub:
         serving = self._served.get(ea.key) is ws
         publisher = ea.chart_role is ChartRole.PUBLISHER
         spawner = ea.chart_role is ChartRole.SPAWNER
+        if isinstance(frame, binary.TradeTransaction) and self._settings.order_timing:
+            self._transaction_received(ws, ea, frame, serving)
         if isinstance(frame, binary.EaHello):
             raise ValueError(f"a second hello from the {ea.chart_role} EA for {ea.symbol}")
         elif not serving:
@@ -559,7 +585,10 @@ class Hub:
     ) -> None:
         """Takes the spawner's answer to an open_chart or a close_chart: clears or records the
         failure to open a chart, or counts a chart it kept open in use for another idle period."""
-        key = (frame.chart_role, None if frame.chart_role is ChartRole.ACCOUNT else frame.symbol)
+        if frame.chart_role in _TERMINAL_ROLES:
+            key = (frame.chart_role, None)
+        else:
+            key = (frame.chart_role, frame.symbol)
         if isinstance(frame, binary.ChartOpened):
             logger.info("the spawner opened the %s chart of %s", frame.chart_role, frame.symbol)
             self._failed.pop(key, None)
@@ -618,7 +647,7 @@ class Hub:
         if self._spawner is not None and key not in self._sent and key not in self._failed:
             self._sent.add(key)
             chart_role, symbol = key
-            if chart_role is ChartRole.ACCOUNT:
+            if chart_role in _TERMINAL_ROLES:
                 symbol = self._eas[self._spawner].symbol
             logger.info("chart open sent: %s %s", chart_role, symbol)
             self._to_ea(self._spawner, binary.OpenChart(chart_role, symbol))
@@ -722,11 +751,12 @@ class Hub:
         symbol: str | None,
         source: calls.Source = calls.Source.SERVER_SYNCED,
     ) -> None:
-        """Sends a request to the EA serving its role and symbol; with none, has the spawner open
-        its chart and defers a read or refuses a command. Orders normally follow a publisher's
-        price subscription; refusing a command with no publisher guards an unavailable chart."""
+        """Sends a request to the EA serving its role and symbol, every order to the execution EA;
+        with none, has the spawner open its chart and defers a read or refuses a command."""
         if row.role is ChartRole.ACCOUNT and symbol is not None:
             key = (ChartRole.PUBLISHER, symbol)
+        elif row.role is ChartRole.EXECUTION:
+            key = _EXECUTION
         else:
             key = (row.role, symbol)
         state = self.use_chart(key)
@@ -737,6 +767,13 @@ class Hub:
             if row.wait is calls.Wait.HISTORY and not isinstance(ws, _PassRead):
                 pending.first_download = self._resync.join_first_download(symbol)
             pending.source = source
+            if row.call is calls.Call.ORDER_SEND and self._settings.order_timing:
+                self._order_timings[pending.hub_id] = _OrderTiming(
+                    pending.hub_id,
+                    symbol,
+                    arguments["request"]["comment"],
+                    self._frame_received_us,
+                )
             count, body = calls.encode_arguments(row, broker_arguments(row, arguments, self._clock))
             self._to_ea(ea, binary.Request(pending.hub_id, row.call, count, body))
         elif ea is not None:
@@ -746,8 +783,8 @@ class Hub:
             self._chart_failed(ws, client_id, key, row.wait)
         elif key[0] is ChartRole.ACCOUNT:
             self._deferred(ws, client_id, ErrorKind.NO_PUBLISHER, "no account EA is connected")
-        elif row.wait is calls.Wait.COMMAND:
-            message = f"no publisher for {symbol}; chart requested"
+        elif key[0] is ChartRole.EXECUTION:
+            message = "no execution EA is connected; chart requested"
             self._error(ws, client_id, 0, ErrorKind.NOT_SERVED, message)
         else:
             message = f"no {key[0]} EA for {symbol}; chart requested"
@@ -803,6 +840,8 @@ class Hub:
                 answer, request_id=pending.client_id, part=pending.next_part
             )
             self._to_consumer(pending.consumer, passed)
+            if self._settings.order_timing:
+                self._order_ended(pending.hub_id, answered=True)
         elif answer.part != pending.next_part:
             raise ValueError(
                 f"part {answer.part} of the answer to request {answer.request_id}, "
@@ -831,6 +870,8 @@ class Hub:
             if answer.last:
                 self._requests.remove(pending)
             self._to_consumer(pending.consumer, passed)
+            if answer.last and self._settings.order_timing:
+                self._order_ended(pending.hub_id, answered=True)
 
     def _busy(self, ws, ea: _Ea, busy: binary.Busy) -> None:
         """Moves a request's deadline and its EA's keepalive tolerance to the busy's bound, and
@@ -862,6 +903,58 @@ class Hub:
         self._error(
             pending.consumer, pending.client_id, pending.next_part, ErrorKind.TIMEOUT, message
         )
+        if self._settings.order_timing:
+            self._order_ended(pending.hub_id, answered=False)
+
+    def _order_ended(self, hub_id: int, *, answered: bool) -> None:
+        """Logs a timed order's records, with its answer's receipt when it was answered, and
+        forgets them."""
+        timing = self._order_timings.pop(hub_id, None)
+        if timing is not None:
+            if answered:
+                answered_us = self._frame_received_us
+            else:
+                answered_us = None
+            logger.info(
+                "order timing: hub_id=%d symbol=%s comment=%s H_RX=%d H_WRITE=%s H_ANSWER=%s",
+                timing.hub_id,
+                timing.symbol,
+                timing.comment,
+                timing.received_us,
+                timing.written_us,
+                answered_us,
+            )
+
+    def _transaction_received(
+        self, ws, ea: _Ea, frame: binary.TradeTransaction, serving: bool
+    ) -> None:
+        """Logs which EA connection sent a trade transaction, for the burst test's search for
+        verdicts reaching a consumer more than once."""
+        logger.info(
+            "transaction from: role=%s symbol=%s connection=%d serving=%s type=%d order=%d "
+            "deal=%d result_order=%d request_id=%d request_symbol=%s",
+            ea.chart_role,
+            ea.symbol,
+            ws.remote_address[1],
+            serving,
+            frame.transaction["type"],
+            frame.transaction["order"],
+            frame.transaction["deal"],
+            frame.result["order"],
+            frame.result["request_id"],
+            frame.request["symbol"],
+        )
+
+    def _writing(self, ws, raw: bytes) -> None:
+        """Stamps the start of an order's write to the execution EA."""
+        _version, kind, _flags, hub_id, _count, _length = binary.HEADER.unpack_from(raw)
+        timing = self._order_timings.get(hub_id)
+        if (
+            kind == binary.FrameKind.REQUEST
+            and timing is not None
+            and self._served.get(_EXECUTION) is ws
+        ):
+            timing.written_us = _monotonic_us()
 
     def _measured(
         self, pending: Pending, answer: binary.Answer, measured: calls.MeasuredFloors
@@ -981,7 +1074,10 @@ class Hub:
         """Sends a connection the frames queued for it, in the order they were queued."""
         try:
             while True:
-                await ws.send(await queue.get())
+                raw = await queue.get()
+                if self._settings.order_timing:
+                    self._writing(ws, raw)
+                await ws.send(raw)
         except ConnectionClosed:
             # The connection's handler logs the close and drops it.
             pass
@@ -1072,6 +1168,8 @@ class Hub:
                             ErrorKind.EA_GONE,
                             message,
                         )
+                    if self._settings.order_timing:
+                        self._order_ended(pending.hub_id, answered=False)
                 if ea.chart_role is ChartRole.SPAWNER:
                     self._spawner = None
                     self._chart_status = None
@@ -1079,7 +1177,7 @@ class Hub:
                     for key in list(self._close_sent):
                         if key not in self._resync_closing:
                             del self._close_sent[key]
-                elif ea.chart_role is ChartRole.ACCOUNT:
+                elif ea.chart_role in (ChartRole.ACCOUNT, ChartRole.EXECUTION):
                     self._request_chart(ea.key)
                 else:
                     if ea.chart_role is ChartRole.PUBLISHER:
@@ -1096,6 +1194,10 @@ class Hub:
                             ea.symbol,
                         )
                         self._close_chart(ea.key, now)
+
+
+def _monotonic_us() -> int:
+    return round(time.monotonic() * 1_000_000)
 
 
 def serve_hub(hub: Hub, host: str, port: int):

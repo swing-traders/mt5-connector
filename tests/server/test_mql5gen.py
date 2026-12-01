@@ -407,6 +407,7 @@ def test_the_chart_roles_are_numbered_as_the_templates_set_them_and_named_as_the
         "ROLE_PUBLISHER": 1,
         "ROLE_HISTORY": 2,
         "ROLE_ACCOUNT": 3,
+        "ROLE_EXECUTION": 4,
     }
     assert named == {f"ROLE_{role.name}": role.value for role in ChartRole}
     assert read == {role.value: f"ROLE_{role.name}" for role in ChartRole}
@@ -436,10 +437,10 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
         "RANGES",
         "HISTORY_DEALS_RECOVER",
     }
+    assert serves["ROLE_EXECUTION"] == {"ORDER_SEND"}
     assert serves["ROLE_PUBLISHER"] == {
         "SYMBOL_INFO",
         "SYMBOL_INFO_TICK",
-        "ORDER_SEND",
         "OUTCOMES",
         "POSITIONS_GET",
         "ORDERS_GET",

@@ -34,7 +34,7 @@ from mt5connector.server.hub_resync import Resync
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import ErrorKind
 from mt5connector.server.wire.history_wire import TICK_TIMEFRAME, Series
-from mt5connector.server.wire.push_wire import ChartRole, TransactionType
+from mt5connector.server.wire.push_wire import ChartRole, Stream, Subscription, TransactionType
 
 Call = calls.Call
 # Mid-July 2025 the broker's clock runs three hours ahead of true UTC.
@@ -221,7 +221,7 @@ async def test_health_answers_get_alone():
 # ── Routing ───────────────────────────────────────────────────────────────────
 
 
-async def test_the_command_guard_refuses_a_closed_publisher_and_requests_its_chart():
+async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its_chart():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         consumer = await Consumer.connect(port)
@@ -230,10 +230,10 @@ async def test_the_command_guard_refuses_a_closed_publisher_and_requests_its_cha
 
         assert refused.error.kind is ErrorKind.NOT_SERVED
         assert refused.error.retry_after_ms is None
-        assert refused.error.message == "no publisher for GUARD; chart requested"
-        assert await spawner.received() == binary.OpenChart(ChartRole.PUBLISHER, "GUARD")
+        assert refused.error.message == "no execution EA is connected; chart requested"
+        assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
 
-        ea = await publisher(port, "GUARD")
+        ea = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
         request = await ea.request()
         assert arguments_of(request)[0] is Call.ORDER_SEND
@@ -1193,10 +1193,10 @@ async def test_a_session_ending_at_0_is_kept_whatever_its_start():
     server.close()
 
 
-async def test_an_order_reaches_its_symbols_publisher_with_its_expiration_on_the_brokers_clock():
+async def test_an_order_reaches_the_execution_ea_with_its_expiration_on_the_brokers_clock():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
-        eurusd = await publisher(port)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
         consumer = await Consumer.connect(port)
         order = calls.trade_request(
             {"action": 5, "symbol": "EURUSD", "volume": 0.1, "price": 1.08, "type": 2}
@@ -1204,9 +1204,9 @@ async def test_an_order_reaches_its_symbols_publisher_with_its_expiration_on_the
         )
 
         await consumer.ask(6, Call.ORDER_SEND, request=order)
-        request = await eurusd.request()
+        request = await execution.request()
         sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
-        await eurusd.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
         reply = await consumer.received()
 
         assert arguments_of(request) == (
@@ -1215,7 +1215,82 @@ async def test_an_order_reaches_its_symbols_publisher_with_its_expiration_on_the
         )
         assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == sent
         await consumer.close()
-        await eurusd.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+def order_timing_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith(("order timing:", "transaction from:"))
+    ]
+
+
+async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
+    caplog.set_level(logging.INFO, logger=ws_server.__name__)
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        await consumer.subscribed(10, Subscription(Stream.TRADE_TRANSACTIONS))
+
+        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"comment": "one"}))
+        request = await execution.request()
+        held = dict(hub._order_timings)
+        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        await consumer.received()
+        await spawner.send(
+            binary.TradeTransaction(
+                zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+                zeroed(binary.TRADE_REQUEST, comment="one"),
+                zeroed(binary.TRADE_RESULT, request_id=11),
+            )
+        )
+        await consumer.received()
+
+        assert held == {}
+        assert hub._order_timings == {}
+        assert order_timing_lines(caplog) == []
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_with_order_timing_on_each_order_is_logged_and_dropped_as_it_ends(caplog):
+    caplog.set_level(logging.INFO, logger=ws_server.__name__)
+    hub, server, port = await run_hub(order_timing=True)
+    async with verified(port) as spawner:
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
+
+        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"comment": "one"}))
+        await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"comment": "two"}))
+        first, second = await execution.request(), await execution.request()
+        both = set(hub._order_timings)
+        await execution.send(answer(first.request_id, Call.ORDER_SEND, sent))
+        await consumer.received()
+        after_first = set(hub._order_timings)
+        lines_after_first = order_timing_lines(caplog)
+        await execution.send(answer(second.request_id, Call.ORDER_SEND, sent))
+        await consumer.received()
+
+        assert both == {first.request_id, second.request_id}
+        assert after_first == {second.request_id}
+        assert len(lines_after_first) == 1
+        assert f"hub_id={first.request_id} " in lines_after_first[0]
+        assert "comment=one " in lines_after_first[0]
+        assert hub._order_timings == {}
+        lines = order_timing_lines(caplog)
+        assert len(lines) == 2
+        assert "comment=two " in lines[1]
+        assert "H_WRITE=None" not in lines[1] and "H_ANSWER=None" not in lines[1]
+        await consumer.close()
+        await execution.close()
         await spawner.close()
     server.close()
 

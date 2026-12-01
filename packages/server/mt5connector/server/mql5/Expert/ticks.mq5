@@ -1,5 +1,5 @@
 // The chart's template assigns this EA its role: chart control, account-wide reads, a symbol's live
-// streams, or its measured history. Every frame it sends and reads is binary.
+// streams, its measured history, or every symbol's orders. Every frame it sends and reads is binary.
 #property script_show_inputs
 
 #include <MQL5Book/ws/wsclient.mqh>
@@ -14,9 +14,13 @@ input int PollMilliseconds = 16;
 input string ChartTemplate = "ticks.tpl";
 input string HistoryTemplate = "ticks_history.tpl";
 input string AccountTemplate = "ticks_account.tpl";
+input string ExecutionTemplate = "ticks_execution.tpl";
 // The whole time from a dead connection's last pong to the hub dropping it, while the hub's writes
 // to it drain: the hub's ping interval, ping timeout and close timeout together.
 input int HubPingTimeoutSec = 50;
+// The burst test's records of each order sent, printed after the drain that sent it; only the burst
+// test's image turns them on.
+input bool TimeOrders = false;
 
 // The most new ticks one read takes; the next read resumes where it stopped.
 #define TICK_BATCH 1000
@@ -97,6 +101,29 @@ struct Outcome
     uint requestId;
     uchar record[];
 };
+
+// The burst test's EA records of one order, in GetMicrosecondCount's microseconds: when the drain
+// took its request, and the OrderSendAsync call's start and return.
+struct OrderTiming
+{
+    ulong hubId;
+    int position;
+    ulong readAt;
+    ulong callAt;
+    ulong returnAt;
+    bool sent;
+    uint retcode;
+    uint requestId;
+    ulong magic;
+    string symbol;
+    string comment;
+};
+
+// The drain under way, counted from the EA's start, when it took the message being served, and the
+// orders it sent, printed once it ends.
+ulong g_pass = 0;
+ulong g_readAt = 0;
+OrderTiming g_orderTimings[];
 
 WebSocketClient<Hybi> *wss = NULL;
 bool g_helloSent = false;
@@ -1010,18 +1037,71 @@ void AnswerSymbolInfoTick(RequestArguments &arguments, Answer &answer)
     }
 }
 
+void RecordOrderTiming(const ulong requestId, const MqlTradeRequest &request, const bool sent,
+                       const MqlTradeResult &result, const ulong callAt, const ulong returnAt)
+{
+    const int position = ArraySize(g_orderTimings);
+    ArrayResize(g_orderTimings, position + 1);
+    g_orderTimings[position].hubId = requestId;
+    g_orderTimings[position].position = position;
+    g_orderTimings[position].readAt = g_readAt;
+    g_orderTimings[position].callAt = callAt;
+    g_orderTimings[position].returnAt = returnAt;
+    g_orderTimings[position].sent = sent;
+    g_orderTimings[position].retcode = result.retcode;
+    g_orderTimings[position].requestId = result.request_id;
+    g_orderTimings[position].magic = request.magic;
+    g_orderTimings[position].symbol = request.symbol;
+    g_orderTimings[position].comment = request.comment;
+}
+
 // Sends the request as it came; the answer means sent, and the REQUEST transaction carrying its
 // request_id is the venue's verdict. A request the terminal refuses itself is answered with the
 // result that says why.
-void AnswerOrderSend(RequestArguments &arguments, Answer &answer)
+void AnswerOrderSend(const ulong requestId, RequestArguments &arguments, Answer &answer)
 {
     MqlTradeResult result;
     ZeroMemory(result);
-    if (!OrderSendAsync(arguments.request, result))
-        PrintFormat("ticks: '%s' the terminal refused a trade request: error %d", _Symbol,
-                    GetLastError());
+    bool sent;
+    ulong callAt = 0;
+    ulong returnAt = 0;
+    if (TimeOrders)
+    {
+        callAt = GetMicrosecondCount();
+        sent = OrderSendAsync(arguments.request, result);
+        returnAt = GetMicrosecondCount();
+    }
+    else
+        sent = OrderSendAsync(arguments.request, result);
+    if (!sent)
+        PrintFormat("ticks: '%s' the terminal refused a trade request: error %d",
+                    arguments.request.symbol, GetLastError());
+    if (TimeOrders)
+        RecordOrderTiming(requestId, arguments.request, sent, result, callAt, returnAt);
     WriteTradeResult(answer.rows, result);
     answer.Record();
+}
+
+// Prints the order records of the drain that started at `started` and forgets them.
+void PrintOrderTimings(const ulong started)
+{
+    const int orders = ArraySize(g_orderTimings);
+    if (orders > 0)
+    {
+        PrintFormat("ticks: drain timing: pass=%I64u orders=%d E_START=%I64u E_END=%I64u", g_pass,
+                    orders, started, GetMicrosecondCount());
+        for (int i = 0; i < orders; i++)
+            PrintFormat("ticks: order timing: hub_id=%I64u pass=%I64u position=%d E_READ=%I64u "
+                        "E_CALL=%I64u E_RETURN=%I64u sent=%s retcode=%u request_id=%u "
+                        "symbol=%s magic=%I64u comment=%s",
+                        g_orderTimings[i].hubId, g_pass, g_orderTimings[i].position,
+                        g_orderTimings[i].readAt, g_orderTimings[i].callAt,
+                        g_orderTimings[i].returnAt, g_orderTimings[i].sent ? "true" : "false",
+                        g_orderTimings[i].retcode, g_orderTimings[i].requestId,
+                        g_orderTimings[i].symbol, g_orderTimings[i].magic,
+                        g_orderTimings[i].comment);
+        ArrayResize(g_orderTimings, 0);
+    }
 }
 
 // The outcome log's slot holding the request id's transaction, or -1.
@@ -1060,9 +1140,6 @@ void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &
         break;
     case HUB_CALL_SYMBOL_INFO_TICK:
         AnswerSymbolInfoTick(arguments, answer);
-        break;
-    case HUB_CALL_ORDER_SEND:
-        AnswerOrderSend(arguments, answer);
         break;
     case HUB_CALL_OUTCOMES:
         AnswerOutcomes(arguments, answer);
@@ -1126,6 +1203,9 @@ void Serve(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &ar
         break;
     case ROLE_HISTORY:
         ServeDeals(requestId, call, arguments, answer);
+        break;
+    case ROLE_EXECUTION:
+        AnswerOrderSend(requestId, arguments, answer);
         break;
     }
     SendAnswer(requestId, answer, GetLastError());
@@ -3663,7 +3743,8 @@ void IdentifyChart(const long chart, const string symbol)
                     chart, symbol, GetLastError());
         return;
     }
-    ENUM_CHART_ROLE roles[] = {ROLE_SPAWNER, ROLE_ACCOUNT, ROLE_PUBLISHER, ROLE_HISTORY};
+    ENUM_CHART_ROLE roles[] = {ROLE_SPAWNER, ROLE_ACCOUNT, ROLE_PUBLISHER, ROLE_HISTORY,
+                               ROLE_EXECUTION};
     for (int i = 0; i < ArraySize(roles); i++)
     {
         if (marker == Marker(roles[i]))
@@ -3871,6 +3952,8 @@ string TemplateOf(const ENUM_CHART_ROLE role)
         return AccountTemplate;
     else if (role == ROLE_HISTORY)
         return HistoryTemplate;
+    else if (role == ROLE_EXECUTION)
+        return ExecutionTemplate;
     else
         return ChartTemplate;
 }
@@ -4242,17 +4325,27 @@ void OnHubFrame(const uchar &data[])
 // Read what the hub sent
 void ReadHub()
 {
+    ulong started = 0;
+    if (TimeOrders)
+    {
+        g_pass++;
+        started = GetMicrosecondCount();
+    }
     // The library answers a ping and acknowledges a close only while it reads, and it reads nothing
     // while a message it holds is unread.
     IWebSocketMessage *msg = wss.readMessage(false);
     while (msg != NULL)
     {
+        if (TimeOrders)
+            g_readAt = GetMicrosecondCount();
         uchar data[];
         msg.getData(data);
         delete msg;
         OnHubFrame(data);
         msg = wss.readMessage(false);
     }
+    if (TimeOrders)
+        PrintOrderTimings(started);
 }
 
 // Publish the symbol's ticks since its cursor, a batch per frame

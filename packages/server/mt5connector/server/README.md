@@ -315,6 +315,7 @@ The entrypoint reads `MT5_MAX_BARS` and the hub the rest from the environment on
 | `MT5_HUB_CONSUMER_QUEUE_BOUND` | the most frames queued for a consumer; one more closes it | `10000` |
 | `MT5_HUB_EA_QUEUE_BOUND` | the most frames queued for an EA; a request past it is answered `overflow`, any other frame closes it | `10000` |
 | `MT5_HUB_PENDING_BOUND` | the most requests of one consumer pending at once; one more is answered `overflow` | `1000` |
+| `MT5_HUB_ORDER_TIMING` | `1` logs the burst test's timing records of each order as it ends, and which EA connection sent each trade transaction; `0` keeps none | `0` |
 
 The credentials reach the processes as environment variables at start; the image never carries them.
 

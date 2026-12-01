@@ -29,12 +29,14 @@ class Role(StrEnum):
 
 
 class ChartRole(StrEnum):
-    """What an EA serves: chart control, account reads, a symbol's live data, or its history."""
+    """What an EA serves: chart control, account reads, a symbol's live data, its history, or every
+    symbol's orders."""
 
     SPAWNER = "spawner"
     PUBLISHER = "publisher"
     HISTORY = "history"
     ACCOUNT = "account"
+    EXECUTION = "execution"
 
 
 class ChartState(StrEnum):

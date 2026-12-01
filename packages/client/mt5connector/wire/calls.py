@@ -246,7 +246,7 @@ CALLS: dict[Call, Row] = {
             Wait.READ,
         ),
         _package(
-            Call.ORDER_SEND, mirror.FunctionName.ORDER_SEND, ChartRole.PUBLISHER, Wait.COMMAND
+            Call.ORDER_SEND, mirror.FunctionName.ORDER_SEND, ChartRole.EXECUTION, Wait.COMMAND
         ),
         _package(
             Call.COPY_RATES_RANGE,
@@ -309,7 +309,8 @@ SymbolMarginRate = STRUCT_TYPES[mirror.StructName.SYMBOL_MARGIN_RATE]
 
 
 def routed_symbol(row: Row, arguments: dict[str, object]) -> str | None:
-    """The symbol whose EA serves a request, or whose relays answer it; None for account reads."""
+    """The symbol a request is of: the one whose EA serves it or whose relays answer it, and an
+    order's own; None for account reads."""
     if row.call in _SYMBOL_ACCOUNT_CALLS:
         return arguments.get("symbol")
     elif row.role is ChartRole.ACCOUNT:
