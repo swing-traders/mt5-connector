@@ -1613,14 +1613,22 @@ async def test_an_empty_tick_directory_then_first_files_dispatches_in_the_same_d
     directory = tmp_path / "broker" / "ticks" / symbol
     directory.mkdir(parents=True)
     swept = asyncio.Event()
+    recorded = asyncio.Event()
     listing = TickStore.listing
+    persist = TickStore.persist
 
     async def observed_listing(store):
         result = await listing(store)
         swept.set()
         return result
 
+    async def observed_persist(store, records):
+        await persist(store, records)
+        if "202610" in records.get(symbol, {}).get("months", {}):
+            recorded.set()
+
     monkeypatch.setattr(TickStore, "listing", observed_listing)
+    monkeypatch.setattr(TickStore, "persist", observed_persist)
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     async with run_server(history_store=tmp_path) as port, verified(port):
         await asyncio.wait_for(swept.wait(), SWEEP_BOUND_S)
@@ -1649,6 +1657,7 @@ async def test_an_empty_tick_directory_then_first_files_dispatches_in_the_same_d
             )
             await consumer.ask(2, calls.Call.RANGES, symbol=symbol)
             assert (await consumer.received()).error.kind is binary.ErrorKind.SYNCING
+            await asyncio.wait_for(recorded.wait(), SWEEP_BOUND_S)
             assert json.loads(persisted.read_text())[symbol]["months"] == {"202610": clock[0]}
         finally:
             await consumer.close()
