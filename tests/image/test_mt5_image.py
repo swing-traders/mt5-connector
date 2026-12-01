@@ -370,14 +370,6 @@ def _probe(port: int) -> subprocess.CompletedProcess:
     )
 
 
-def test_the_health_probe_passes_on_a_200_from_the_hubs_health() -> None:
-    with _answering(200) as (port, asked):
-        probe = _probe(port)
-
-    assert (probe.returncode, probe.stdout, probe.stderr) == (0, "", "")
-    assert asked == ["/health"]
-
-
 def test_the_health_probe_fails_on_a_503_naming_it() -> None:
     with _answering(503) as (port, asked):
         probe = _probe(port)

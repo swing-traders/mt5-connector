@@ -311,7 +311,7 @@ The credentials reach the processes as environment variables at start; the image
 
 - The Linux Python installs the one wheel of `mt5-connector-server` the build makes from the checkout. Nothing of this repository's runs under the Windows Python but the dialogs' driver, `image/terminal_gui.py`, on its standard library alone.
 - The hub's `/health` answers HTTP 200 while its spawner is connected and its verification of the clock stands, and 503 otherwise; the hub never exits on its clock.
-- The image's `HEALTHCHECK` runs `/opt/mt5/healthcheck.py` under the Linux Python every 30 s under a 5 s timeout: it asks `/health`, passes on HTTP 200 alone and otherwise prints what it got. The container is marked unhealthy after 3 failures in a row; failures within its first 360 s, which cover a cold boot of the terminal and the clock's first verification, do not count.
+- The image's `HEALTHCHECK` runs `/opt/mt5/healthcheck.py` under the Linux Python every 30 s under a 5 s timeout: it asks `/health`, then the terminal's `terminal_info` through the hub as a consumer, passes when `/health` answers HTTP 200 and the terminal reports itself connected to its trade server, printing its last ping as `ping_ms=<value>`, and otherwise prints what failed. The container is marked unhealthy after 3 failures in a row; failures within its first 360 s, which cover a cold boot of the terminal and the clock's first verification, do not count.
 
 ### Boot
 
@@ -644,7 +644,7 @@ It pins that:
 
 GUI and baked-state cases run the image's terminal bootstrap without a hub or startup script. Supervisor and GUI-failure cases pair a native startup-result double with a stubbed hub; authenticated spawner startup is certified by the functional tier.
 
-Its tests of the driver's menu and tab lookups, of the log tail — following the journal onto the next day's file, each line written verbatim as UTF-8 under its prefix, a restarted tail skipping what the logs hold at its first read, a half-written character at a restart or a stop — and of the health probe, passing on HTTP 200 alone and naming a 503 or a hub not listening, run without an image.
+Its tests of the driver's menu and tab lookups, of the log tail — following the journal onto the next day's file, each line written verbatim as UTF-8 under its prefix, a restarted tail skipping what the logs hold at its first read, a half-written character at a restart or a stop — and of the health probe naming a 503 or a hub not listening, run without an image. The health probe's tests against a real hub and a spawner double (`tests/server/test_health_probe.py`) pin it passing with `ping_ms=` for a connected terminal, and failing, naming why, for a terminal not connected, an answer carrying an error and one never given within the healthcheck timeout.
 
 ### Functional certification
 
