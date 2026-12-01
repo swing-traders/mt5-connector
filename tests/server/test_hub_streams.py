@@ -32,6 +32,8 @@ from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import FrameKind
 from mt5connector.server.wire.history_wire import Series
 from mt5connector.server.wire.push_wire import (
+    PING_INTERVAL_S,
+    PING_TIMEOUT_INTERVALS,
     ChartRole,
     ChartState,
     Stream,
@@ -208,16 +210,25 @@ async def test_a_bar_reaches_the_consumers_of_its_series_by_its_name_with_its_cl
     eurusd = await publisher(port)
     m5 = await Consumer.connect(port)
     m1 = await Consumer.connect(port)
-    await m5.subscribed(1, Subscription(Stream.BARS, "EURUSD", Series.M5))
-    await m1.subscribed(1, Subscription(Stream.BARS, "EURUSD", Series.M1))
+    try:
+        async with asyncio.TaskGroup() as receiving:
+            for consumer, series in ((m5, Series.M5), (m1, Series.M1)):
+                acknowledgment = receiving.create_task(
+                    consumer.received(timeout=PING_INTERVAL_S * PING_TIMEOUT_INTERVALS)
+                )
+                await consumer.send(
+                    binary.Subscribe(1, Subscription(Stream.BARS, "EURUSD", series))
+                )
+                assert await acknowledgment == binary.Ack(1)
 
-    await eurusd.send(binary.RatesBar("EURUSD", mirror.TIMEFRAME_M5, rates()))
+        await eurusd.send(binary.RatesBar("EURUSD", mirror.TIMEFRAME_M5, rates()))
 
-    assert await m5.received() == binary.Bar(
-        "EURUSD", Series.M5, rates(UTC_EPOCH) | {"time_close": UTC_EPOCH + 300}
-    )
-    await nothing(m1.ws)
-    await close_all(server, m5, m1, eurusd)
+        assert await m5.received() == binary.Bar(
+            "EURUSD", Series.M5, rates(UTC_EPOCH) | {"time_close": UTC_EPOCH + 300}
+        )
+        await nothing(m1.ws)
+    finally:
+        await close_all(server, m5, m1, eurusd)
 
 
 async def test_trade_transactions_reach_their_subscribers_in_order_their_expiration_in_true_utc():
