@@ -1,7 +1,7 @@
 """The execution client's recovery reads against the hub's pending bound: however many recoveries
 are asked, at most two are read at once, so an order and a fill's deal read find room on the
 connection beside them. The client runs over a real session on the real hub, its spawner, account,
-publisher and history EA on sockets of their own."""
+execution and history EA on sockets of their own."""
 
 import asyncio
 import sys
@@ -70,11 +70,11 @@ async def hub_with_eas(tmp_path, monkeypatch):
     async with verified(port) as spawner:
         account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
         history = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
-        publisher = await FakeEa.connect(port, ChartRole.PUBLISHER, "EURUSD")
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         try:
-            yield port, account, publisher, history
+            yield port, account, execution, history
         finally:
-            await publisher.close()
+            await execution.close()
             await history.close()
             await account.close()
             await spawner.close()
@@ -84,7 +84,7 @@ async def hub_with_eas(tmp_path, monkeypatch):
 async def test_two_held_recoveries_and_a_burst_leave_an_order_and_a_fills_deal_read_room(
     exec_venue, hub_with_eas
 ):
-    port, account, publisher, history = hub_with_eas
+    port, account, execution, history = hub_with_eas
     h = build(exec_venue)
     order = h.place(h.limit(), status=OrderStatus.SUBMITTED)
     resting = h.place(h.limit(price="1.07000"), ticket=9001)
@@ -124,14 +124,14 @@ async def test_two_held_recoveries_and_a_burst_leave_an_order_and_a_fills_deal_r
                 )
             )
         )
-        sent = await next_request(publisher, Call.ORDER_SEND)
+        sent = await next_request(execution, Call.ORDER_SEND)
         deal = ours_deal(ticket=7001, order=9001)
         h.conn._on_frame(deal_added(deal))
         read = await next_request(account, Call.HISTORY_DEALS_GET)
 
         # The order and the deal read are both at their EAs, beside the two held recoveries: four
         # pending on a bound of four, none refused.
-        await publisher.send(
+        await execution.send(
             answer(
                 sent.request_id, Call.ORDER_SEND, trade_result(request_id=41, order=9401)._asdict()
             )

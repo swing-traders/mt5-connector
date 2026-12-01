@@ -44,6 +44,7 @@ def settings(**overrides) -> HubSettings:
         "history_store": read_hub_settings(
             {"MT5_HISTORY_STORE": os.environ["MT5_HISTORY_STORE"]}
         ).history_store,
+        "order_timing": False,
     }
     return HubSettings(**(defaults | overrides))
 

@@ -68,7 +68,9 @@ spawner=$(role_value ROLE_SPAWNER)
 publisher=$(role_value ROLE_PUBLISHER)
 history=$(role_value ROLE_HISTORY)
 account=$(role_value ROLE_ACCOUNT)
+execution=$(role_value ROLE_EXECUTION)
 write_template ticks_spawner.tpl "$spawner"
 write_template ticks.tpl "$publisher"
 write_template ticks_history.tpl "$history"
 write_template ticks_account.tpl "$account"
+write_template ticks_execution.tpl "$execution"

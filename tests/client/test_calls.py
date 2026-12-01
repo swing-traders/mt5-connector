@@ -28,7 +28,8 @@ ACCOUNT_CALLS = {
 HISTORY_CALLS = {Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE, Call.RANGES}
 # A position's deals, which the history EA answers at once.
 HISTORY_DEALS_CALLS = {Call.HISTORY_DEALS_RECOVER}
-PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK, Call.ORDER_SEND, Call.OUTCOMES}
+PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK, Call.OUTCOMES}
+EXECUTION_CALLS = {Call.ORDER_SEND}
 HUB_CALLS = {Call.COMMISSION_SCHEDULE, Call.TRADING_SESSIONS}
 
 
@@ -113,6 +114,7 @@ def test_each_call_is_served_by_the_role_the_design_gives_it():
     assert served == {
         ChartRole.ACCOUNT: ACCOUNT_CALLS,
         ChartRole.PUBLISHER: PUBLISHER_CALLS,
+        ChartRole.EXECUTION: EXECUTION_CALLS,
         ChartRole.HISTORY: HISTORY_CALLS | HISTORY_DEALS_CALLS,
         None: HUB_CALLS,
     }
