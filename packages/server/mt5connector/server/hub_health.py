@@ -1,5 +1,5 @@
-"""The hub's liveness: the spawner and account EA connected, the server-time sample fresh and the
-broker clock verified; its body carries the clock and the load either way."""
+"""The hub's liveness: the spawner, account and execution EAs connected, the server-time sample
+fresh and the broker clock verified; its body carries the clock and the load either way."""
 
 import dataclasses
 from collections import Counter
@@ -14,6 +14,7 @@ def health(
     gate: ClockGate,
     spawner: bool,
     account: bool,
+    execution: bool,
     pending: list[Pending],
     labels: dict[object, tuple[str, str]],
     chart_status: ChartStatus | None,
@@ -24,6 +25,7 @@ def health(
     result = {
         "spawner": spawner,
         "account": account,
+        "execution": execution,
         "chart_count": None if chart_status is None else chart_status.count,
         "chart_limit": chart_status is not None and chart_status.count >= chart_status.capacity,
         "clock": None if gate.verification is None else dataclasses.asdict(gate.verification),
@@ -39,6 +41,8 @@ def health(
         error = "no spawner is connected"
     elif not account:
         error = "no account EA is connected"
+    elif not execution:
+        error = "no execution EA is connected"
     elif gate.verification is None:
         error = "the broker clock is not verified"
     elif not gate.is_fresh():

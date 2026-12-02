@@ -1,0 +1,78 @@
+"""The execution EA's startup, health and permanent chart lifetime."""
+
+import time
+from types import SimpleNamespace
+
+import pytest
+from ea_wire import FakeEa
+from hub_doubles import eventually, health_of, run_hub, verified
+
+from mt5connector.server import ws_server
+from mt5connector.server.wire import binary
+from mt5connector.server.wire.push_wire import ChartRole
+
+
+async def test_spawner_hello_requests_execution_beside_account_without_an_order():
+    hub, server, port = await run_hub()
+    spawner = await FakeEa.connect(port, ChartRole.SPAWNER, "EURUSD")
+    try:
+        assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
+        assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
+    finally:
+        await spawner.close()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_health_waits_for_execution_hello_and_names_it_again_on_disconnect():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
+        execution = None
+        try:
+            await eventually(lambda: (ChartRole.ACCOUNT, None) in hub._served)
+            status, body = await health_of(port)
+            assert status == 503
+            assert body["error"] == "no execution EA is connected"
+            assert body["result"]["execution"] is False
+
+            execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+            await eventually(lambda: (ChartRole.EXECUTION, None) in hub._served)
+            status, body = await health_of(port)
+            assert (status, body["ok"], body["result"]["execution"]) == (200, True, True)
+
+            await execution.close()
+            assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
+            status, body = await health_of(port)
+            assert status == 503
+            assert body["error"] == "no execution EA is connected"
+            assert body["result"]["execution"] is False
+        finally:
+            if execution is not None:
+                await execution.close()
+            await account.close()
+    server.close()
+    await server.wait_closed()
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_execution_chart_stays_open_past_idle_period(monkeypatch, connected):
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        execution = None
+        try:
+            if connected:
+                execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+                await eventually(lambda: (ChartRole.EXECUTION, None) in hub._served)
+            future = time.monotonic() + 1_000
+            monkeypatch.setattr(
+                ws_server, "time", SimpleNamespace(monotonic=lambda: future, time=time.time)
+            )
+            hub.close_idle_charts()
+            with pytest.raises(TimeoutError):
+                await spawner.received(timeout=0.05)
+        finally:
+            if execution is not None:
+                await execution.close()
+    server.close()
+    await server.wait_closed()

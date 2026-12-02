@@ -24,6 +24,7 @@ from hub_doubles import (
     settings,
     settle,
     verified,
+    verified_by,
 )
 from mirror_samples import BROKER_EPOCH, CLOCK, UTC_EPOCH
 
@@ -125,6 +126,7 @@ async def test_before_a_verifying_sample_every_request_is_answered_not_ready_and
     assert body["result"] | {"sample_age_s": None} == {
         "spawner": False,
         "account": False,
+        "execution": False,
         "chart_count": None,
         "chart_limit": False,
         "clock": None,
@@ -141,6 +143,7 @@ async def test_after_a_verifying_sample_a_request_reaches_its_ea_and_health_is_2
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         consumer = await Consumer.connect(port)
 
         await consumer.ask(7, Call.ACCOUNT_INFO)
@@ -163,6 +166,7 @@ async def test_after_a_verifying_sample_a_request_reaches_its_ea_and_health_is_2
         assert result["clock"]["offset_s"] == CLOCK.offset_at(int(time.time())).total_seconds()
         await consumer.close()
         await account.close()
+        await execution.close()
         await spawner.close()
     server.close()
 
@@ -223,7 +227,9 @@ async def test_health_answers_get_alone():
 
 async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its_chart():
     hub, server, port = await run_hub()
-    async with verified(port) as spawner:
+    spawner = await FakeEa.connect(port, ChartRole.SPAWNER, "EURUSD")
+    async with verified_by(spawner):
+        assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
         consumer = await Consumer.connect(port)
         await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
         refused = await consumer.received(timeout=0.2)
@@ -652,10 +658,14 @@ async def test_the_consumers_request_past_its_pending_bound_is_answered_overflow
 
 async def test_a_request_its_eas_queue_has_no_room_for_is_answered_overflow():
     hub = ws_server.Hub(CLOCK, settings(ea_queue_bound=1))
+    execution = Peer()
     spawner = Peer(stuck=True)
     account = Peer(stuck=True)
     consumer = Peer()
-    tasks = [asyncio.create_task(hub.handler(peer)) for peer in (spawner, account, consumer)]
+    tasks = [
+        asyncio.create_task(hub.handler(peer)) for peer in (execution, spawner, account, consumer)
+    ]
+    execution.put_ea(binary.EaHello(ChartRole.EXECUTION, "EURUSD"))
     spawner.put_ea(binary.EaHello(ChartRole.SPAWNER, "EURUSD"))
     account.put_ea(binary.EaHello(ChartRole.ACCOUNT, "EURUSD"))
     consumer.put_frame(binary.AdapterHello())
@@ -671,7 +681,7 @@ async def test_a_request_its_eas_queue_has_no_room_for_is_answered_overflow():
     await settle()
 
     assert _answers(consumer) == [(3, ErrorKind.OVERFLOW)]
-    await _end((spawner, account, consumer), tasks)
+    await _end((execution, spawner, account, consumer), tasks)
 
 
 # ── Answers ───────────────────────────────────────────────────────────────────

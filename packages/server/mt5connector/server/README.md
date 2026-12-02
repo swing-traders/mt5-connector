@@ -24,10 +24,11 @@ The hub (`mt5connector.server.ws_server`, port `MT5_HUB_PORT`) is the one endpoi
 |---|---|
 | `spawner` | the charts the hub requests and the transactions that name no symbol |
 | `account` | account-wide reads: account and terminal facts, the symbol list, open positions and orders without a named symbol, deal and order history |
-| `publisher` | one symbol: its ticks, closed bars and transactions, its reads, its trade commands and their outcomes, and its commission schedule and trading sessions |
+| `publisher` | one symbol: its ticks, closed bars and transactions, its reads and trade outcomes, and its commission schedule and trading sessions |
 | `history` | one symbol's history: its floors, bars and ticks |
+| `execution` | every symbol's trade commands |
 
-- The hub addresses an EA by its role and symbol, the spawner and account EA by their roles alone. The first EA to say hello for a role and symbol serves it; the hub answers a later one `duplicate`, closes it, and logs a warning. A refused duplicate's frames are dropped silently.
+- The hub addresses an EA by its role and symbol, the spawner, account and execution EAs by their roles alone. The first EA to say hello for a role and symbol serves it; the hub answers a later one `duplicate`, closes it, and logs a warning. A refused duplicate's frames are dropped silently.
 - The hub keeps no event store and replays nothing: a consumer that reconnects subscribes again and receives what is published from then on.
 - A frame the hub cannot handle — text, another version, out of its kind's layout, of a kind its sender's role does not send — is answered with an `error` frame and the connection closed with code 1002, logged as a warning; a frame of an unknown kind is logged and skipped.
 
@@ -185,10 +186,10 @@ A running re-sync owns its months until it ends; months becoming due meanwhile s
 - The hub verifies the broker clock against `server_time` samples from every serving EA, at any hour, market open or closed: a sample fresh for `MT5_CLOCK_SAMPLE_MAX_AGE_SECONDS`, from a terminal connected without a break for that long, its trade server within 120 s of the hub's clock, measured again every `MT5_CLOCK_CHECK_SECONDS`.
 - The terminal extrapolates the trade server's time from the clock it shares with the hub, so the comparison checks the offset the terminal learned from the trade server against the broker clock's schedule, whatever the host's clock reads.
 - Until a sample verifies it the hub answers reads `not_ready` and commands `not_served`. No verification by `MT5_CLOCK_BOOTSTRAP_SECONDS` after start, and a sample the clock contradicts, are logged as critical and leave the gate shut; the hub keeps serving, and a later verifying sample opens it.
-- `GET /health` on the hub's port answers HTTP 200 while the spawner and account EA are connected, the latest sample is fresh and the clock verified. Otherwise it answers HTTP 503 naming why; without the account EA it names "no account EA is connected". Another method answers 405.
-- Its body carries `spawner` and `account`, whether each is connected; `clock`, the verification's `symbol`, `trade_server`, `current`, `gmt`, `skew_s` and `offset_s`, or null; `sample_age_s`; `bootstrap_missed`; `in_flight`, the requests pending; and `pending`, each EA's `role`, `symbol` and `requests` pending.
+- `GET /health` on the hub's port answers HTTP 200 while the spawner, account and execution EAs are connected, the latest sample is fresh and the clock verified. Otherwise it answers HTTP 503 naming why; a missing account or execution EA is named as "no account EA is connected" or "no execution EA is connected". Another method answers 405.
+- Its body carries `spawner`, `account` and `execution`, whether each is connected; `clock`, the verification's `symbol`, `trade_server`, `current`, `gmt`, `skew_s` and `offset_s`, or null; `sample_age_s`; `bootstrap_missed`; `in_flight`, the requests pending; and `pending`, each EA's `role`, `symbol` and `requests` pending.
 - `chart_count` is the spawner's last reported count of listed charts plus pending teardowns, null before its first report and after its departure. `chart_limit` is true when that count reaches the terminal's capacity. Reaching capacity leaves a healthy hub at 200; it does not change the clock or connection checks.
-- The spawner's hello requests the account chart on its own symbol. That chart stays open and is requested again if its EA leaves; account reads defer until its EA says hello.
+- The spawner's hello requests the account and execution charts on its own symbol. Both charts stay open past the idle period and are requested again if their EAs leave. Account reads defer until the account EA says hello. An order with no execution EA is refused `not_served` at once with no retry delay, and its chart is requested.
 
 ### Streams, charts and relays
 
@@ -326,7 +327,7 @@ The credentials reach the processes as environment variables at start; the image
 | the hub | the image's Linux Python | `mt5-connector-hub`, or `python -m mt5connector.server.ws_server` |
 
 - The Linux Python installs the one wheel of `mt5-connector-server` the build makes from the checkout. Nothing of this repository's runs under the Windows Python but the dialogs' driver, `image/terminal_gui.py`, on its standard library alone.
-- The hub's `/health` answers HTTP 200 while its spawner is connected and its verification of the clock stands, and 503 otherwise; the hub never exits on its clock.
+- The hub's `/health` answers HTTP 200 while its spawner, account and execution EAs are connected and its verification of the clock stands with a fresh sample, and 503 otherwise; the hub never exits on its clock.
 - The image's `HEALTHCHECK` runs `/opt/mt5/healthcheck.py` under the Linux Python every 30 s under a 5 s timeout: it asks `/health`, passes on HTTP 200 alone and otherwise prints what it got. The container is marked unhealthy after 3 failures in a row; failures within its first 360 s, which cover a cold boot of the terminal and the clock's first verification, do not count.
 
 ### Boot

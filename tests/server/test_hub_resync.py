@@ -903,6 +903,7 @@ async def test_deleting_one_symbols_months_does_not_wait_for_anothers(
     ):
         try:
             account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
+            execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
             await eventually(entered.is_set, timeout=SWEEP_BOUND_S)
             await eventually(lambda: not eurusd.exists(), timeout=1)
             assert audcad.exists()
@@ -937,6 +938,7 @@ async def test_deleting_one_symbols_months_does_not_wait_for_anothers(
         finally:
             released.set()
             await account.close()
+            await execution.close()
 
 
 def test_dispatch_on_a_symbol_that_has_a_machine_raises(tmp_path):

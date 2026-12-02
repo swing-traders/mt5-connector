@@ -39,6 +39,7 @@ async def account_hub(monkeypatch):
     try:
         opened = await spawner.received()
         assert opened == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
+        assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
         relaying = asyncio.create_task(relay())
         await asyncio.wait_for(clock_verified.wait(), timeout=2.0)
         yield hub, port, spawner, consumer, peers
@@ -91,7 +92,8 @@ async def test_account_reads_defer_until_its_hello_and_health_names_the_missing_
     assert received.error is None
     assert received.count == 1
     status, body = await health_of(port)
-    assert status == 200
+    assert status == 503
+    assert body["error"] == "no execution EA is connected"
     assert body["result"]["account"] is True
 
 
@@ -138,7 +140,8 @@ async def test_a_busy_account_read_delays_neither_a_symbol_read_nor_a_chart_open
     await other.subscribed(3, Subscription(Stream.TICKS, "AUDUSD"))
     assert await spawner.received(timeout=0.2) == binary.OpenChart(ChartRole.PUBLISHER, "AUDUSD")
     status, body = await health_of(port)
-    assert status == 200
+    assert status == 503
+    assert body["error"] == "no execution EA is connected"
     assert body["result"]["pending"] == [{"role": "account", "symbol": "EURUSD", "requests": 1}]
 
 

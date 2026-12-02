@@ -256,6 +256,7 @@ class Hub:
                 self._gate,
                 self._spawner is not None,
                 (ChartRole.ACCOUNT, None) in self._served,
+                _EXECUTION in self._served,
                 self._requests.all(),
                 labels,
                 self._chart_status,
@@ -391,6 +392,8 @@ class Hub:
                         del self._close_sent[key]
                 if (ChartRole.ACCOUNT, None) not in self._served:
                     self._requested.add((ChartRole.ACCOUNT, None))
+                if _EXECUTION not in self._served:
+                    self._requested.add(_EXECUTION)
                 for key in sorted(self._requested):
                     self._request_chart(key)
             else:
