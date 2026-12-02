@@ -12,6 +12,7 @@ from functional.settings import write
 
 CAP = 5000
 DAY = 86_400
+SYMBOL = "EURUSD.a"
 
 
 def facts(path):
@@ -51,7 +52,7 @@ def provenance(output, captured, capped, clock):
         }
     return {
         "prepared_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "symbol": native.SYMBOL,
+        "symbol": SYMBOL,
         "clock": {"timezone": clock.tz.key, "offset_hours": clock.offset // timedelta(hours=1)},
         "terminal_build": live["terminal_build"][0],
         "first_tick_broker": first,
@@ -87,12 +88,13 @@ def prepare(arguments):
             [("five-days", 0, 0), ("minute-1424", 0, 0)],
             "live",
             output,
+            symbol=SYMBOL,
         )
         # MT5 persists period caches on terminal close, not when its native reads settle.
         capped = native.clone_history(
             arguments.image, arguments.name, raw, f"{arguments.name}-capped-bases"
         )
-        native.retire_m1_cache(arguments.image, capped)
+        native.retire_m1_cache(arguments.image, capped, symbol=SYMBOL)
         frame = native.collect(
             arguments.image,
             arguments.name,
@@ -102,6 +104,7 @@ def prepare(arguments):
             "capped",
             output,
             maxbars=CAP,
+            symbol=SYMBOL,
         )
     recorded = provenance(output, captured, frame, clock)
     recorded["image_id"] = native.podman(

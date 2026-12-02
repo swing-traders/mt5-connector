@@ -169,7 +169,8 @@ def test_shortened_cache_preparation_records_the_native_capped_frame(monkeypatch
         directory.mkdir()
         return directory
 
-    def m1_cache_bytes(image, clone):
+    def m1_cache_bytes(image, clone, *, symbol=prepare_tickgen.SYMBOL):
+        assert symbol == "BTCUSD.a"
         if not captured:
             raise prepare_tickgen.Unprepared("the running seed has not persisted its M1 cache")
         return 100

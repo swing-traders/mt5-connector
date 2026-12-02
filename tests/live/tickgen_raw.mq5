@@ -100,7 +100,8 @@ bool ReadBars(const string symbol, const long from, const long to, MqlRates &bar
     return settled;
 }
 
-bool NativeWindow(const string symbol, const string label, long &from, long &to, string &summary)
+bool NativeWindow(const string symbol, const string label, const long latest,
+                  long &from, long &to, string &summary)
 {
     MqlTick first[];
     const ulong started = GetTickCount64();
@@ -117,25 +118,23 @@ bool NativeWindow(const string symbol, const string label, long &from, long &to,
     }
     if (copied != 1 || error != 0)
         return false;
-    MqlTick latest;
-    if (!SymbolInfoTick(symbol, latest))
-        return false;
     const long firstFull = ((long)first[0].time / 60 + 1) * 60;
-    const long end = firstFull + 5 * 86400;
-    if (end > (long)latest.time - 15 * 60)
+    const long end = latest - 15 * 60;
+    const long start = end - 5 * 86400;
+    if (start < firstFull)
         return false;
     if (label == "five-days")
     {
-        from = firstFull;
+        from = start;
         to = end - 1;
     }
     else if (label == "minute-1424")
     {
         MqlRates bars[];
-        if (!ReadBars(symbol, firstFull + 2 * 86400, firstFull + 3 * 86400 - 1, bars))
+        if (!ReadBars(symbol, start, end - 1, bars))
             return false;
         bool found = false;
-        for (int i = 0; i < ArraySize(bars) && !found; i++)
+        for (int i = ArraySize(bars) - 1; i >= 0 && !found; i--)
         {
             if ((long)bars[i].time % 86400 == (14 * 60 + 24) * 60 && bars[i].tick_volume > 0)
             {
@@ -246,6 +245,9 @@ void OnStart()
         Sleep(1000);
     if (outcome == "" && m1First <= 0)
         outcome = "failed: M1's first date is not known";
+    MqlTick latest;
+    if (outcome == "" && !SymbolInfoTick(symbol, latest))
+        outcome = "failed: the latest native tick is not known";
     string summary = StringFormat("terminal_build %I64d\nm1_first %I64d\nmaxbars %I64d\n",
                                   TerminalInfoInteger(TERMINAL_BUILD), m1First,
                                   TerminalInfoInteger(TERMINAL_MAXBARS));
@@ -254,7 +256,7 @@ void OnStart()
         MqlTick ticks[];
         MqlRates bars[];
         if (froms[w] == 0 && tos[w] == 0
-            && !NativeWindow(symbol, labels[w], froms[w], tos[w], summary))
+            && !NativeWindow(symbol, labels[w], (long)latest.time, froms[w], tos[w], summary))
             outcome = StringFormat("failed: %s has no complete native real-tick window", labels[w]);
         else if (!ReadTicks(symbol, froms[w], tos[w], ticks))
             outcome = StringFormat("failed: %s ticks did not settle", labels[w]);
