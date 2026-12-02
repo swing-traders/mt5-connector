@@ -25,6 +25,7 @@ from nautilus_trader.model.identifiers import ClientId, InstrumentId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.portfolio.portfolio import Portfolio
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
+from send_double import FailingSend
 from session_double import deal_added, verdict_of
 from venue_doubles import (
     account_info,
@@ -530,6 +531,148 @@ async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_a
 
 
 # ── A reconnect ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["write failed", "write timed out", "completion lost"])
+@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.ORDER_SEND])
+async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
+    node, monkeypatch, call, kind
+):
+    received = asyncio.Event()
+    served = node.hub._served
+
+    async def seen(ws, request):
+        if request.call == call:
+            received.set()
+        await served(ws, request)
+
+    monkeypatch.setattr(node.hub, "_served", seen)
+    before = len(node.hub.asked(call))
+    node.hub.unanswered.add(call)
+    socket = FailingSend(node.conn.session._ws, call, kind, received=received)
+    node.conn.session._ws = socket
+    node.exec.recorded_log.reset_mock()
+    if call is Call.ACCOUNT_INFO:
+        with pytest.raises(ResponseLost):
+            await node.exec._refresh_account()
+    else:
+        await node.stop_placed()
+        assert [name for name in node.names() if name.startswith("Order")] == ["OrderSubmitted"]
+        assert node.exec.recorded_log.warning.call_count == 1
+    assert received.is_set()
+    assert socket.finished.is_set()
+    (original,) = node.hub.asked(call)[before:]
+
+    node.hub.unanswered.discard(call)
+    await drop(node.hub)
+    await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
+    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
+    assert all(frame.request_id != original.request_id for frame in node.hub.requests(1))
+    if call is Call.ORDER_SEND:
+        assert node.hub.asked(Call.ORDER_SEND) == [original]
+
+
+@pytest.mark.parametrize("kind", ["not active", "connection changed", "enqueue failed"])
+@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.ORDER_SEND])
+async def test_a_prewrite_refusal_fails_at_once_and_only_rejects_the_unsent_command(
+    node, call, kind
+):
+    before = len(node.hub.asked(call))
+    socket = FailingSend(node.conn.session._ws, call, kind)
+    node.conn.session._ws = socket
+    started = asyncio.get_running_loop().time()
+    if call is Call.ACCOUNT_INFO:
+        with pytest.raises(NotSent):
+            await node.exec._refresh_account()
+    else:
+        await node.stop_placed()
+        assert [name for name in node.names() if name.startswith("Order")] == [
+            "OrderSubmitted",
+            "OrderRejected",
+        ]
+        rejection = next(item for item in node.ledger if type(item).__name__ == "OrderRejected")
+        assert rejection.reason.startswith("not sent:")
+    assert asyncio.get_running_loop().time() - started < 0.05
+    assert socket.finished.is_set()
+    assert len(node.hub.asked(call)) == before
+
+    await drop(node.hub)
+    await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
+    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
+    assert node.hub.asked(Call.ORDER_SEND) == []
+
+
+@pytest.mark.parametrize("kind", [None, "write failed", "write timed out", "completion lost"])
+async def test_a_placed_answer_survives_a_late_send_result_and_recovers_its_outcome_once(
+    node, monkeypatch, kind
+):
+    received = asyncio.Event()
+    release = asyncio.Event()
+    quotes = node.quotes()
+    served = node.hub._served
+
+    async def seen(ws, request):
+        await served(ws, request)
+        if request.call == Call.ORDER_SEND:
+            await node.ticks()
+            received.set()
+
+    monkeypatch.setattr(node.hub, "_served", seen)
+    socket = FailingSend(
+        node.conn.session._ws, Call.ORDER_SEND, kind, received=received, release=release
+    )
+    node.conn.session._ws = socket
+    placing = asyncio.create_task(node.stop_placed())
+    try:
+        await asyncio.wait_for(received.wait(), 2)
+        # The quote follows PLACED on the same ordered connection.
+        await eventually(lambda: node.quotes() == quotes + 1)
+        release.set()
+        await asyncio.wait_for(placing, 2)
+        assert [name for name in node.names() if name.startswith("Order")] == ["OrderSubmitted"]
+        node.hub.outcomes = [node.refusal()]
+        await drop(node.hub)
+        await eventually(lambda: "OrderRejected" in node.names(), timeout=10)
+        (outcomes,) = node.hub.asked(Call.OUTCOMES)
+        assert calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)["request_ids"] == (41,)
+        await node.conn.session.ask_outstanding()
+        assert node.hub.asked(Call.OUTCOMES) == [outcomes]
+        assert len(node.hub.asked(Call.ORDER_SEND)) == 1
+        assert [name for name in node.names() if name.startswith("Order")] == [
+            "OrderSubmitted",
+            "OrderRejected",
+        ]
+    finally:
+        release.set()
+        await asyncio.gather(placing, return_exceptions=True)
+
+
+async def test_a_prewrite_recovery_refusal_publishes_nothing_and_leaves_placed_orders_outstanding(
+    node,
+):
+    await node.stop_placed()
+    figures = []
+    node.exec._msgbus.subscribe(topic=deals_topic(node.exec.venue), handler=figures.append)
+    node.exec.recorded_log.reset_mock()
+    socket = FailingSend(node.conn.session._ws, Call.HISTORY_DEALS_RECOVER, "not active")
+    node.conn.session._ws = socket
+
+    await node.exec._recover(DealsRecovery(position=771, symbol="EURUSD"))
+
+    assert socket.finished.is_set()
+    assert node.hub.asked(Call.HISTORY_DEALS_RECOVER) == []
+    assert figures == []
+    warnings = node.exec.recorded_log.warning.call_args_list
+    assert len(warnings) == 1
+    assert "not recovered" in warnings[0].args[0]
+    node.hub.outcomes = [node.refusal()]
+    await drop(node.hub)
+    await eventually(lambda: "OrderRejected" in node.names(), timeout=10)
+    (outcomes,) = node.hub.asked(Call.OUTCOMES)
+    assert calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)["request_ids"] == (41,)
+    await node.conn.session.ask_outstanding()
+    assert node.hub.asked(Call.OUTCOMES) == [outcomes]
+    assert len(node.hub.asked(Call.ORDER_SEND)) == 1
 
 
 async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_asks_outcomes_once(

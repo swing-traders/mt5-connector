@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from hub_double import HubDouble, asked, assert_frame_equal, eventually, tick_rows, zeroed
+from send_double import FailingSend, send_error
 from websockets.asyncio.server import serve
 
 from mt5connector.client import errors
@@ -198,11 +199,20 @@ class HeldSocket:
         self.hold = hold
         self.holding = asyncio.Event()
         self.released = asyncio.Event()
+        self.epoch = 0
 
     def is_active(self):
         return True
 
-    async def send(self, data):
+    def is_reconnecting(self):
+        return False
+
+    def connection_epoch(self):
+        return self.epoch
+
+    async def send_on_connection(self, data, connection_epoch):
+        if connection_epoch != self.epoch:
+            raise send_error("connection changed")
         if not self.sent:
             frame = binary.decode_hello(data)
         else:
@@ -211,6 +221,160 @@ class HeldSocket:
         if self.hold(frame) and not self.holding.is_set():
             self.holding.set()
             await self.released.wait()
+
+
+class EpochSocket:
+    """A writer which can replace its connection while one completion remains held."""
+
+    def __init__(self, hold=None, failure="write failed"):
+        self.epoch = 0
+        self.active = True
+        self.reconnecting = False
+        self.hold = hold
+        self.failure = failure
+        self.holding = asyncio.Event()
+        self.released = asyncio.Event()
+        self.attempted = []
+        self.received = []
+
+    def connection_epoch(self):
+        return self.epoch
+
+    def is_active(self):
+        return self.active
+
+    def is_reconnecting(self):
+        return self.reconnecting
+
+    async def send_on_connection(self, raw, connection_epoch):
+        if raw[1] == binary.FrameKind.HELLO:
+            frame = binary.decode_hello(raw)
+        else:
+            frame = binary.decode(raw, Sender.ADAPTER)
+        self.attempted.append((connection_epoch, frame))
+        if not self.active or self.reconnecting:
+            raise send_error("not active")
+        if connection_epoch != self.epoch:
+            raise send_error("connection changed")
+        if type(frame) is self.hold and not self.holding.is_set():
+            self.holding.set()
+            await self.released.wait()
+            raise send_error(self.failure)
+        self.received.append((connection_epoch, frame))
+
+
+@pytest.mark.parametrize("hold", [binary.AdapterHello, binary.Subscribe])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "not active",
+        "connection changed",
+        "enqueue failed",
+        "write failed",
+        "write timed out",
+        "completion lost",
+    ],
+)
+async def test_an_overtaken_resend_ends_on_failure_and_the_new_epoch_sends_the_whole_set(
+    hold, failure
+):
+    owner = Owner()
+    hub_session = HubSession(
+        config(1), asyncio.get_running_loop(), owner.on_frame, owner.on_reconnect, owner.log
+    )
+    wanted = [Subscription(Stream.TICKS, symbol) for symbol in ("EURUSD", "GBPUSD")]
+    for subscription in wanted:
+        await hub_session.subscribe(subscription)
+    socket = EpochSocket(hold, failure)
+    hub_session._ws = socket
+    hub_session._on_reconnected_off_loop()
+    await asyncio.wait_for(socket.holding.wait(), 1)
+
+    socket.epoch = 1
+    hub_session._on_reconnected_off_loop()
+    socket.released.set()
+    await eventually(lambda: len([epoch for epoch, _ in socket.received if epoch == 1]) == 3)
+    await asyncio.gather(*hub_session._tasks)
+
+    old = [frame for epoch, frame in socket.attempted if epoch == 0]
+    assert [type(frame) for frame in old] == (
+        [binary.AdapterHello]
+        if hold is binary.AdapterHello
+        else [binary.AdapterHello, binary.Subscribe]
+    )
+    current = [frame for epoch, frame in socket.received if epoch == 1]
+    assert current[0] == HELLO
+    assert [frame.subscription for frame in current[1:]] == wanted
+    assert owner.reconnects == 2
+
+
+async def test_a_delayed_native_callback_keeps_its_epoch_and_sends_nothing_when_obsolete():
+    owner = Owner()
+    hub_session = HubSession(
+        config(1), asyncio.get_running_loop(), owner.on_frame, owner.on_reconnect, owner.log
+    )
+    wanted = Subscription(Stream.TICKS, "EURUSD")
+    await hub_session.subscribe(wanted)
+    socket = EpochSocket()
+    hub_session._ws = socket
+
+    socket.epoch = 1
+    hub_session._on_reconnected_off_loop()
+    socket.epoch = 2
+    hub_session._on_reconnected_off_loop()
+    await eventually(lambda: len(socket.received) == 2)
+    await asyncio.gather(*hub_session._tasks)
+
+    assert socket.attempted == [(2, HELLO), (2, binary.Subscribe(1, wanted))]
+    assert owner.reconnects == 1
+
+
+@pytest.mark.parametrize("subscribe", [True, False], ids=["subscribe", "unsubscribe"])
+async def test_a_refused_subscription_change_is_left_to_the_next_epochs_wanted_set(subscribe):
+    owner = Owner()
+    hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
+    wanted = Subscription(Stream.TICKS, "EURUSD")
+    if not subscribe:
+        await hub_session.subscribe(wanted)
+    socket = EpochSocket()
+    hub_session._ws = socket
+    hub_session._on_reconnected_off_loop()
+    await eventually(lambda: len(socket.received) == (1 if subscribe else 2))
+    socket.hold = binary.Subscribe if subscribe else binary.Unsubscribe
+    socket.failure = "connection changed"
+    socket.released.set()
+
+    if subscribe:
+        await hub_session.subscribe(wanted)
+    else:
+        await hub_session.unsubscribe(wanted)
+    socket.epoch = 1
+    hub_session._on_reconnected_off_loop()
+    await eventually(lambda: any(epoch == 1 for epoch, _ in socket.received))
+    await asyncio.gather(*hub_session._tasks)
+
+    current = [frame for epoch, frame in socket.received if epoch == 1]
+    assert current[0] == HELLO
+    assert [frame.subscription for frame in current[1:]] == ([wanted] if subscribe else [])
+
+
+async def test_requests_during_reconnect_fail_before_the_connection_watch_notices():
+    owner = Owner()
+    hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
+    socket = EpochSocket()
+    hub_session._ws = socket
+    hub_session._on_reconnected_off_loop()
+    await eventually(lambda: socket.received == [(0, HELLO)])
+    socket.reconnecting = True
+    before = list(socket.attempted)
+
+    for call, arguments in (
+        (Call.ACCOUNT_INFO, {}),
+        (Call.ORDER_SEND, {"request": {"symbol": "EURUSD"}}),
+    ):
+        with pytest.raises(errors.NotSent, match="reconnecting"):
+            await asyncio.wait_for(hub_session.request(call, **arguments), 0.05)
+    assert socket.attempted == before
 
 
 @pytest.mark.parametrize("active", [False, True], ids=["closed", "active-reconnecting"])
@@ -296,7 +460,7 @@ async def test_an_unsubscribe_while_the_reconnect_resends_is_not_undone_by_it():
     socket = HeldSocket(lambda frame: getattr(frame, "subscription", None) == eurusd)
     hub_session._ws = socket
 
-    hub_session._on_reconnected()
+    hub_session._on_reconnected(socket.connection_epoch())
     await socket.holding.wait()
     unsubscribe = asyncio.ensure_future(hub_session.unsubscribe(gbpusd))
     await asyncio.wait({unsubscribe}, timeout=0.05)
@@ -313,7 +477,7 @@ async def test_after_a_reconnect_a_subscribe_waits_for_the_hello_and_rides_the_r
     socket = HeldSocket(lambda frame: False)
     hub_session._ws = socket
 
-    hub_session._on_reconnected()
+    hub_session._on_reconnected(socket.connection_epoch())
     await hub_session.subscribe(Subscription(Stream.TICKS, "GBPUSD"))
     await hub_session.unsubscribe(Subscription(Stream.TICKS, "EURUSD"))
     await asyncio.gather(*hub_session._tasks)
@@ -328,7 +492,7 @@ async def test_a_request_before_its_first_hello_is_not_sent():
     hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
     socket = HeldSocket(lambda frame: isinstance(frame, binary.AdapterHello))
     hub_session._ws = socket
-    resend = asyncio.create_task(hub_session._send_wanted())
+    resend = asyncio.create_task(hub_session._send_wanted(socket.connection_epoch()))
     await socket.holding.wait()
     try:
         with pytest.raises(
@@ -351,7 +515,7 @@ async def test_a_request_during_sixty_subscription_replay_is_sent_after_the_hell
         await hub_session.subscribe(subscription)
     socket = HeldSocket(lambda frame: isinstance(frame, binary.Subscribe))
     hub_session._ws = socket
-    hub_session._on_reconnected()
+    hub_session._on_reconnected(socket.connection_epoch())
     await socket.holding.wait()
     read = asyncio.create_task(hub_session.account_info())
     try:
@@ -378,27 +542,38 @@ async def test_a_request_during_sixty_subscription_replay_is_sent_after_the_hell
     ] == wanted
 
 
-@pytest.mark.parametrize("reconnect", [False, True])
-async def test_a_refused_request_write_fails_not_sent_with_no_flight(hub, reconnect):
+@pytest.mark.parametrize(
+    ("reconnect", "expected", "message"),
+    [
+        (False, errors.NotSent, "account_info: not sent:.*write"),
+        (True, ResponseLost, "account_info:.*connection was lost"),
+    ],
+)
+async def test_a_refused_write_preserves_the_first_flight_outcome(
+    hub, reconnect, expected, message
+):
     owner = Owner()
     hub_session = session(hub, owner)
     await hub_session.connect()
     connected_socket = hub_session._ws
 
     class RefusingSocket(HeldSocket):
-        async def send(self, raw):
+        async def send_on_connection(self, raw, connection_epoch):
             if raw[1] == binary.FrameKind.HELLO:
                 return
             if reconnect:
-                hub_session._on_reconnected()
-            raise hub_module.WebSocketClientError("write refused")
+                self.epoch += 1
+                hub_session._on_reconnected(self.epoch)
+            error = send_error("not active")
+            error.args = ("write refused",)
+            raise error
 
     socket = RefusingSocket(lambda frame: False)
     hub_session._ws = socket
     try:
-        with pytest.raises(ServerUnreachable, match="account_info: not sent:.*write") as caught:
+        with pytest.raises(ServerUnreachable, match=message) as caught:
             await asyncio.wait_for(hub_session.account_info(), 0.2)
-        assert type(caught.value) is errors.NotSent
+        assert type(caught.value) is expected
         assert socket.sent == []
         assert hub_session._in_flight == {}
     finally:
@@ -635,7 +810,7 @@ async def test_a_call_cancelled_while_its_request_is_sent_leaves_nothing_to_fail
     sending = asyncio.Event()
     never = asyncio.Event()
 
-    async def held(raw):
+    async def held(raw, epoch):
         sending.set()
         await never.wait()
 
@@ -652,13 +827,63 @@ async def test_a_call_cancelled_while_its_request_is_sent_leaves_nothing_to_fail
     assert reported == []
 
 
+@pytest.mark.parametrize("winner", ["reconnect", "disconnect", "expiry"])
+@pytest.mark.parametrize("kind", ["write failed", "write timed out", "completion lost"])
+async def test_an_ended_flight_ignores_a_late_send_failure(hub, monkeypatch, winner, kind):
+    owner = Owner()
+    hub_session = session(hub, owner)
+    await hub_session.connect()
+    loop = asyncio.get_running_loop()
+    reported = recorded(loop)
+    received = asyncio.Event()
+    release = asyncio.Event()
+    socket = FailingSend(
+        hub_session._ws, Call.ACCOUNT_INFO, kind, received=received, release=release
+    )
+    hub_session._ws = socket
+    deadline = 0.05
+    if winner == "expiry":
+        monkeypatch.setattr(hub_module, "_DEADLINES", {calls.Wait.READ: deadline})
+        monkeypatch.setattr(hub_module, "SESSION_MARGIN_S", 0)
+    reading = asyncio.create_task(hub_session.account_info())
+    try:
+        await asked(hub)
+        received.set()
+        if winner == "reconnect":
+            await hub.connections[0].close()
+            await eventually(lambda: owner.reconnects == 1)
+            message = "hub session: account_info: unanswered: the hub connection was lost"
+        elif winner == "disconnect":
+            await hub_session.disconnect()
+            message = "hub session: account_info: unanswered: the session disconnected"
+        else:
+            # Receipt follows timer registration, so this wait ends after the request's deadline.
+            await asyncio.sleep(deadline)
+            message = "hub session: account_info unanswered past the session's deadline"
+        release.set()
+        with pytest.raises(ResponseLost) as failed:
+            await asyncio.wait_for(reading, 1)
+        assert type(failed.value) is ResponseLost
+        assert str(failed.value) == message
+        assert "delivery unknown" not in str(failed.value)
+        assert socket.finished.is_set()
+        assert len(hub.asked(Call.ACCOUNT_INFO)) == 1
+    finally:
+        release.set()
+        await asyncio.gather(reading, return_exceptions=True)
+        if hub_session.connected:
+            await hub_session.disconnect()
+        await collected(loop)
+    assert reported == []
+
+
 async def cancelled_once_sent(hub, hub_session, monkeypatch, call) -> binary.Request:
     """Runs a call, cancels it once its request was sent, and gives the request the hub received."""
     sent_once = asyncio.Event()
     send = hub_session._send
 
-    async def sending(raw):
-        sent = await send(raw)
+    async def sending(raw, epoch):
+        sent = await send(raw, epoch)
         sent_once.set()
         return sent
 
@@ -1039,9 +1264,9 @@ async def test_a_resend_a_reconnect_overtakes_does_not_open_the_next_connection_
     socket = HeldSocket(lambda frame: isinstance(frame, binary.Subscribe))
     hub_session._ws = socket
 
-    hub_session._on_reconnected()
+    hub_session._on_reconnected(socket.connection_epoch())
     await socket.holding.wait()
-    hub_session._reconnects += 1
+    socket.epoch += 1
     socket.released.set()
     await asyncio.gather(*hub_session._tasks)
 
