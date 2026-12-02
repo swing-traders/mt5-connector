@@ -2,13 +2,18 @@ import argparse
 import json
 import shutil
 import subprocess
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import prepare_live
 import pytest
 
 from mt5connector.wire.broker_clock import BrokerClock
+
+FIRST = int(datetime(2026, 11, 20, tzinfo=UTC).timestamp())
+START = int(datetime(2026, 11, 25, 9, 45, tzinfo=UTC).timestamp())
+END = int(datetime(2026, 11, 30, 9, 45, tzinfo=UTC).timestamp())
+MINUTE = int(datetime(2026, 11, 27, 14, 24, tzinfo=UTC).timestamp())
 
 
 @pytest.fixture
@@ -19,9 +24,9 @@ def native_capture(tmp_path):
     frame.mkdir()
     (captured / "outcome.txt").write_text(
         "done\nterminal_build 6316\nm1_first 100\nmaxbars 100000000\n"
-        "first_tick 1795132800\nwindow_five-days 1795132860 1795564859\n"
-        "five-days 10000 7200\nfirst_tick 1795132800\n"
-        "window_minute-1424 1795357440 1795357499\nminute-1424 20 1\n"
+        f"first_tick {FIRST}\nwindow_five-days {START} {END - 1}\n"
+        f"five-days 10000 4320\nfirst_tick {FIRST}\n"
+        f"window_minute-1424 {MINUTE} {MINUTE + 59}\nminute-1424 20 1\n"
     )
     (frame / "outcome.txt").write_text(
         "done\nterminal_build 6316\nm1_first 1795317000\nmaxbars 5000\n"
@@ -35,12 +40,12 @@ def test_the_recorded_windows_and_cap_come_from_native_outcomes(native_capture, 
     clock = BrokerClock(ZoneInfo(timezone), timedelta(hours=offset))
     record = prepare_live.provenance(captured.parent, captured, frame, clock)
     assert record["windows"]["five-days"] == {
-        "from_broker": 1795132860,
-        "through_broker": 1795564859,
-        "start_utc": clock.to_utc(1795132860),
-        "end_utc_exclusive": clock.to_utc(1795564860),
+        "from_broker": START,
+        "through_broker": END - 1,
+        "start_utc": clock.to_utc(START),
+        "end_utc_exclusive": clock.to_utc(END),
         "ticks": 10000,
-        "bars": 7200,
+        "bars": 4320,
     }
     assert record["windows"]["minute-1424"]["bars"] == 1
     assert record["cap"] == {
@@ -83,7 +88,7 @@ def test_a_seed_is_capped_from_the_closed_native_capture(
     live_outcome = (captured / "outcome.txt").read_text()
     capped_outcome = (frame / "outcome.txt").read_text()
     seed = tmp_path / "seed"
-    history = seed / "server/history/BTCUSD.a"
+    history = seed / "server/history/EURUSD.a"
     history.mkdir(parents=True)
     (history / "2026.hcc").write_bytes(b"settled bar store")
     if persisted:
@@ -105,8 +110,11 @@ def test_a_seed_is_capped_from_the_closed_native_capture(
         volumes[clone] = destination
         return clone
 
-    def collect(image, name, env_file, clone, windows, capture, output, *, maxbars=100_000_000):
-        cache = volumes[clone] / "server/history/BTCUSD.a/cache"
+    def collect(
+        image, name, env_file, clone, windows, capture, output, *, maxbars=100_000_000, symbol
+    ):
+        assert symbol == "EURUSD.a"
+        cache = volumes[clone] / "server/history/EURUSD.a/cache"
         directory = output / f"raw-{capture}"
         directory.mkdir()
         if capture == "live":
@@ -143,9 +151,10 @@ def test_a_seed_is_capped_from_the_closed_native_capture(
     )
     recorded = json.loads((output / "provenance.json").read_text())
     assert recorded["capped_volume"] == "probe-capped-bases"
+    assert recorded["symbol"] == "EURUSD.a"
     assert (history / "2026.hcc").read_bytes() == b"settled bar store"
     if persisted:
         assert (history / "cache/M1.hc").read_bytes() == b"previous seed cache"
     assert (
-        volumes["probe-native-bases"] / "server/history/BTCUSD.a/cache/M1.hc"
+        volumes["probe-native-bases"] / "server/history/EURUSD.a/cache/M1.hc"
     ).read_bytes() == b"native cache persisted on close"

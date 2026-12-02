@@ -15,6 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import prepare_live
 import pytest
 import tickgen_capture
 import tickgen_oracle as oracle
@@ -476,7 +477,7 @@ def native_windows():
         pytest.skip("MT5_LIVE_PREPARED_DIR is not set")
     directory = Path(prepared)
     recorded = json.loads((directory / "provenance.json").read_text())
-    assert recorded["symbol"] == SYMBOL
+    assert recorded["symbol"] == prepare_live.SYMBOL
     for capture, files in recorded["captures"].items():
         for name, digest in files.items():
             assert hashlib.sha256((directory / capture / name).read_bytes()).hexdigest() == digest
@@ -496,6 +497,7 @@ async def test_each_real_tick_minute_matches_the_independent_native_capture(
     session, native_windows, window
 ):
     directory, recorded = native_windows
+    symbol = recorded["symbol"]
     began = recorded["windows"][window]["start_utc"]
     ended = recorded["windows"][window]["end_utc_exclusive"]
     clock = BrokerClock(
@@ -506,7 +508,7 @@ async def test_each_real_tick_minute_matches_the_independent_native_capture(
     assert sum(map(len, native.values())) == recorded["windows"][window]["ticks"]
     assert native, f"{window}: no native ticks"
     hub_session, _ = session
-    held = await ranges(hub_session)
+    held = (await synced(hub_session, Call.RANGES, symbol=symbol)).result
     assert held.first_tick > 0
     first_full_minute = (held.first_tick + MINUTE_S - 1) // MINUTE_S * MINUTE_S
     assert first_full_minute <= began < ended
@@ -519,7 +521,7 @@ async def test_each_real_tick_minute_matches_the_independent_native_capture(
             await synced(
                 hub_session,
                 Call.COPY_TICKS_RANGE,
-                symbol=SYMBOL,
+                symbol=symbol,
                 date_from=day,
                 date_to=until - 1,
                 flags=mirror.COPY_TICKS_ALL,
@@ -532,21 +534,25 @@ async def test_each_real_tick_minute_matches_the_independent_native_capture(
             answered.setdefault(opened, []).append(
                 tuple(tick[field] for field in tickgen_capture.TICK_FIELDS)
             )
-        expected = {minute: rows for minute, rows in native.items() if day <= minute < until}
+        expected = {}
+        for minute, rows in native.items():
+            selected = [row for row in rows if day <= row[0] < until]
+            if selected:
+                expected[minute] = selected
         assert set(answered) == set(expected), f"{window}: native minute coverage differs"
         for minute, rows in expected.items():
             assert answered[minute] == rows, f"{window}: native ticks differ at {_iso(minute)}"
-        compared += len(expected)
+        compared += sum(map(len, expected.values()))
         logger.info(
             "%s: %s to %s: compared %d native tick minutes",
-            SYMBOL,
+            symbol,
             _iso(day),
             _iso(until),
             len(expected),
         )
 
-    assert compared == len(native)
-    logger.info("%s: %d minutes match native ticks field for field and in order", SYMBOL, compared)
+    assert compared == sum(map(len, native.values()))
+    logger.info("%s: %d ticks match native ticks field for field and in order", symbol, compared)
 
 
 async def test_the_ranges_report_every_series_the_m1_floor_a_read_from_1970_begins_at(session):

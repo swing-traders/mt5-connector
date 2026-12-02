@@ -207,7 +207,7 @@ def clone_history(image: str, name: str, seed_volume: str, clone: str) -> str:
     return clone
 
 
-def m1_cache_bytes(image: str, clone: str) -> int:
+def m1_cache_bytes(image: str, clone: str, *, symbol: str = SYMBOL) -> int:
     """The size of the clone's single nonempty persisted M1 frame cache."""
     found = podman(
         "run",
@@ -220,23 +220,23 @@ def m1_cache_bytes(image: str, clone: str) -> int:
         f"{clone}:/bases:ro",
         image,
         "-c",
-        f"for cache in /bases/*/history/{SYMBOL}/cache/M1.hc; "
+        f"for cache in /bases/*/history/{symbol}/cache/M1.hc; "
         'do if [ -f "$cache" ]; then stat -c %s "$cache" || exit; fi; done',
     ).split()
     if len(found) != 1:
         raise Unprepared(
-            f"{clone} holds {len(found)} persisted {SYMBOL} M1 frame caches (cache/M1.hc); "
+            f"{clone} holds {len(found)} persisted {symbol} M1 frame caches (cache/M1.hc); "
             "expected one after native shutdown"
         )
     size = int(found[0])
     if size <= 0:
-        raise Unprepared(f"{clone} holds an empty persisted {SYMBOL} M1 frame cache (cache/M1.hc)")
+        raise Unprepared(f"{clone} holds an empty persisted {symbol} M1 frame cache (cache/M1.hc)")
     return size
 
 
-def retire_m1_cache(image: str, clone: str) -> int:
+def retire_m1_cache(image: str, clone: str, *, symbol: str = SYMBOL) -> int:
     """Set aside a closed terminal's persisted M1 cache and return its size."""
-    size = m1_cache_bytes(image, clone)
+    size = m1_cache_bytes(image, clone, symbol=symbol)
     podman(
         "run",
         "--rm",
@@ -248,7 +248,7 @@ def retire_m1_cache(image: str, clone: str) -> int:
         f"{clone}:/bases",
         image,
         "-c",
-        f"for cache in /bases/*/history/{SYMBOL}/cache/M1.hc; "
+        f"for cache in /bases/*/history/{symbol}/cache/M1.hc; "
         'do mv "$cache" "$cache.full" || exit; done',
     )
     return size
@@ -264,6 +264,7 @@ def collect(
     output: Path,
     *,
     maxbars: int = 100_000_000,
+    symbol: str = SYMBOL,
 ) -> Path:
     """The collector's capture of each broker window, read in its own terminal on the clone, under
     raw-`capture`."""
@@ -271,7 +272,7 @@ def collect(
     collector = output / "collector"
     parameters = collector / "tickgen_raw.txt"
     parameters.write_text(
-        SYMBOL + "\n" + "".join(f"{label} {lo} {hi}\n" for label, lo, hi in windows)
+        symbol + "\n" + "".join(f"{label} {lo} {hi}\n" for label, lo, hi in windows)
     )
     baked_ini = podman("run", "--rm", "--entrypoint", "cat", image, "/opt/mt5/setup.ini")
     setup = collector / "setup.ini"
