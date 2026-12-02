@@ -568,7 +568,7 @@ class TestLifecycleTransitions:
     ):
         saying_hello = asyncio.Event()
 
-        async def held(session) -> None:
+        async def held(session, epoch) -> None:
             saying_hello.set()
             await asyncio.Event().wait()
 

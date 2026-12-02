@@ -5,7 +5,7 @@ hub keeps nothing for a consumer that left.
 State: the subscriptions wanted, in the order they were first wanted; the next op id and request id;
 each request in flight with its call, its answer's parts so far, its deadline and the future its
 caller awaits; each command sent and not yet settled, by its MQL5 request id, with its symbol, kept
-across a disconnect; the reconnects NT's client has made, and the one the last hello greeted.
+across a disconnect; the native connection epoch the last hello greeted.
 Requests are sent immediately or fail unsent before their connection's hello. The wanted set is
 the session's desired state: its changes and replay hold one lock across their sends, in the order
 the set changed. A heartbeat check fails requests whose connection dropped: the hub answers nothing
@@ -17,6 +17,7 @@ import asyncio
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from nautilus_trader.core.nautilus_pyo3 import (
@@ -61,6 +62,15 @@ _DEADLINES = {
     calls.Wait.COMMAND: calls.COMMAND_DEADLINE_S,
     calls.Wait.HISTORY: calls.HISTORY_BUSY_S,
 }
+
+
+class _SendErrorKind(StrEnum):
+    NOT_ACTIVE = "not active"
+    CONNECTION_CHANGED = "connection changed"
+    ENQUEUE_FAILED = "enqueue failed"
+    WRITE_FAILED = "write failed"
+    WRITE_TIMED_OUT = "write timed out"
+    COMPLETION_LOST = "completion lost"
 
 
 @dataclass(frozen=True)
@@ -149,7 +159,6 @@ class HubSession:
         self._next_request_id = 1
         self._in_flight: dict[int, _InFlight] = {}
         self._outstanding: dict[int, str] = {}
-        self._reconnects = 0
         self._greeted: int | None = None
         self._tasks: set[asyncio.Task] = set()
         self._connection_watch: asyncio.Task | None = None
@@ -196,11 +205,12 @@ class HubSession:
         )
         self._connection_watch = self._loop.create_task(self._watch_connection())
         try:
-            await self._send_wanted()
+            greeted = await self._send_wanted(self._ws.connection_epoch())
         except BaseException:
             await self.disconnect()
             raise
-        self._track(self._loop.create_task(self.ask_outstanding()))
+        if greeted:
+            self._track(self._loop.create_task(self.ask_outstanding()))
 
     async def disconnect(self) -> None:
         """Closes the connection, failing every request in flight; the subscriptions stay wanted.
@@ -224,7 +234,9 @@ class HubSession:
             if subscription not in self._wanted:
                 self._wanted.append(subscription)
                 if self._is_greeted():
-                    await self._send(binary.encode(binary.Subscribe(self._op_id(), subscription)))
+                    await self._send(
+                        binary.encode(binary.Subscribe(self._op_id(), subscription)), self._greeted
+                    )
 
     async def unsubscribe(self, subscription: Subscription) -> None:
         """Stops wanting a stream, and unsubscribes it once the connection it rides has had its
@@ -233,7 +245,10 @@ class HubSession:
             if subscription in self._wanted:
                 self._wanted.remove(subscription)
                 if self._is_greeted():
-                    await self._send(binary.encode(binary.Unsubscribe(self._op_id(), subscription)))
+                    await self._send(
+                        binary.encode(binary.Unsubscribe(self._op_id(), subscription)),
+                        self._greeted,
+                    )
 
     async def request(self, call: calls.Call, **arguments: object) -> Answered:
         """The answer to a call, its parts assembled; raises the HubAnswerError of the answer's
@@ -249,8 +264,13 @@ class HubSession:
         count, body = calls.encode_arguments(row, arguments)
         if row.shape is calls.Shape.RATES:
             bar_series(arguments["timeframe"])
+        epoch = self._greeted
         if not self._is_greeted():
-            if self._reconnects or not self._ws.is_active():
+            if (
+                self._ws.connection_epoch()
+                or not self._ws.is_active()
+                or self._ws.is_reconnecting()
+            ):
                 raise NotSent(
                     f"hub session: {call.name.lower()}: not sent: the connection is reconnecting"
                 )
@@ -266,15 +286,12 @@ class HubSession:
             flight.symbol = arguments["request"]["symbol"]
         self._in_flight[request_id] = flight
         try:
-            sent = await self._send(binary.encode(binary.Request(request_id, call, count, body)))
-            if not sent:
-                if request_id in self._in_flight:
-                    self._end(request_id)
-                if flight.future.done():
-                    flight.future.exception()
-                else:
-                    flight.future.cancel()
-                raise NotSent(f"hub session: {call.name.lower()}: not sent: the write was refused")
+            failure = await self._send(
+                binary.encode(binary.Request(request_id, call, count, body)), epoch
+            )
+            if failure is not None and request_id in self._in_flight:
+                self._end(request_id)
+                _fail(flight, type(failure)(f"hub session: {call.name.lower()}: {failure}"))
         except asyncio.CancelledError:
             # A flight whose request may not have gone out is withdrawn; one whose request went out
             # is the session's to finish, its answer taken as any other once its caller has gone.
@@ -301,29 +318,43 @@ class HubSession:
 
     def _is_greeted(self) -> bool:
         """Whether the connection an op would ride has had its hello."""
-        return self._greeted == self._reconnects and self._ws.is_active()
+        return (
+            self._greeted is not None
+            and self._ws.is_active()
+            and not self._ws.is_reconnecting()
+            and self._greeted == self._ws.connection_epoch()
+        )
 
-    async def _send_wanted(self) -> None:
+    async def _send_wanted(self, epoch: int) -> bool:
         async with self._wanting:
-            reconnects = self._reconnects
-            if await self._send(binary.encode(binary.AdapterHello())):
-                self._greeted = reconnects
+            failure = await self._send(binary.encode(binary.AdapterHello()), epoch)
+            if failure is None:
+                self._greeted = epoch
                 for subscription in self._wanted:
-                    await self._send(binary.encode(binary.Subscribe(self._op_id(), subscription)))
+                    failure = await self._send(
+                        binary.encode(binary.Subscribe(self._op_id(), subscription)), epoch
+                    )
+                    if failure is not None:
+                        break
+            return failure is None
 
-    async def _send(self, raw: bytes) -> bool:
-        """Sends a frame; one the connection drops is lost with it, and the reconnect resends the
-        wanted set and fails every request in flight. NT's client turns a reconnected socket active
-        before it calls back, and sends a frame it held through the outage at once, so that frame
-        can precede the hello: the hub refuses it and closes, and the reconnect that follows starts
-        over."""
+    async def _send(self, raw: bytes, epoch: int) -> ServerUnreachable | None:
+        """Sends once on the captured connection; a write attempted leaves delivery unknown."""
         try:
-            await self._ws.send(raw)
-        except (WebSocketClientError, RuntimeError) as exc:
-            self._log.info(f"hub session: a frame not sent, the reconnect starts over: {exc}")
-            return False
+            await self._ws.send_on_connection(raw, epoch)
+        except WebSocketClientError as exc:
+            kind = _SendErrorKind(exc.kind)
+            self._log.info(f"hub session: frame send failed ({kind}): {exc}")
+            if kind in (
+                _SendErrorKind.NOT_ACTIVE,
+                _SendErrorKind.CONNECTION_CHANGED,
+                _SendErrorKind.ENQUEUE_FAILED,
+            ):
+                return NotSent(f"not sent: {exc}")
+            else:
+                return ResponseLost(f"delivery unknown: {exc}")
         else:
-            return True
+            return None
 
     def _on_message(self, raw: bytes) -> None:
         """Takes a frame from the hub: an answer to its request, a stream frame to the owner; logs a
@@ -437,17 +468,19 @@ class HubSession:
 
     def _on_reconnected_off_loop(self) -> None:
         # NT calls this on its own thread.
-        self._loop.call_soon_threadsafe(self._on_reconnected)
+        epoch = self._ws.connection_epoch()
+        self._loop.call_soon_threadsafe(self._on_reconnected, epoch)
 
-    def _on_reconnected(self) -> None:
+    def _on_reconnected(self, epoch: int) -> None:
         """Fails the requests in flight, tells the owner, then reasserts the session's desired
         subscriptions after a new hello and asks the outcomes of unsettled commands."""
-        self._reconnects += 1
+        if self._ws is None or epoch != self._ws.connection_epoch():
+            return
         self._fail_in_flight(ResponseLost, "unanswered: the hub connection was lost")
         self._log.info("hub session: reconnected, subscribing again what is wanted")
         if self._on_reconnect is not None:
             self._on_reconnect()
-        self._track(self._loop.create_task(self._resume()))
+        self._track(self._loop.create_task(self._resume(epoch)))
 
     def _track(self, task: asyncio.Task) -> None:
         self._tasks.add(task)
@@ -461,9 +494,9 @@ class HubSession:
                 self._greeted = None
                 self._fail_in_flight(ResponseLost, "unanswered: the connection dropped")
 
-    async def _resume(self) -> None:
-        await self._send_wanted()
-        await self.ask_outstanding()
+    async def _resume(self, epoch: int) -> None:
+        if await self._send_wanted(epoch):
+            await self.ask_outstanding()
 
     async def ask_outstanding(self) -> None:
         """Asks each symbol's publisher for the outcomes of the commands not yet settled, handing
