@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from functional.runtime import PERMISSIONS, SERVER_SELECTED, Runtime
+from functional.settings import Redactor
 
 
 class Response:
@@ -44,6 +45,70 @@ def test_health_requires_both_http_200_and_the_requested_server_check(runtime, m
     monkeypatch.setattr(runtime, "logs", lambda name, **kwargs: "hub started")
     with pytest.raises(RuntimeError, match="requested server check"):
         runtime.healthy("owned", 9000, seconds=1)
+
+
+@pytest.mark.parametrize("suffix", ["", " through Access Server"])
+def test_authorized_checks_the_raw_terminal_server_before_redaction(
+    runtime, monkeypatch, capsys, suffix
+):
+    runtime.redact = Redactor(
+        {"MT5_LOGIN": "12345678", "MT5_PASSWORD": "private", "MT5_SERVER": "Example-Demo"}
+    )
+    reads = []
+
+    def logs(name, **kwargs):
+        reads.append((name, kwargs))
+        return f"terminal: Network\t'12345678': authorized on Example-Demo{suffix}\n"
+
+    monkeypatch.setattr(runtime, "logs", logs)
+    runtime.authorized("owned", "Example-Demo", seconds=1)
+    assert reads == [("owned", {"since": "current"})]
+    assert capsys.readouterr().out == "owned: terminal authorized on [redacted]\n"
+
+
+def test_authorized_fails_immediately_naming_actual_and_configured_servers(runtime, monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "logs",
+        lambda name, **kwargs: (
+            "terminal: Network '12345678': authorized on Other-Demo through Access Server\n"
+        ),
+    )
+
+    def sleep(_seconds):
+        pytest.fail("a mismatching authorization must fail without waiting")
+
+    monkeypatch.setattr("functional.runtime.time.sleep", sleep)
+    with pytest.raises(
+        RuntimeError,
+        match="owned: terminal authorized on 'Other-Demo'; configured MT5_SERVER is 'Example-Demo'",
+    ):
+        runtime.authorized("owned", "Example-Demo", seconds=1)
+
+
+def test_authorized_fails_at_the_bound_without_a_terminal_authorization(runtime, monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        "functional.runtime.time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now,
+            sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+        ),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "logs",
+        lambda name, **kwargs: (
+            "mt5: the Login server dropdown selected the requested trade server\n"
+            "terminal: Network '12345678': authorization failed\n"
+        ),
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="owned: no terminal Network authorized line within 3 s.*'Example-Demo'",
+    ):
+        runtime.authorized("owned", "Example-Demo", seconds=3)
+    assert clock.now == 3
 
 
 def test_authentication_rejection_is_reported_at_the_health_bound(runtime, monkeypatch):
