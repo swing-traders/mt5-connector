@@ -132,6 +132,29 @@ class Runtime:
             f"last startup: {self.redact(last_startup)}"
         )
 
+    def authorized(self, name, server, *, seconds=600):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            state = self.observe(name)
+            for line in self.logs(name, since=state["StartedAt"]).splitlines():
+                authorized = re.search(
+                    r"\bNetwork\s+'[0-9]+': authorized on (.+?)(?: through [^\r\n]*)?$", line
+                )
+                if authorized is not None:
+                    actual = authorized.group(1)
+                    if actual != server:
+                        raise RuntimeError(
+                            f"{name}: terminal authorized on {actual!r}; "
+                            f"configured MT5_SERVER is {server!r}"
+                        )
+                    print(self.redact(f"{name}: terminal authorized on {actual}"), flush=True)
+                    return
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+        raise RuntimeError(
+            f"{name}: no terminal Network authorized line within {seconds} s "
+            f"for configured MT5_SERVER {server!r}"
+        )
+
     def permissions(self, name, *, seconds=90):
         deadline = time.monotonic() + seconds
         reported = None

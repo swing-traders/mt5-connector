@@ -709,6 +709,7 @@ def main() -> None:
             runtime.stream(["podman", "build", "--format=docker", "-t", image, str(timing)])
             built.append(image)
             port = runtime.boot(image, container, env_file, volume="mt5-functional-main-bases")
+            runtime.authorized(container, values["MT5_SERVER"])
             runtime.healthy(container, port)
             runtime.permissions(container)
             burst = Burst(

@@ -119,6 +119,7 @@ def run(values, runtime):
             built = True
             main_name = f"{stem}-main"
             port = runtime.boot(image, main_name, env_file, volume="mt5-functional-main-bases")
+            runtime.authorized(main_name, values["MT5_SERVER"])
             runtime.healthy(main_name, port)
             runtime.permissions(main_name)
             asyncio.run(round_trip(runtime, port, values))
@@ -160,6 +161,7 @@ def run(values, runtime):
                 maxbars=recorded["cap"]["requested"],
                 volume=recorded["capped_volume"],
             )
+            runtime.authorized(capped_name, values["MT5_SERVER"])
             runtime.healthy(capped_name, capped_port)
             runtime.permissions(capped_name)
             asyncio.run(prime(runtime, capped_port, values["MT5_LIVE_HUB_SYMBOL"]))
