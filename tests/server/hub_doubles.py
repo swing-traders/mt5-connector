@@ -100,6 +100,7 @@ async def verified(port: int, symbol="EURUSD"):
     verified; yields the spawner."""
     spawner = await FakeEa.connect(port, ChartRole.SPAWNER, symbol)
     assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, symbol)
+    assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, symbol)
 
     async def relay():
         with contextlib.suppress(websockets.ConnectionClosed):

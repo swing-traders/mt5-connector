@@ -11,6 +11,7 @@ async def test_chart_count_is_forgotten_when_the_spawner_leaves_and_reports_fres
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         await spawner.send(binary.ChartStatus(100, 100))
         await eventually(lambda: hub._chart_status == binary.ChartStatus(100, 100))
         status, body = await health_of(port)
@@ -34,5 +35,6 @@ async def test_chart_count_is_forgotten_when_the_spawner_leaves_and_reports_fres
             assert (body["result"]["chart_count"], body["result"]["chart_limit"]) == (2, False)
             await replacement.close()
         await account.close()
+        await execution.close()
     server.close()
     await server.wait_closed()
