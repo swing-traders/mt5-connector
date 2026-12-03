@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from ea_wire import FakeEa, answer, arguments_of
-from hub_doubles import Consumer, eventually, health, verified
+from hub_doubles import Consumer, eventually, health, run_hub, verified
 from mirror_samples import CLOCK
 
 from mt5connector.server import ws_server
@@ -1178,6 +1178,68 @@ async def test_an_ea_gone_in_use_is_not_a_close_and_the_due_re_sync_waits_for_it
             )
         finally:
             await consumer.close()
+
+
+@pytest.mark.parametrize(
+    ("disconnect", "rehello"),
+    [(False, False), (True, False), (True, True)],
+    ids=["closing-ea", "disconnected", "closing-ea-rehello"],
+)
+async def test_resync_close_defers_history_without_sending_or_reopening(
+    tmp_path, clock, disconnect, rehello
+):
+    month_file(tmp_path)
+    record(tmp_path, {"202611": clock[0]})
+    hub, server, port = await run_hub(history_store=tmp_path)
+    async with server, verified(port) as spawner:
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        other = await FakeEa.connect(port, ChartRole.HISTORY, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            request = await ea.request(timeout=SWEEP_BOUND_S)
+            await ea.send(answer(request.request_id, calls.Call.RANGES, (100_000, [], 0)))
+            assert (await consumer.received()).error is None
+            clock[0] = epoch("2026-11-10T23:00:00")
+            await hub._resync.sweep(clock[0])
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            if disconnect:
+                await ea.close()
+                await eventually(lambda: (ChartRole.HISTORY, "EURUSD") not in hub._served)
+            if rehello:
+                ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+                await eventually(lambda: (ChartRole.HISTORY, "EURUSD") in hub._served)
+            await consumer.ask(2, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            readers = [
+                asyncio.create_task(consumer.received(timeout=SWEEP_BOUND_S)),
+                asyncio.create_task(spawner.received(timeout=SWEEP_BOUND_S)),
+            ]
+            if not disconnect or rehello:
+                readers.append(asyncio.create_task(ea.request(timeout=SWEEP_BOUND_S)))
+            try:
+                done, _ = await asyncio.wait(readers, return_when=asyncio.FIRST_COMPLETED)
+                response = next(iter(done)).result()
+                assert isinstance(response, binary.Answer)
+                assert response.request_id == 2
+                assert response.error.kind is binary.ErrorKind.SYNCING
+                assert response.error.retry_after_ms > 0
+            finally:
+                for reader in readers:
+                    reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
+
+            await consumer.ask(3, calls.Call.RANGES, symbol="GBPUSD", source=calls.Source.TERMINAL)
+            await other.request(timeout=SWEEP_BOUND_S)
+            await other.close()
+            failure = await consumer.received(timeout=SWEEP_BOUND_S)
+            assert failure.request_id == 3
+            assert failure.error.kind is binary.ErrorKind.EA_GONE
+        finally:
+            await consumer.close()
+            await ea.close()
+            await other.close()
 
 
 async def test_a_terminal_request_is_routed_until_its_months_are_deleted_and_syncing_until_measured(
