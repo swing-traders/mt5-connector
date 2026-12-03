@@ -20,7 +20,7 @@ from mt5connector.wire.push_wire import PING_INTERVAL_S, PING_TIMEOUT_INTERVALS
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 
-CALL_BUSY_S = 60
+CALL_BUSY_S = 180
 QUEUE_BUSY_S = 15
 WAIT_BUSY_S = 16
 PAUSE_S = 120
@@ -98,7 +98,7 @@ async def test_a_cold_measurement_polling_over_seventy_seconds_keeps_its_request
     print(json.dumps({"symbol": symbol, "hub_busy_frames": records, "longest_poll_s": longest}))
     # A series-call busy would reset this window; only consecutive polling waits count.
     assert (
-        longest > CALL_BUSY_S + calls.BUSY_MARGIN_S
+        longest > 60 + calls.BUSY_MARGIN_S
     ), "the fixture did not exercise a measurement polling gap beyond the old series-call deadline"
 
 

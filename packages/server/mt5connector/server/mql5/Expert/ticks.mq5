@@ -37,12 +37,12 @@ input bool TimeOrders = false;
 #define BUSY_MARGIN_S 15
 // One-second poll plus scheduling margin: https://www.mql5.com/en/docs/common/sleep.
 #define BUSY_PAUSE_S (1 + BUSY_MARGIN_S)
-// The 45 s EA synchronisation wait plus margin: https://www.mql5.com/en/docs/series/copyticks.
-#define BUSY_COPY_TICKS_S 60
-// A 45 s EA sync wait plus margin: https://www.mql5.com/en/docs/series/timeseries_access.
-#define BUSY_COPY_RATES_S 60
+// Service bound beyond the documented wait: https://www.mql5.com/en/docs/series/copyticks.
+#define BUSY_COPY_TICKS_S 180
+// Service bound beyond the documented wait: https://www.mql5.com/en/docs/series/timeseries_access.
+#define BUSY_COPY_RATES_S 180
 // Service bound; no wait is specified: https://www.mql5.com/en/docs/trading/historyselect.
-#define BUSY_HISTORY_SELECT_S 30
+#define BUSY_HISTORY_SELECT_S 180
 // Row construction between calls, which no MT5 page bounds: a work-clock bound renewed while the
 // rows are built, covering two renewals and the margin.
 #define BUSY_BUILD_RENEWAL_S 10
