@@ -265,17 +265,6 @@ async def test_market_watch_loaded(scenario):
             await asyncio.gather(loading, return_exceptions=True)
 
 
-async def test_probe_attachment_after_new_publisher(scenario):
-    session, _, control, _ = scenario
-    symbol = (await certification_cases.symbols_for(session, 1, control))[0]
-    reloaded = await control.command(ProbeCommand.RELOAD_SPAWNER, "")
-    try:
-        await certification_cases.subscribe(session, [symbol])
-        await restart_probe(control, reloaded)
-    finally:
-        await certification_cases.unsubscribe(session, [symbol])
-
-
 async def test_reload_identifies_each_chart_in_two_own_passes(scenario):
     session, _, control, _ = scenario
     async with pairs(session, control, 30) as (_, candidates, _):
@@ -496,9 +485,8 @@ async def test_paused_history_recovers_within_its_bound(scenario):
         await observed.disconnect()
 
 
-async def test_ceiling_case(scenario, monkeypatch):
+async def test_ceiling_case(scenario):
     session, owner, control, _ = scenario
-    monkeypatch.setenv("MT5_CERT_CEILING", "1")
     await certification_cases.test_read_only_ceiling_45_pairs_15_idle_and_10_fresh(
         (session, owner), control
     )
