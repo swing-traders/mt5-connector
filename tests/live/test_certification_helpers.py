@@ -415,12 +415,13 @@ async def test_first_tick_probe_keeps_native_time_and_error_facts(monkeypatch):
     control.probe_file = "/probe/rows.tsv"
     monkeypatch.setattr("certification.time.monotonic_ns", lambda: 42)
     rows = (
-        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken\tvalue\tlast_error\tchart_count\n"
-        "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\n"
-        "1\tFIRST_TICK\tTEST\t0\t0\t0\t0\t0\t42\t1700463480123\t4403\t0\n"
-        "2\tSTORE_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700438400\t0\t0\n"
-        "3\tFRAME_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700463480\t0\t0\n"
-        "4\tACK\tTEST\t0\t0\t0\t0\t0\t42\t0\t0\t0\n"
+        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
+        "\tvalue\tlast_error\tchart_count\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
+        "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+        "1\tFIRST_TICK\tTEST\t0\t0\t0\t0\t0\t42\t1700463480123\t4403\t0\t0\t0\t0\t0\t0\t0\n"
+        "2\tSTORE_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700438400\t0\t0\t0\t0\t0\t0\t0\t0\n"
+        "3\tFRAME_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700463480\t0\t0\t0\t0\t0\t0\t0\t0\n"
+        "4\tACK\tTEST\t0\t0\t0\t0\t0\t42\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
     )
     control.run = AsyncMock(return_value=rows)
     facts = await control.first_tick("TEST", from_msc=1700438400000)
@@ -441,9 +442,10 @@ async def test_a_failed_stray_reports_its_native_error_and_chart_count():
     control.run = AsyncMock(
         return_value=(
             "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
-            "\tvalue\tlast_error\tchart_count\n"
-            "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\n"
-            "1\tFAILED\tTEST\t0\t0\t0\t0\t0\t42\t0\t4101\t99\n"
+            "\tvalue\tlast_error\tchart_count"
+            "\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
+            "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+            "1\tFAILED\tTEST\t0\t0\t0\t0\t0\t42\t0\t4101\t99\t0\t0\t0\t0\t0\t0\n"
         )
     )
     with pytest.raises(AssertionError, match="last_error=4101, chart_count=99"):

@@ -327,10 +327,11 @@ class ServerTime:
 
 @dataclass(frozen=True)
 class ChartStatus:
-    """The spawner's listed chart count and terminal chart capacity."""
+    """The spawner's chart count, capacity and latched native refusal count."""
 
     count: int
     capacity: int
+    refused_at: int
 
 
 @dataclass(frozen=True)
@@ -911,7 +912,7 @@ def _payload(
     elif kind is FrameKind.COMMISSIONS:
         frame = Commissions(_symbol(reader), read_schedule(reader))
     elif kind is FrameKind.CHART_STATUS:
-        frame = ChartStatus(reader.u32("count"), reader.u32("capacity"))
+        frame = ChartStatus(reader.u32("count"), reader.u32("capacity"), reader.u32("refused_at"))
         if frame.capacity == 0:
             raise CodecError("the terminal's chart capacity is zero")
     elif kind is FrameKind.SESSIONS:

@@ -129,6 +129,7 @@ async def test_before_a_verifying_sample_every_request_is_answered_not_ready_and
         "execution": False,
         "chart_count": None,
         "chart_limit": False,
+        "chart_limit_refused_at": None,
         "clock": None,
         "sample_age_s": None,
         "bootstrap_missed": False,

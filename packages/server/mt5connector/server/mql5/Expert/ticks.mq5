@@ -76,8 +76,8 @@ void FinishPass(const ulong started)
 {
     const ulong elapsed = GetTickCount64() - started;
     if (elapsed >= SLOW_TICK_MS)
-        PrintFormat("ticks: slow tick: %I64u ms (%s, %I64u ms)", elapsed,
-                    EnumToString(g_longestStep), g_longestStepMs);
+        PrintFormat("ticks: slow tick: %I64u ms (%s, %I64u ms), role=%s", elapsed,
+                    EnumToString(g_longestStep), g_longestStepMs, ChartRoleName(Role));
 }
 
 // The two session schedules a symbol states per weekday.
@@ -153,6 +153,7 @@ datetime g_barOpens[];
 long g_openedCharts[];
 ENUM_CHART_ROLE g_openedRoles[];
 string g_openedSymbols[];
+uint g_limitRefusedAt = 0;
 
 // Chart teardown and template loading finish after the call returns.
 ENUM_HUB_FRAME g_chartFrameKinds[];
@@ -189,6 +190,8 @@ enum ENUM_CLEANUP_PHASE
 };
 ENUM_CLEANUP_PHASE g_cleanupPhase = CLEANUP_CHARTS;
 bool g_cleanupStarted = false;
+bool g_cleanupReportRound = false;
+int g_cleanupListed = 0;
 long g_cleanupChart = -1;
 int g_cleanupSymbol = -1;
 long g_listedThisRound[];
@@ -197,6 +200,8 @@ long g_unallocatedThisRound[];
 long g_knownCharts[];
 string g_knownSymbols[];
 long g_strayCharts[];
+long g_unreadCharts[];
+int g_identifyFailures = 0;
 
 // The publisher's outcome log, a ring: g_outcomeNext is the slot the next transaction takes.
 Outcome g_outcomes[OUTCOME_RING];
@@ -254,18 +259,25 @@ void SendServerTime()
 
 uint ChartCount()
 {
-    uint count = (uint)ArraySize(g_closingCharts);
+    uint count = 0;
     for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
         count++;
+    for (int i = 0; i < ArraySize(g_closingCharts); i++)
+        if (!Listed(g_closingCharts[i]))
+            count++;
     return count;
 }
 
 void SendChartStatus()
 {
+    const uint count = ChartCount();
+    if (count < g_limitRefusedAt)
+        g_limitRefusedAt = 0;
     BinaryWriter frame;
     frame.Begin(HUB_FRAME_CHART_STATUS, 0, 0);
-    frame.U32(ChartCount());
+    frame.U32(count);
     frame.U32(CHARTS_MAX);
+    frame.U32(g_limitRefusedAt);
     frame.Seal(0);
     Send(frame);
 }
@@ -1691,12 +1703,9 @@ int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int ti
         copied = CopyTicksRange(r.symbol, ticks, r.flags, (ulong)from, (ulong)toOrCount);
         break;
     case READ_EVERY_TICK_RANGE:
+    case READ_FIRST_TICK:
         copied = CopyTicksRange(r.symbol, ticks, (uint)COPY_TICKS_ALL, (ulong)from,
                                 (ulong)toOrCount);
-        break;
-    case READ_FIRST_TICK:
-        // From the first millisecond on, which syncs the whole tick history before it answers.
-        copied = CopyTicks(r.symbol, ticks, (uint)COPY_TICKS_ALL, 1, 1);
         break;
     case READ_BARS_RANGE:
         copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (datetime)from,
@@ -1771,7 +1780,10 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
                 last = ticks[copied - 1].time_msc;
             }
             // A position read is one of a walk's thousands, never logged on its own.
-            if (!held && read != READ_BARS_POS)
+            const bool emptyFirstTick = read == READ_FIRST_TICK
+                                        && ((copied == 0 && run.lastError == 0)
+                                            || run.lastError == ERR_HISTORY_NOT_FOUND);
+            if ((!held || read == READ_FIRST_TICK) && read != READ_BARS_POS && !emptyFirstTick)
                 PrintFormat("ticks: request %I64u reads %s %I64d,%I64d, call %d: %d rows, error %d,"
                             " first %I64d, in %.3f s", r.id, EnumToString(read), from, toOrCount,
                             attempt, copied, run.lastError, first,
@@ -1785,6 +1797,24 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
             if (GetTickCount64() - r.startedAt >= bound)
             {
                 run.Stop(RUN_UNPROVEN, unsettled, ERR_HISTORY_TIMEOUT);
+            }
+            else if (read == READ_FIRST_TICK && run.lastError == ERR_HISTORY_NOT_FOUND)
+            {
+                if (held)
+                {
+                    copied = 0;
+                    run.lastError = 0;
+                    ArrayResize(ticks, 0);
+                    settled = true;
+                }
+                else
+                {
+                    held = true;
+                    const long left = HISTORY_CALL_SPACING_MS
+                                      - (long)((GetMicrosecondCount() - started) / 1000);
+                    if (left > 0)
+                        Sleep((int)left);
+                }
             }
             else if (loading)
             {
@@ -2391,6 +2421,57 @@ void MeasureTicks(const HistoryRequest *r, HistoryRun &run)
     }
 }
 
+void MeasureFirstTick(const HistoryRequest *r, HistoryRun &run)
+{
+    long serverFirst = 0;
+    long terminalFirst = 0;
+    if (!StoreFacts(r.symbol, serverFirst, terminalFirst))
+    {
+        run.Stop(RUN_UNPROVEN, "the history store's first dates are unavailable", GetLastError());
+        return;
+    }
+    MqlDateTime month;
+    if (!TimeToStruct((datetime)serverFirst, month))
+    {
+        run.Stop(RUN_FAILED, "the history store's first date is invalid", GetLastError());
+        return;
+    }
+    month.day = 1;
+    month.hour = 0;
+    month.min = 0;
+    month.sec = 0;
+    const ulong started = GetMicrosecondCount();
+    int emptyMonths = 0;
+    while (run.Going() && !g_ticksSettled)
+    {
+        const long from = (long)StructToTime(month) * 1000;
+        month.mon++;
+        if (month.mon == 13)
+        {
+            month.mon = 1;
+            month.year++;
+        }
+        const long through = (long)StructToTime(month) * 1000 - 1;
+        MqlTick first[];
+        if (SettleTicks(r, run, READ_FIRST_TICK, from, through, first))
+        {
+            if (ArraySize(first) > 0)
+            {
+                g_firstTick = first[0].time_msc / 1000;
+                g_ticksSettled = true;
+            }
+            else
+            {
+                emptyMonths++;
+                if (through >= (long)TimeTradeServer() * 1000)
+                    g_ticksSettled = true;
+            }
+        }
+    }
+    PrintFormat("ticks: %s: first-tick walk: %d empty months, in %.3f s", r.symbol,
+                emptyMonths, (double)(GetMicrosecondCount() - started) / 1000000.0);
+}
+
 // Brings the terminal to the symbol's full picture before its first answer, each part once: the
 // store and ticks settled, every frame's floor and the quote floor; measured, it
 // measures again only the capped frames, whose oldest bars are trimmed as new ones form.
@@ -2399,15 +2480,7 @@ void MeasureSymbol(const HistoryRequest *r, HistoryRun &run)
     if (!g_storeSettled)
         AwaitStore(r, run);
     if (run.Going() && !g_ticksSettled)
-    {
-        MqlTick first[];
-        if (SettleTicks(r, run, READ_FIRST_TICK, 1, 1, first))
-        {
-            if (ArraySize(first) > 0)
-                g_firstTick = first[0].time_msc / 1000;
-            g_ticksSettled = true;
-        }
-    }
+        MeasureFirstTick(r, run);
     for (int s = 0; s < ArraySize(HUB_SERIES) && run.Going(); s++)
     {
         string name = "";
@@ -3617,20 +3690,6 @@ void ForgetOpened(const long chart)
     }
 }
 
-// Forgets the charts the spawner opened that are closed: a closed chart's symbol reads empty.
-void ForgetClosedCharts()
-{
-    for (int i = ArraySize(g_openedCharts) - 1; i >= 0; i--)
-    {
-        if (ChartSymbol(g_openedCharts[i]) != g_openedSymbols[i])
-        {
-            ArrayRemove(g_openedCharts, i, 1);
-            ArrayRemove(g_openedRoles, i, 1);
-            ArrayRemove(g_openedSymbols, i, 1);
-        }
-    }
-}
-
 void RememberClosing(const long chart, const string symbol)
 {
     const int n = ArraySize(g_closingCharts);
@@ -3724,25 +3783,12 @@ bool KnownStray(const long chart)
     return false;
 }
 
-bool NeedsIdentification(const string symbol)
-{
-    for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
-        if (!IsClosing(chart) && !Swept(chart) && ChartSymbol(chart) == symbol
-            && !Allocated(chart) && !KnownStray(chart))
-            return true;
-    return false;
-}
-
-void IdentifyChart(const long chart, const string symbol)
+bool IdentifyChart(const long chart, const string symbol)
 {
     string marker;
     ResetLastError();
     if (!ChartGetString(chart, CHART_COMMENT, marker))
-    {
-        PrintFormat("ticks: cannot identify chart %I64d of '%s': %d",
-                    chart, symbol, GetLastError());
-        return;
-    }
+        return false;
     ENUM_CHART_ROLE roles[] = {ROLE_SPAWNER, ROLE_ACCOUNT, ROLE_PUBLISHER, ROLE_HISTORY,
                                ROLE_EXECUTION};
     for (int i = 0; i < ArraySize(roles); i++)
@@ -3750,10 +3796,14 @@ void IdentifyChart(const long chart, const string symbol)
         if (marker == Marker(roles[i]))
         {
             RememberOpened(chart, roles[i], symbol);
-            return;
+            PrintFormat("ticks: chart %I64d identified as the %s chart of '%s'", chart,
+                        ChartRoleName(roles[i]), symbol);
+            return true;
         }
     }
     Push(g_strayCharts, chart);
+    PrintFormat("ticks: chart %I64d identified as the unallocated chart of '%s'", chart, symbol);
+    return true;
 }
 
 bool Seen(const long chart)
@@ -3790,6 +3840,14 @@ void Push(string &values[], const string value)
 // Forgets the swept charts the terminal no longer lists, since it may reuse an id.
 void KeepListed(const long &listed[])
 {
+    for (int i = ArraySize(g_unreadCharts) - 1; i >= 0; i--)
+    {
+        bool found = false;
+        for (int j = 0; j < ArraySize(listed) && !found; j++)
+            found = listed[j] == g_unreadCharts[i];
+        if (!found)
+            ArrayRemove(g_unreadCharts, i, 1);
+    }
     for (int i = ArraySize(g_sweptCharts) - 1; i >= 0; i--)
     {
         bool found = false;
@@ -3812,6 +3870,7 @@ void CloseUnallocated(const long chart, const string symbol)
 {
     g_chartCloseUsed = true;
     Push(g_sweptCharts, chart);
+    PrintFormat("ticks: closing the unallocated chart of '%s' (chart %I64d)", symbol, chart);
     if (ChartClose(chart))
     {
         RememberClosing(chart, symbol);
@@ -3881,6 +3940,58 @@ void CleanupSymbol(const string symbol)
     }
 }
 
+bool InspectChart(const long chart)
+{
+    if (IsClosing(chart) || Swept(chart) || Allocated(chart))
+        return true;
+    for (int i = 0; i < ArraySize(g_unreadCharts); i++)
+        if (g_unreadCharts[i] == chart)
+            return true;
+    g_cleanupReportRound = true;
+    int known = -1;
+    for (int i = 0; i < ArraySize(g_knownCharts); i++)
+        if (g_knownCharts[i] == chart)
+            known = i;
+    bool identified = KnownStray(chart);
+    if (!identified)
+    {
+        if (known < 0)
+        {
+            ResetLastError();
+            const string symbol = ChartSymbol(chart);
+            PrintFormat("ticks: chart %I64d reads as '%s'", chart, symbol);
+            if (symbol != "")
+            {
+                RememberKnownChart(chart, symbol);
+                return false;
+            }
+        }
+        else
+        {
+            identified = IdentifyChart(chart, g_knownSymbols[known]);
+        }
+        if (!identified)
+        {
+            g_identifyFailures++;
+            if (g_identifyFailures == 3)
+            {
+                Push(g_unreadCharts, chart);
+                PrintFormat("ticks: leaving chart %I64d unread after three failed reads: %d",
+                            chart, GetLastError());
+                return true;
+            }
+            return false;
+        }
+    }
+    if (KnownStray(chart))
+    {
+        Push(g_unallocatedThisRound, chart);
+        if (Seen(chart) && !g_chartCloseUsed)
+            CloseUnallocated(chart, g_knownSymbols[known]);
+    }
+    return true;
+}
+
 // One terminal item per pass; a close and a deselect have independent budgets.
 void Sweep()
 {
@@ -3896,6 +4007,9 @@ void Sweep()
         {
             g_cleanupChart = ChartFirst();
             g_cleanupStarted = true;
+            g_cleanupListed = 0;
+            if (ArraySize(g_strayCharts) > 0)
+                g_cleanupReportRound = true;
         }
         if (g_cleanupChart == -1)
         {
@@ -3911,21 +4025,12 @@ void Sweep()
         else
         {
             const long chart = g_cleanupChart;
-            g_cleanupChart = ChartNext(chart);
-            Push(g_listedThisRound, chart);
-            if (!IsClosing(chart) && !Swept(chart))
+            if (InspectChart(chart))
             {
-                const string symbol = ChartSymbol(chart);
-                if (symbol != "")
-                    RememberKnownChart(chart, symbol);
-                if (symbol != "" && !Allocated(chart) && !KnownStray(chart))
-                    IdentifyChart(chart, symbol);
-                if (symbol != "" && KnownStray(chart))
-                {
-                    Push(g_unallocatedThisRound, chart);
-                    if (Seen(chart) && !g_chartCloseUsed)
-                        CloseUnallocated(chart, symbol);
-                }
+                g_cleanupListed++;
+                g_cleanupChart = ChartNext(chart);
+                Push(g_listedThisRound, chart);
+                g_identifyFailures = 0;
             }
         }
     }
@@ -3940,6 +4045,9 @@ void Sweep()
     {
         ArraySwap(g_heldReported, g_heldThisRound);
         ArraySwap(g_refusedReported, g_refusedThisRound);
+        if (g_cleanupReportRound)
+            PrintFormat("ticks: cursor round complete: %d charts listed", g_cleanupListed);
+        g_cleanupReportRound = false;
         g_cleanupPhase = CLEANUP_CHARTS;
         g_cleanupStarted = false;
     }
@@ -3972,6 +4080,7 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol,
     }
     else
     {
+        g_limitRefusedAt = 0;
         ResetLastError();
         const ulong templateAt = GetTickCount64();
         const bool applied = ChartApplyTemplate(chart, TemplateOf(role));
@@ -3982,6 +4091,9 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol,
             failing = OPEN_CALL_TEMPLATE;
             Push(g_templateFailedCharts, chart);
             Push(g_templateFailedSymbols, symbol);
+            RememberKnownChart(chart, symbol);
+            Push(g_strayCharts, chart);
+            g_cleanupReportRound = true;
         }
         else
         {
@@ -3993,14 +4105,22 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol,
 
 void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
 {
-    ForgetClosedCharts();
+    int opened = OpenedIndex(role, symbol);
+    if (opened >= 0 && !Listed(g_openedCharts[opened]))
+    {
+        ForgetKnownChart(g_openedCharts[opened]);
+        opened = -1;
+    }
+    const uint count = ChartCount();
+    if (count < g_limitRefusedAt)
+        g_limitRefusedAt = 0;
     ENUM_CHART_OPEN_CALL failing = OPEN_CALL_NONE;
     int error = 0;
-    if (OpenedIndex(role, symbol) >= 0)
+    if (opened >= 0)
     {
         PrintFormat("ticks: the %s chart of '%s' is loading its EA", ChartRoleName(role), symbol);
     }
-    else if (ChartCount() >= CHARTS_MAX)
+    else if (count >= CHARTS_MAX || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt))
     {
         failing = OPEN_CALL_LIMIT;
         error = ERR_CHART_CANNOT_OPEN;
@@ -4028,6 +4148,8 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
             else
             {
                 CreateChart(role, symbol, failing, error);
+                if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_CANNOT_OPEN)
+                    g_limitRefusedAt = count;
             }
         }
     }
@@ -4038,8 +4160,15 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
     else
     {
         if (failing == OPEN_CALL_LIMIT)
-            PrintFormat("ticks: cannot open '%s': chart capacity is %u "
-                        "(the terminal's chart limit is %d)", symbol, ChartCount(), CHARTS_MAX);
+        {
+            if (g_limitRefusedAt > 0)
+                PrintFormat("ticks: cannot open '%s': the terminal refused a chart at %u listed "
+                            "(chart capacity %u, limit %d)", symbol, g_limitRefusedAt, count,
+                            CHARTS_MAX);
+            else
+                PrintFormat("ticks: cannot open '%s': chart capacity is %u "
+                            "(the terminal's chart limit is %d)", symbol, count, CHARTS_MAX);
+        }
         else if (failing == OPEN_CALL_CHART_OPEN)
             PrintFormat("ticks: cannot open '%s': ChartOpen failed: %d "
                         "(the terminal's chart limit is %d)", symbol, error, CHARTS_MAX);
@@ -4055,9 +4184,9 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
             PrintFormat("ticks: cannot open the %s chart of '%s': %s failed with error %d",
                         ChartRoleName(role), symbol, callName, error);
         }
-        SendChartStatus();
         SendChartFailed(role, symbol, error);
     }
+    SendChartStatus();
 }
 
 // Close the chart of the role and symbol; while the account holds positions or pending orders on
@@ -4066,7 +4195,6 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
 void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
 {
     g_chartCloseUsed = true;
-    ForgetClosedCharts();
     int positions = 0;
     int orders = 0;
     CountHoldings(symbol, positions, orders);
@@ -4076,25 +4204,30 @@ void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
         chart = g_openedCharts[opened];
     if (role == ROLE_PUBLISHER && (positions > 0 || orders > 0))
     {
-        PrintFormat("ticks: keeping the %s chart of '%s' open: %d open positions, %d pending "
-                    "orders", ChartRoleName(role), symbol, positions, orders);
+        PrintFormat("ticks: kept the %s chart of '%s' (chart %I64d): %d positions, %d pending "
+                    "orders", ChartRoleName(role), symbol, chart, positions, orders);
         SendChartKept(role, symbol, positions, orders);
     }
     else if (chart < 0)
     {
         PrintFormat("ticks: no %s chart of '%s' is open", ChartRoleName(role), symbol);
     }
-    else if (!ChartClose(chart))
-    {
-        PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d", ChartRoleName(role),
-                    symbol, GetLastError());
-        ForgetOpened(chart);
-    }
     else
     {
-        ForgetOpened(chart);
-        RememberClosing(chart, symbol);
-        PrintFormat("ticks: closed the %s chart of '%s'", ChartRoleName(role), symbol);
+        PrintFormat("ticks: closing the %s chart of '%s' (chart %I64d)", ChartRoleName(role),
+                    symbol, chart);
+        if (!ChartClose(chart))
+        {
+            PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d", ChartRoleName(role),
+                        symbol, GetLastError());
+            ForgetOpened(chart);
+        }
+        else
+        {
+            ForgetOpened(chart);
+            RememberClosing(chart, symbol);
+            PrintFormat("ticks: closed the %s chart of '%s'", ChartRoleName(role), symbol);
+        }
     }
 }
 
@@ -4193,18 +4326,7 @@ void ForgetChartFrame(const int i)
 // A fresh open waits only on its own symbol's teardown.
 bool PrepareOpen(const string symbol)
 {
-    if (HasClosingChart(symbol))
-        return false;
-    for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
-    {
-        if (!IsClosing(chart) && !Swept(chart) && ChartSymbol(chart) == symbol && KnownStray(chart))
-        {
-            if (!g_chartCloseUsed)
-                CloseUnallocated(chart, symbol);
-            return false;
-        }
-    }
-    return true;
+    return !HasClosingChart(symbol);
 }
 
 void ServeChartFrame()
@@ -4222,16 +4344,18 @@ void ServeChartFrame()
                          && g_chartFrameSymbols[j] == g_chartFrameSymbols[i];
         const ulong openedAt = GetTickCount64();
         if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && !priorClose
-            && !HasClosingChart(g_chartFrameSymbols[i])
-            && !NeedsIdentification(g_chartFrameSymbols[i]))
+            && PrepareOpen(g_chartFrameSymbols[i]))
         {
-            const bool closingAtLimit = ArraySize(g_closingCharts) > 0
-                                       && ChartCount() >= CHARTS_MAX
-                                       && OpenedIndex(g_chartFrameRoles[i],
-                                                      g_chartFrameSymbols[i]) < 0;
-            const bool prepared = !closingAtLimit && PrepareOpen(g_chartFrameSymbols[i]);
+            bool closingAtLimit = false;
+            if (ArraySize(g_closingCharts) > 0
+                && OpenedIndex(g_chartFrameRoles[i], g_chartFrameSymbols[i]) < 0)
+            {
+                const uint count = ChartCount();
+                closingAtLimit = count >= CHARTS_MAX
+                                 || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt);
+            }
             ObserveStep(PASS_OPEN, openedAt);
-            if (prepared)
+            if (!closingAtLimit)
             {
                 OpenChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
                 ForgetChartFrame(i);
@@ -4246,14 +4370,11 @@ void ServeChartFrame()
     {
         for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
         {
-            if (g_chartFrameKinds[i] == HUB_FRAME_CLOSE_CHART)
+            if (g_chartFrameKinds[i] == HUB_FRAME_CLOSE_CHART
+                && !HasClosingChart(g_chartFrameSymbols[i]))
             {
-                if (!HasClosingChart(g_chartFrameSymbols[i])
-                    && !NeedsIdentification(g_chartFrameSymbols[i]))
-                {
-                    CloseChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
-                    ForgetChartFrame(i);
-                }
+                CloseChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
+                ForgetChartFrame(i);
                 break;
             }
         }
@@ -4499,6 +4620,8 @@ int OnInit()
         return INIT_FAILED;
     if (!ChartSetString(0, CHART_COMMENT, Marker(Role)))
         PrintFormat("ticks: the chart's role marker is not set: %d", GetLastError());
+    if (Role == ROLE_SPAWNER)
+        RememberKnownChart(ChartID(), _Symbol);
     // The timer fires whether or not the market ticks, so the EA reconnects, reads the hub and
     // relays while the market is closed too.
     if (!EventSetMillisecondTimer(PollMilliseconds))

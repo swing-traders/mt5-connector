@@ -107,7 +107,7 @@ CASES = {
     ),
     Case.WATCH: CaseSpec(
         "tests/live/test_hub_certification.py::"
-        "test_market_watch_follows_chart_disappearance_within_100ms"
+        "test_market_watch_after_chart_gone_within_232ms_plus_slow_pass_time"
     ),
     Case.HIDDEN: CaseSpec(
         "tests/live/test_hub_certification.py::"
