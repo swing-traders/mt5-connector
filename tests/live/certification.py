@@ -149,6 +149,11 @@ class ProbeEvent(StrEnum):
     FIRST_TICK = "FIRST_TICK"
     STORE_FIRST = "STORE_FIRST"
     FRAME_FIRST = "FRAME_FIRST"
+    CHART_SAMPLE = "CHART_SAMPLE"
+    STORE_SETTLED = "STORE_SETTLED"
+    TICK_WINDOW = "TICK_WINDOW"
+    TICK_WINDOWS_DONE = "TICK_WINDOWS_DONE"
+    STOPPED = "STOPPED"
 
 
 class ProbeCommand(IntEnum):
@@ -161,6 +166,10 @@ class ProbeCommand(IntEnum):
     TRADE_SESSION = 7
     LOG_BOUNDARY = 8
     FIRST_TICK_READ = 9
+    SETTLE_STORE = 10
+    FIRST_TICK_WINDOWS = 11
+    RELOAD_SPAWNER = 12
+    APPLY_PUBLISHER = 13
 
 
 @dataclass(frozen=True)
@@ -177,6 +186,36 @@ class Observation:
     value: int = 0
     last_error: int = 0
     chart_count: int = 0
+    walk_us: int = 0
+    symbol_us: int = 0
+    copied: int = 0
+    from_msc: int = 0
+    to_msc: int = 0
+    elapsed_us: int = 0
+
+
+def probe_epoch(log, rows):
+    for row in reversed(rows):
+        if row.event is ProbeEvent.ACK:
+            matches = [line for line in log.splitlines() if f"log boundary {row.token}" in line]
+            if matches:
+                stamp = journal_event_time(matches[-1])
+                assert stamp is not None, matches
+                return stamp - row.microseconds / 1_000_000
+    raise AssertionError("the probe's clock boundary is missing")
+
+
+def assert_two_rounds(log, rows, created, gone):
+    assert f"ticks: chart {created.chart} reads as '{created.symbol}'" in log, log
+    epoch = probe_epoch(log, rows)
+    start = epoch + created.microseconds / 1_000_000
+    end = epoch + gone.microseconds / 1_000_000
+    rounds = [
+        line
+        for line in log.splitlines()
+        if "ticks: cursor round complete: " in line and start <= journal_event_time(line) <= end
+    ]
+    assert len(rounds) <= 2, (created, gone, rounds, log)
 
 
 class _LogFile:
@@ -300,6 +339,12 @@ class Throwaway:
                 int(row["value"]),
                 int(row["last_error"]),
                 int(row["chart_count"]),
+                int(row["walk_us"]),
+                int(row["symbol_us"]),
+                int(row["copied"]),
+                int(row["from_msc"]),
+                int(row["to_msc"]),
+                int(row["elapsed_us"]),
             )
             for row in rows
         ]
@@ -308,7 +353,7 @@ class Throwaway:
         assert not failures, f"terminal probe failed: {failures}"
         return result
 
-    async def command(self, operation, symbol, *, from_msc=0):
+    async def command(self, operation, symbol, *, argument=0):
         token = str(time.monotonic_ns())
         await self.run(
             "exec",
@@ -319,18 +364,24 @@ class Throwaway:
             "import pathlib,sys; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.next'); "
             "t.write_text(sys.stdin.read(),encoding='utf-8'); t.replace(p)",
             self.control_file,
-            input_text=f"{token}\t{operation.value}\t{symbol}\t{from_msc}\n",
+            input_text=f"{token}\t{operation.value}\t{symbol}\t{argument}\n",
         )
+        if operation is ProbeCommand.SETTLE_STORE:
+            seconds = calls.HISTORY_BUSY_S + 60
+        elif operation in (ProbeCommand.FIRST_TICK_READ, ProbeCommand.FIRST_TICK_WINDOWS):
+            seconds = 2 * calls.HISTORY_BUSY_S
+        else:
+            seconds = 5
         rows = await until(
             self.observations,
             lambda rows: any(row.event is ProbeEvent.ACK and row.token == token for row in rows),
-            60 if operation is ProbeCommand.FIRST_TICK_READ else 5,
+            seconds,
             "terminal probe command acknowledgement",
         )
         return next(row for row in rows if row.event is ProbeEvent.ACK and row.token == token)
 
     async def first_tick(self, symbol, *, from_msc):
-        acknowledged = await self.command(ProbeCommand.FIRST_TICK_READ, symbol, from_msc=from_msc)
+        acknowledged = await self.command(ProbeCommand.FIRST_TICK_READ, symbol, argument=from_msc)
         rows = [row for row in await self.observations() if row.token == acknowledged.token]
         tick = next(row for row in rows if row.event is ProbeEvent.FIRST_TICK)
         store = next(row for row in rows if row.event is ProbeEvent.STORE_FIRST)

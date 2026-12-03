@@ -72,6 +72,7 @@ def encode_ea(sent) -> bytes:
     elif isinstance(sent, binary.ChartStatus):
         writer.u32(sent.count)
         writer.u32(sent.capacity)
+        writer.u32(sent.refused_at)
         return frame(FrameKind.CHART_STATUS, writer.payload())
     elif isinstance(sent, binary.Commissions):
         writer.string(sent.symbol)

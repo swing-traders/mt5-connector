@@ -27,7 +27,9 @@ def health(
         "account": account,
         "execution": execution,
         "chart_count": None if chart_status is None else chart_status.count,
-        "chart_limit": chart_status is not None and chart_status.count >= chart_status.capacity,
+        "chart_limit": chart_status is not None
+        and (chart_status.count >= chart_status.capacity or chart_status.refused_at > 0),
+        "chart_limit_refused_at": None if chart_status is None else chart_status.refused_at,
         "clock": None if gate.verification is None else dataclasses.asdict(gate.verification),
         "sample_age_s": None if age_s is None else round(age_s, 3),
         "bootstrap_missed": gate.bootstrap_missed,
