@@ -3959,9 +3959,9 @@ bool InspectChart(const long chart)
         {
             ResetLastError();
             const string symbol = ChartSymbol(chart);
-            PrintFormat("ticks: chart %I64d reads as '%s'", chart, symbol);
             if (symbol != "")
             {
+                PrintFormat("ticks: chart %I64d reads as '%s'", chart, symbol);
                 RememberKnownChart(chart, symbol);
                 return false;
             }
