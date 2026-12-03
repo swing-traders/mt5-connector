@@ -719,6 +719,9 @@ class Hub:
             )
         ):
             self._deferred(ws, frame.request_id, ErrorKind.SYNCING, reason)
+        elif row.wait is calls.Wait.HISTORY and (ChartRole.HISTORY, symbol) in self._resync_closing:
+            message = f"the history chart of {symbol} is closing for its re-sync"
+            self._deferred(ws, frame.request_id, ErrorKind.SYNCING, message)
         elif call is calls.Call.COMMISSION_SCHEDULE:
             self._relay_read(ws, frame.request_id, row, arguments["symbol"], self._commissions)
         elif call is calls.Call.TRADING_SESSIONS:
