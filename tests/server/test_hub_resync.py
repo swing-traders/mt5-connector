@@ -135,6 +135,50 @@ async def no_chart_message(spawner):
         await spawner.received(timeout=SWEEP_BOUND_S)
 
 
+async def test_an_unused_no_reply_open_is_closed_and_not_replayed_on_spawner_reconnect(
+    tmp_path, clock, run_server, caplog
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.ws_server")
+    # An empty history volume gives this symbol no scheduled re-sync to hold its chart in use.
+    async with run_server(history_store=tmp_path, chart_idle_seconds=10) as port:
+        async with verified(port) as spawner:
+            consumer = await Consumer.connect(port)
+            try:
+                await consumer.ask(1, calls.Call.RANGES, symbol="USDJPY")
+                reply = await consumer.received(timeout=SWEEP_BOUND_S)
+                assert reply.error.kind is binary.ErrorKind.NO_PUBLISHER
+                assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                    ChartRole.HISTORY, "USDJPY"
+                )
+
+                await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "USDJPY", 4102))
+                await spawner.send(binary.ChartStatus(1, 100, 0))
+                await eventually(
+                    lambda: health(port)[1]["result"]["chart_count"] == 1,
+                    timeout=SWEEP_BOUND_S,
+                )
+                await consumer.close()
+                clock[1] += 10
+
+                assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                    ChartRole.HISTORY, "USDJPY"
+                )
+                assert (
+                    "the history chart of USDJPY, asked for and never served, out of use for "
+                    "10 s: closing it and withdrawing the request"
+                ) in caplog.text
+            finally:
+                await consumer.close()
+                await spawner.close()
+
+        await eventually(lambda: not health(port)[1]["result"]["spawner"], timeout=SWEEP_BOUND_S)
+        async with verified(port) as reconnected:
+            try:
+                await no_chart_message(reconnected)
+            finally:
+                await reconnected.close()
+
+
 async def requests_finished(port):
     await eventually(lambda: health(port)[1]["result"]["in_flight"] == 0)
 
@@ -1157,7 +1201,7 @@ async def test_an_ea_gone_in_use_is_not_a_close_and_the_due_re_sync_waits_for_it
             assert path.exists()
             await no_chart_message(spawner)
             if failed_open:
-                await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+                await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
                 await eventually(lambda: not path.exists())
                 clock[1] += 9
                 await no_chart_message(spawner)
@@ -1476,7 +1520,7 @@ async def test_a_failed_chart_open_does_not_delay_another_symbols_re_sync(
         clock[1] += 20
         for _ in range(2):
             await spawner.received(timeout=SWEEP_BOUND_S)
-        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "AUDCAD", 4102))
+        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "AUDCAD", 4105))
         ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
         try:
             eurusd.write_bytes(b"downloaded")
@@ -2124,6 +2168,152 @@ async def test_an_ea_gone_between_measurement_asks_fails_and_restarts_the_attemp
             await ea.close()
 
 
+async def test_a_no_reply_open_is_reasked_on_the_next_sweep_without_spending_the_attempt(
+    tmp_path, clock, run_server, caplog
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    path = month_file(tmp_path)
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+        clock[1] += 600
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        try:
+            path.write_bytes(b"downloaded on the first attempt")
+            request = await ea.request(timeout=SWEEP_BOUND_S)
+            assert arguments_of(request) == (calls.Call.RANGES, {"symbol": "EURUSD"})
+            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+            await spawner.send(binary.ChartStatus(1, 100, 0))
+            await eventually(lambda: health(port)[1]["result"]["chart_count"] == 1)
+            await ea.send(
+                answer(
+                    request.request_id,
+                    calls.Call.RANGES,
+                    (100_000, [], CLOCK.to_broker(FIRST_TICK)),
+                )
+            )
+            await verify_month(ea, empty=True)
+            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            assert stored(tmp_path)["outcome"] == "downloaded"
+            assert "measuring 202611 (attempt 1 of 3)" in caplog.text
+            assert "attempt 1 of 3 failed" not in caplog.text
+            assert "attempt 2 of 3" not in caplog.text
+        finally:
+            await ea.close()
+
+
+async def test_a_due_resync_reasks_a_no_reply_open_after_the_consumer_stops_asking(
+    tmp_path, clock, run_server, caplog
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    async with (
+        run_server(history_store=tmp_path, chart_idle_seconds=60) as port,
+        verified(port) as spawner,
+    ):
+        consumer = await Consumer.connect(port)
+        ea = None
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            assert (await consumer.received()).error.kind is binary.ErrorKind.NO_PUBLISHER
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+            await spawner.send(binary.ChartStatus(1, 100, 0))
+            await eventually(lambda: health(port)[1]["result"]["chart_count"] == 1)
+            path = month_file(tmp_path)
+            await eventually(lambda: "due 202611 (attempt 1 of 3)" in caplog.text)
+            assert path.read_bytes() == b"recorded live"
+            assert "released 202611 (attempt 1 of 3)" not in caplog.text
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            assert path.read_bytes() == b"recorded live"
+            assert "released 202611 (attempt 1 of 3)" not in caplog.text
+            ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            assert path.read_bytes() == b"recorded live"
+            await chart_closed(ea, run_server)
+            await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+            assert "released 202611 (attempt 1 of 3)" in caplog.text
+            clock[1] += 600
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+            path.write_bytes(b"downloaded after the pending open connected")
+            await measured(ea)
+            await verify_month(ea, empty=True)
+            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            assert stored(tmp_path)["outcome"] == "downloaded"
+            assert stored(tmp_path)["months"] == {"202611": clock[0]}
+            assert "attempt 1 of 3 failed" not in caplog.text
+        finally:
+            if ea is not None:
+                await ea.close()
+            await consumer.close()
+            await spawner.close()
+
+
+async def test_a_spawner_disconnect_during_the_resync_sweep_keeps_its_requested_open(
+    tmp_path, clock, run_server, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    listing_paused = asyncio.Event()
+    resume_listing = asyncio.Event()
+    armed = False
+    listing = TickStore.listing
+
+    async def pause_listing(store):
+        result = await listing(store)
+        if armed and not resume_listing.is_set():
+            listing_paused.set()
+            await resume_listing.wait()
+        return result
+
+    monkeypatch.setattr(TickStore, "listing", pause_listing)
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            assert (await consumer.received()).error.kind is binary.ErrorKind.NO_PUBLISHER
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            path = month_file(tmp_path)
+            armed = True
+            await asyncio.wait_for(listing_paused.wait(), SWEEP_BOUND_S)
+            await chart_closed(spawner, run_server)
+            await eventually(lambda: health(port)[1]["result"]["spawner"] is False)
+            resume_listing.set()
+            await eventually(
+                lambda: "due 202611 (attempt 1 of 3)" in caplog.text, timeout=SWEEP_BOUND_S
+            )
+            async with verified(port) as reconnected:
+                assert await reconnected.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                    ChartRole.HISTORY, "EURUSD"
+                )
+                assert path.read_bytes() == b"recorded live"
+                assert "released 202611 (attempt 1 of 3)" not in caplog.text
+                assert not (tmp_path / ".mt5-connector/resync.json").exists()
+                await reconnected.close()
+        finally:
+            resume_listing.set()
+            await consumer.close()
+
+
 async def test_failed_reopens_after_a_deferred_measurements_ea_leaves_end_the_resync(
     tmp_path, clock, run_server, caplog
 ):
@@ -2135,7 +2325,7 @@ async def test_failed_reopens_after_a_deferred_measurements_ea_leaves_end_the_re
         assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
             ChartRole.HISTORY, "EURUSD"
         )
-        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
         await no_chart_message(spawner)
         clock[1] += 9
         await no_chart_message(spawner)
@@ -2143,7 +2333,7 @@ async def test_failed_reopens_after_a_deferred_measurements_ea_leaves_end_the_re
         assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
             ChartRole.HISTORY, "EURUSD"
         )
-        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+        await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
         await eventually(
             lambda: (tmp_path / ".mt5-connector/resync.json").exists()
             and stored(tmp_path)["outcome"] == "failed",
@@ -2157,7 +2347,7 @@ async def test_failed_reopens_after_a_deferred_measurements_ea_leaves_end_the_re
             await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD")
             response = await consumer.received()
             assert response.error.kind is binary.ErrorKind.EA_ERROR
-            assert "4102" in response.error.message
+            assert "4105" in response.error.message
         finally:
             await consumer.close()
 
@@ -2181,7 +2371,7 @@ async def test_a_chart_failure_during_a_pending_pass_read_fails_its_attempt(
                 await measured(ea)
             request = await ea.request(timeout=SWEEP_BOUND_S)
             assert arguments_of(request)[0] is call
-            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
                 ChartRole.HISTORY, "EURUSD"
             )
@@ -2387,7 +2577,7 @@ async def test_a_failed_attempt_retires_its_deletion_before_a_fresh_delete(
             if not pending:
                 finish_old.set()
                 await eventually(old_done.is_set, timeout=SWEEP_BOUND_S)
-            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+            await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
             await eventually(lambda: "attempt 1 of 3 failed" in caplog.text)
             resume_listing.set()
             if pending:
@@ -2665,7 +2855,7 @@ async def test_shutdown_cancels_deletion_waiters_without_waiting_for_their_threa
         async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
             await eventually(started.is_set, timeout=SWEEP_BOUND_S)
             if retired:
-                await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4102))
+                await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
                 await eventually(lambda: "attempt 1 of 3 failed" in caplog.text)
         await asyncio.wait_for(cancelled.wait(), SWEEP_BOUND_S)
         assert not finished.is_set()
