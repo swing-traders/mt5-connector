@@ -593,7 +593,7 @@ async def test_a_chart_the_spawner_failed_to_open_is_answered_failed_for_twice_t
     spawner = Peer()
     tasks = await _greeted(hub, (spawner, SPAWNER, "EURUSD"))
     requested = hub.use_chart((PUBLISHER, "XYZ"))
-    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4102))
+    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4105))
     await handled(spawner)
 
     clock[0] = 1_009.9
@@ -613,13 +613,13 @@ async def test_a_chart_the_spawner_failed_to_open_is_answered_failed_for_twice_t
     )
     assert (PUBLISHER, "XYZ") not in hub._failed
     (warning,) = warnings(caplog)
-    assert "4102" in warning
+    assert "4105" in warning
     (asking,) = [
         record.getMessage()
         for record in caplog.records
         if "asking the spawner again" in record.getMessage()
     ]
-    assert "4102" in asking
+    assert "4105" in asking
     await _closed(tasks.values(), spawner)
 
 
@@ -629,7 +629,7 @@ async def test_a_subscription_to_a_failed_chart_asks_again_only_past_the_hold(cl
     spawner, early, late = Peer(), Peer(), Peer()
     tasks = list((await _greeted(hub, (spawner, SPAWNER, "EURUSD"))).values())
     hub.use_chart((PUBLISHER, "XYZ"))
-    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4102))
+    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4105))
     await handled(spawner)
 
     clock[0] = 1_005.0
@@ -659,7 +659,7 @@ async def _spawner_failed_then_left(hub):
     spawner = Peer()
     tasks = await _greeted(hub, (spawner, SPAWNER, "EURUSD"))
     hub.use_chart((PUBLISHER, "XYZ"))
-    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4102))
+    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4105))
     await handled(spawner)
     await _left(tasks, spawner)
 

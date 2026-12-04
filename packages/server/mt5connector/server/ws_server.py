@@ -75,6 +75,7 @@ _CLOSE_BOUND_S = 30
 # How long the spawner's failure to open a chart stands, in the consumers' retry delays: every
 # consumer deferred on the chart asks again within one and is answered the failure.
 _FAILED_HOLD_RETRIES = 2
+_ERR_CHART_NO_REPLY = 4102
 _HOUR_S = 3_600
 # The roles one EA serves for the whole terminal, whatever its chart's symbol.
 _TERMINAL_ROLES = (ChartRole.SPAWNER, ChartRole.ACCOUNT, ChartRole.EXECUTION)
@@ -199,6 +200,7 @@ class Hub:
         if key in self._failed:
             self._requested.discard(key)
         if key in self._requested:
+            self._request_chart(key)
             return False
         return True
 
@@ -305,7 +307,7 @@ class Hub:
                         _CLOSE_BOUND_S,
                     )
                     self._close_chart(key, now)
-        for key in sorted(self._served.keys() | self._sent, key=str):
+        for key in sorted(self._served.keys() | (self._requested - self._failed.keys()), key=str):
             chart_role, symbol = key
             if (
                 self._spawner is not None
@@ -596,20 +598,25 @@ class Hub:
             logger.info("the spawner opened the %s chart of %s", frame.chart_role, frame.symbol)
             self._failed.pop(key, None)
         elif isinstance(frame, binary.ChartFailed):
-            logger.warning(
-                "the spawner cannot open the %s chart of %s: MQL5 error %d (chart status %s)",
-                frame.chart_role,
-                frame.symbol,
-                frame.error,
-                self._chart_status,
-            )
-            self._failed[key] = (frame.error, time.monotonic())
             self._sent.discard(key)
-            if frame.chart_role is ChartRole.HISTORY:
-                for pending in self._requests.all():
-                    if isinstance(pending.consumer, _PassRead) and pending.symbol == frame.symbol:
-                        self._requests.remove(pending)
-                self._resync.chart_failed(frame.symbol, frame.error, int(time.time()))
+            # A no-reply open can still create a chart; its next use asks the spawner again.
+            if frame.error != _ERR_CHART_NO_REPLY:
+                logger.warning(
+                    "the spawner cannot open the %s chart of %s: MQL5 error %d (chart status %s)",
+                    frame.chart_role,
+                    frame.symbol,
+                    frame.error,
+                    self._chart_status,
+                )
+                self._failed[key] = (frame.error, time.monotonic())
+                if frame.chart_role is ChartRole.HISTORY:
+                    for pending in self._requests.all():
+                        if (
+                            isinstance(pending.consumer, _PassRead)
+                            and pending.symbol == frame.symbol
+                        ):
+                            self._requests.remove(pending)
+                    self._resync.chart_failed(frame.symbol, frame.error, int(time.time()))
         else:
             logger.info(
                 "the spawner keeps the %s chart of %s open: %d positions, %d pending orders",

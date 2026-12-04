@@ -18,6 +18,7 @@ from hub_doubles import (
     Consumer,
     Peer,
     eventually,
+    health,
     health_of,
     run_hub,
     sample,
@@ -332,6 +333,61 @@ async def test_a_history_read_with_no_history_ea_asks_the_spawner_for_its_histor
         await consumer.close()
         await spawner.close()
     server.close()
+
+
+@pytest.mark.parametrize(
+    ("role", "call", "arguments"),
+    [
+        (ChartRole.PUBLISHER, Call.SYMBOL_INFO_TICK, {}),
+        (ChartRole.HISTORY, Call.COPY_TICKS_RANGE, HISTORY_ARGUMENTS[Call.COPY_TICKS_RANGE]),
+    ],
+    ids=["publisher", "history"],
+)
+async def test_a_chart_open_with_no_reply_defers_reads_and_reopens_on_the_next_use(
+    role, call, arguments
+):
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        consumer = await Consumer.connect(port)
+        ea = None
+        try:
+            await consumer.ask(1, call, symbol="EURUSD", **arguments)
+            assert error_of(await consumer.received()) == deferred(ErrorKind.NO_PUBLISHER)
+            assert await spawner.received() == binary.OpenChart(role, "EURUSD")
+
+            await spawner.send(binary.ChartFailed(role, "EURUSD", 4102))
+            status = binary.ChartStatus(1, 100, 0)
+            await spawner.send(status)
+            await eventually(lambda: health(port)[1]["result"]["chart_count"] == status.count)
+
+            await consumer.ask(2, call, symbol="EURUSD", **arguments)
+            reply = await consumer.received()
+            assert error_of(reply) == deferred(ErrorKind.NO_PUBLISHER)
+            assert reply.last_error == 0
+            assert await spawner.received() == binary.OpenChart(role, "EURUSD")
+
+            ea = await FakeEa.connect(port, role, "EURUSD")
+            await eventually(lambda: (role, "EURUSD") in hub._served)
+            await consumer.ask(3, call, symbol="EURUSD", **arguments)
+            request = await ea.request()
+            value = tick() if call is Call.SYMBOL_INFO_TICK else [tick()]
+            await ea.send(answer(request.request_id, call, value))
+            reply = await consumer.received()
+            assert reply.request_id == 3
+            assert reply.error is None
+            assert reply.count == 1
+            result = calls.read_hub_result(calls.CALLS[call], reply)
+            if call is Call.SYMBOL_INFO_TICK:
+                assert result["time"] == UTC_EPOCH
+            else:
+                assert result["time"].tolist() == [UTC_EPOCH]
+        finally:
+            if ea is not None:
+                await ea.close()
+            await consumer.close()
+            await spawner.close()
+    server.close()
+    await server.wait_closed()
 
 
 async def test_a_request_on_a_chart_that_failed_to_open_carries_the_spawners_error():
