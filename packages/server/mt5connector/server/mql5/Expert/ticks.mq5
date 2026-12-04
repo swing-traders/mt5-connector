@@ -4336,34 +4336,42 @@ void ServeChartFrame()
     g_chartCloseUsed = false;
     g_deselectUsed = false;
     ForgetGoneClosing();
-    for (int i = 0; i < ArraySize(g_chartFrameKinds);)
+    const ulong openedAt = GetTickCount64();
+    int nextOpen = -1;
+    // Only a history open yields its place to the first eligible publisher open.
+    for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
     {
         bool priorClose = false;
         for (int j = 0; j < i && !priorClose; j++)
             priorClose = g_chartFrameKinds[j] == HUB_FRAME_CLOSE_CHART
                          && g_chartFrameSymbols[j] == g_chartFrameSymbols[i];
-        const ulong openedAt = GetTickCount64();
         if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && !priorClose
             && PrepareOpen(g_chartFrameSymbols[i]))
         {
-            bool closingAtLimit = false;
-            if (ArraySize(g_closingCharts) > 0
-                && OpenedIndex(g_chartFrameRoles[i], g_chartFrameSymbols[i]) < 0)
+            if (nextOpen < 0)
+                nextOpen = i;
+            if (g_chartFrameRoles[nextOpen] != ROLE_HISTORY)
+                break;
+            if (g_chartFrameRoles[i] == ROLE_PUBLISHER)
             {
-                const uint count = ChartCount();
-                closingAtLimit = count >= CHARTS_MAX
-                                 || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt);
+                nextOpen = i;
+                break;
             }
-            ObserveStep(PASS_OPEN, openedAt);
-            if (!closingAtLimit)
-            {
-                OpenChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
-                ForgetChartFrame(i);
-            }
-            break;
         }
-        ObserveStep(PASS_OPEN, openedAt);
-        i++;
+    }
+    bool closingAtLimit = false;
+    if (nextOpen >= 0 && ArraySize(g_closingCharts) > 0
+        && OpenedIndex(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]) < 0)
+    {
+        const uint count = ChartCount();
+        closingAtLimit = count >= CHARTS_MAX
+                         || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt);
+    }
+    ObserveStep(PASS_OPEN, openedAt);
+    if (nextOpen >= 0 && !closingAtLimit)
+    {
+        OpenChart(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]);
+        ForgetChartFrame(nextOpen);
     }
     const ulong closedAt = GetTickCount64();
     if (!g_chartCloseUsed)
