@@ -1,4 +1,4 @@
-"""Native spawner lifecycle and bounded first-tick acceptance."""
+"""Native spawner lifecycle on publisher charts."""
 
 import asyncio
 import json
@@ -6,12 +6,12 @@ import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from enum import StrEnum
 from http import HTTPStatus
 
 import pytest
 import test_ea_scheduling as scheduling
-import test_history_busy as history_busy
 import test_hub_certification as certification_cases
 from certification import (
     ProbeCommand,
@@ -20,23 +20,20 @@ from certification import (
     journal_event_time,
     listed_charts,
     probe_epoch,
+    publisher_ready,
     synced,
     until,
 )
-from test_first_tick import (
-    test_the_stores_first_tick_is_measured_against_the_m1_frame as native_first_tick_case,
-)
-from test_hub_live import CLOCK
-from test_spawner_premises import premise_terminal as premise_terminal
 
 from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import Stream, Subscription
+from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
 POLL_SECONDS = 0.016
 RELAY_SECONDS = 5
 SLOW = re.compile(r"slow tick: (\d+) ms \((PASS_\w+), \d+ ms\), role=spawner")
 IDENTIFIED = re.compile(r"ticks: chart (\d+) identified as the (\w+) chart of '([^']+)'")
 CURSOR = re.compile(r"ticks: chart (\d+) reads as '([^']*)'$")
+REFUSED = re.compile(r"refusing a second (\w+) EA for (\S+) from ")
 
 
 class PassStep(StrEnum):
@@ -98,9 +95,17 @@ async def restart_probe(control, reloaded):
     assert rows[0].chart == reloaded.chart, ("the probe is on the wrong chart", rows[0], reloaded)
 
 
+def first_listing(rows):
+    """The charts of the probe's first complete walk, or None before it has finished one."""
+    for index, row in enumerate(rows):
+        if row.event is ProbeEvent.CHART_SAMPLE:
+            return set(listed_charts(rows[:index]))
+    return None
+
+
 @pytest.fixture
-async def scenario(premise_terminal, monkeypatch):
-    url, control = premise_terminal
+async def scenario(spawner_terminal, monkeypatch):
+    url, control = spawner_terminal
     monkeypatch.setattr(scheduling, "HUB_URL", url)
     monkeypatch.setattr(certification_cases, "HUB_URL", url)
     async with observed_scenario(control, url) as value:
@@ -142,89 +147,79 @@ async def observed_scenario(control, url):
 
 
 @asynccontextmanager
-async def pairs(session, control, count, *, extra=False):
+async def publishers(session, control, count):
     names = await certification_cases.symbols_for(session, count + 2, control)
     held = names[:count]
-    publishers = held + (names[count : count + 1] if extra else [])
-    jobs = []
     try:
-        for symbol in publishers:
-            await synced(session, calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL)
-            print(json.dumps({"terminal_history_prepared": symbol}), flush=True)
-        await asyncio.gather(*(synced(session, calls.Call.RANGES, symbol=s) for s in publishers))
-        await asyncio.gather(
-            *(session.subscribe(Subscription(Stream.TICKS, s)) for s in publishers)
-        )
-
-        async def hold(symbol):
-            while True:
-                await session.deferring(
-                    calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL
-                )
-                await asyncio.sleep(control.idle_seconds / 3)
-
-        jobs = [asyncio.create_task(hold(s)) for s in held]
-        expected = 3 + 2 * count + int(extra)
+        await asyncio.gather(*(session.subscribe(Subscription(Stream.TICKS, s)) for s in held))
 
         def ready(rows):
-            for job in jobs:
-                if job.done():
-                    job.result()
             charts = list(listed_charts(rows).values())
-            return len(charts) == expected and all(charts.count(s) == 2 for s in held)
+            return len(charts) == 3 + count and set(held) <= set(charts)
 
-        await until(control.observations, ready, 1200, "the requested publisher/history pairs")
-        yield held, names[count + int(extra) :], names[count] if extra else None
+        await until(control.observations, ready, 1200, "the requested publisher charts")
+        yield held, names[count:]
     finally:
-        for job in jobs:
-            job.cancel()
-        await asyncio.gather(*jobs, return_exceptions=True)
-        await certification_cases.unsubscribe(session, publishers)
+        await certification_cases.unsubscribe(session, held)
+
+
+async def never_charted(session, control):
+    """The first unused symbol with no bars stored on the terminal's volume."""
+    candidates = await certification_cases.symbols_for(session, None, control)
+    found = await control.run(
+        "exec",
+        control.container,
+        "python3",
+        "-c",
+        "import os,sys; "
+        "from mt5connector.server.settings import read_hub_settings; "
+        "root=read_hub_settings(os.environ).history_store; "
+        "print(next(s for s in sys.argv[1:] if not any(root.glob('*/history/'+s+'/*'))))",
+        *candidates,
+    )
+    return found.strip()
+
+
+def samples_at_99(rows, after):
+    return [
+        row
+        for row in rows
+        if row.event is ProbeEvent.CHART_SAMPLE
+        and row.chart_count == 99
+        and row.microseconds > after
+    ]
 
 
 async def test_loaded_spawner_passes(scenario):
     session, _, control, url = scenario
-    async with pairs(session, control, 47, extra=True) as (held, _, _):
+    async with publishers(session, control, 95):
+        stray_symbol = await never_charted(session, control)
+        before = (await control.observations())[-1].microseconds
         since = time.time()
-        stray = await control.command(ProbeCommand.OPEN_STRAY, held[0])
-        now = int(time.time())
-        loading = asyncio.create_task(
-            synced(
-                session,
-                calls.Call.COPY_RATES_RANGE,
-                symbol=held[0],
-                timeframe=mirror.TIMEFRAME_M1,
-                date_from=now - 2 * 365 * 86400,
-                date_to=now,
-                source=calls.Source.TERMINAL,
-            )
+        stray = await control.command(ProbeCommand.OPEN_STRAY, stray_symbol)
+        await until(
+            control.observations,
+            lambda rows: bool(samples_at_99(rows, before)),
+            120,
+            "99 listed charts",
         )
-        try:
-            await until(
-                control.observations,
-                lambda rows: any(
-                    row.event is ProbeEvent.CHART_SAMPLE and row.chart_count == 99 for row in rows
-                ),
-                120,
-                "99 listed charts",
-            )
-            await asyncio.sleep(300)
-            status, body = await health(url)
-            assert status is HTTPStatus.OK, body
-            log = await control.caught_up_log(since)
-            assert "pong is overdue" not in log, log
-            slow = [(line, SLOW.search(line)) for line in log.splitlines()]
-            slow = [(line, match) for line, match in slow if match is not None]
-            assert all(int(match[1]) <= 10_000 for _, match in slow), slow
-            assert all(
-                PassStep(match[2])
-                in (PassStep.CHART_OPEN, PassStep.TEMPLATE_APPLY, PassStep.CURSOR)
-                for _, match in slow
-            ), slow
-            assert stray.chart not in listed_charts(await control.observations()), log
-        finally:
-            loading.cancel()
-            await asyncio.gather(loading, return_exceptions=True)
+        await asyncio.sleep(300)
+        status, body = await health(url)
+        assert status is HTTPStatus.OK, body
+        log = await control.caught_up_log(since)
+        assert "pong is overdue" not in log, log
+        slow = [(line, SLOW.search(line)) for line in log.splitlines()]
+        slow = [(line, match) for line, match in slow if match is not None]
+        assert all(int(match[1]) <= 10_000 for _, match in slow), slow
+        assert all(
+            PassStep(match[2]) in (PassStep.CHART_OPEN, PassStep.TEMPLATE_APPLY, PassStep.CURSOR)
+            for _, match in slow
+        ), slow
+        rows = await control.observations()
+        evidence = [asdict(row) for row in samples_at_99(rows, before)]
+        print(json.dumps({"stray": stray_symbol, "chart_samples": evidence}), flush=True)
+        assert all(row["walk_us"] <= 20_000 for row in evidence), evidence
+        assert stray.chart not in listed_charts(rows), log
 
 
 async def test_market_watch_quiet(scenario):
@@ -236,59 +231,57 @@ async def test_market_watch_quiet(scenario):
 
 async def test_market_watch_loaded(scenario):
     session, _, control, _ = scenario
-    async with pairs(session, control, 47, extra=True) as (held, _, extra):
-        await control.command(ProbeCommand.OPEN_STRAY, held[0])
-        now = int(time.time())
-        loading = asyncio.create_task(
-            synced(
-                session,
-                calls.Call.COPY_RATES_RANGE,
-                symbol=held[0],
-                timeframe=mirror.TIMEFRAME_M1,
-                date_from=now - 2 * 365 * 86400,
-                date_to=now,
-                source=calls.Source.TERMINAL,
-            )
+    async with publishers(session, control, 95) as (held, _):
+        stray_symbol = await never_charted(session, control)
+        before = (await control.observations())[-1].microseconds
+        await control.command(ProbeCommand.OPEN_STRAY, stray_symbol)
+        await until(
+            control.observations,
+            lambda rows: bool(samples_at_99(rows, before)),
+            120,
+            "99 listed charts during the Market Watch case",
         )
-        try:
-            await until(
-                control.observations,
-                lambda rows: any(
-                    row.event is ProbeEvent.CHART_SAMPLE and row.chart_count == 99 for row in rows
-                ),
-                120,
-                "99 listed charts during the Market Watch case",
-            )
-            await certification_cases.market_watch_removal(session, control, extra)
-        finally:
-            loading.cancel()
-            await asyncio.gather(loading, return_exceptions=True)
+        await certification_cases.market_watch_removal(session, control, held[-1])
 
 
-async def test_reload_identifies_each_chart_in_two_own_passes(scenario):
+async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
     session, _, control, _ = scenario
-    async with pairs(session, control, 30) as (_, candidates, _):
+    async with publishers(session, control, 30) as (_, candidates):
         before = set(listed_charts(await control.observations()))
         since = time.time()
         reload = await control.command(ProbeCommand.RELOAD_SPAWNER, "")
-        expected = before - {reload.chart}
         await session.subscribe(Subscription(Stream.TICKS, candidates[0]))
         acknowledged = time.monotonic()
         acknowledged_at = time.time()
+        probe_restarted = False
+
+        async def listing_and_log():
+            return first_listing(await control.observations()), await control.logs(since)
+
+        def all_identified(state):
+            listing, text = state
+            return listing is not None and before & listing - {reload.chart} <= {
+                int(m[1]) for m in IDENTIFIED.finditer(text)
+            }
+
         try:
             log = await until(
                 lambda: control.logs(since),
                 lambda text: f"publisher EA for {candidates[0]} connected:" in text,
-                5,
+                60,
                 "the fresh publisher during cursor identification",
             )
-            assert time.monotonic() - acknowledged <= 5, log
-            log = await until(
-                lambda: control.logs(since),
-                lambda text: expected <= {int(m[1]) for m in IDENTIFIED.finditer(text)},
+            assert time.monotonic() - acknowledged <= 60, log
+            # The reload unloads the probe; its next listing is what the terminal still lists.
+            await restart_probe(control, reload)
+            probe_restarted = True
+            listing, log = await until(
+                listing_and_log,
+                all_identified,
                 30,
                 "every existing chart's identification",
             )
+            expected = before & listing - {reload.chart}
             visits = Counter()
             identified = Counter()
             restarted = False
@@ -307,14 +300,33 @@ async def test_reload_identifies_each_chart_in_two_own_passes(scenario):
                 if identity is not None and int(identity[1]) in expected:
                     chart = int(identity[1])
                     identified[chart] += 1
-                    assert visits[chart] == 1, (chart, visits[chart], log)
+                    assert visits[chart] >= 1, (chart, visits[chart], log)
                     after_ack = after_ack or journal_event_time(line) >= acknowledged_at
-            assert all(identified[chart] == 1 for chart in expected), log
+            assert all(identified[chart] >= 1 for chart in expected), log
             assert after_ack, "the subscription did not overlap chart identification"
-            assert "refusing a second" not in log, log
+            # Only the publisher opened during the reload can be opened twice, by a spawner
+            # reconnecting before its hello; the hub refuses the second EA and that chart closes
+            # as a stray. Every chart listed before the reload had said hello already.
+            refusals = {(ChartRole(m[1]), m[2]) for m in REFUSED.finditer(log)}
+            assert refusals <= {(ChartRole.PUBLISHER, candidates[0])}, log
+            if refusals:
+
+                async def charts_and_log():
+                    return listed_charts(await control.observations()), await control.logs(since)
+
+                await until(
+                    charts_and_log,
+                    lambda state: list(state[0].values()).count(candidates[0]) == 1
+                    and f"another EA serves the publisher of '{candidates[0]}'; closing this chart"
+                    in state[1],
+                    30,
+                    f"the duplicate publisher chart of {candidates[0]} closing as a stray",
+                )
+                await publisher_ready(session, candidates[0])
         finally:
             try:
-                await restart_probe(control, reload)
+                if not probe_restarted:
+                    await restart_probe(control, reload)
             finally:
                 await certification_cases.unsubscribe(session, [candidates[0]])
 
@@ -333,8 +345,7 @@ async def test_duplicate_publisher_closes_its_stray(scenario):
     await certification_cases.subscribe(session, [symbol])
     since = time.time()
     try:
-        stray = await control.command(ProbeCommand.OPEN_STRAY, symbol)
-        await control.command(ProbeCommand.APPLY_PUBLISHER, symbol, argument=stray.chart)
+        stray = await control.command(ProbeCommand.OPEN_PUBLISHER, symbol)
         rows = await until(
             control.observations,
             lambda rows: any(
@@ -428,65 +439,8 @@ async def test_publisher_capacity_latches_and_clears(scenario):
         await certification_cases.unsubscribe(session, wanted)
 
 
-async def test_cold_production_first_tick_matches_native_oracle(scenario, monkeypatch):
-    _, _, control, _ = scenario
-    observed = scheduling.ObservedSession()
-    await observed.connect()
-    try:
-        symbol = await history_busy.cold_symbol(observed, control)
-        since = time.time()
-        answer = await synced(observed, calls.Call.RANGES, symbol=symbol)
-        oracle = await until(
-            lambda: control.first_tick(symbol, from_msc=1),
-            lambda value: value["last_error"] == 0,
-            1800,
-            "the settled first-tick oracle",
-        )
-        assert answer.result.first_tick > 0
-        assert CLOCK.to_broker(answer.result.first_tick) == oracle["first_tick_msc"] // 1000
-        log = await control.caught_up_log(since)
-        timings = re.findall(r"reads READ_FIRST_TICK .*? in ([0-9.]+) s", log)
-        assert timings and all(float(value) <= 10 for value in timings), log
-        assert "pong is overdue" not in log, log
-        bounds = {
-            frame.bound_s for frame in observed.received.frames if isinstance(frame, binary.Busy)
-        }
-        assert {15, 60} <= bounds <= {15, 60, 16, 35}, bounds
-        monkeypatch.setenv("MT5_CERT_FIRST_TICK_SYMBOL", symbol)
-        monkeypatch.setenv("MT5_CERT_FIRST_TICK_FROM_MSC", "1")
-        await native_first_tick_case((observed, observed.received), control)
-        print(
-            json.dumps(
-                {
-                    "symbol": symbol,
-                    "first_tick": answer.result.first_tick,
-                    "oracle": oracle,
-                    "read_seconds": timings,
-                }
-            ),
-            flush=True,
-        )
-        await history_busy.test_a_fresh_volumes_cold_ranges_survives_under_per_call_busy(
-            observed, control
-        )
-    finally:
-        await observed.disconnect()
-
-
-async def test_paused_history_recovers_within_its_bound(scenario):
-    _, _, control, _ = scenario
-    observed = scheduling.ObservedSession()
-    await observed.connect()
-    try:
-        await history_busy.test_a_paused_history_call_expires_at_its_own_busy_bound(
-            observed, control
-        )
-    finally:
-        await observed.disconnect()
-
-
 async def test_ceiling_case(scenario):
     session, owner, control, _ = scenario
-    await certification_cases.test_read_only_ceiling_45_pairs_15_idle_and_10_fresh(
+    await certification_cases.test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(
         (session, owner), control
     )

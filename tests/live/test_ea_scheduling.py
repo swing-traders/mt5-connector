@@ -64,32 +64,18 @@ async def observed():
 
 
 @asynccontextmanager
-async def loaded_charts(session, control, pairs, extra_publisher=False):
-    account = (await ask(session, calls.Call.ACCOUNT_INFO)).result
-    assert not account.trade_allowed, "chart-ceiling scheduling requires the read-only account"
-    symbols = await symbols_for(session, pairs + 11, control)
-    held = symbols[:pairs]
-    publishers = held + (symbols[pairs : pairs + 1] if extra_publisher else [])
-    tasks = {}
-
-    async def history(symbol):
-        while True:
-            await session.deferring(calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL)
-            await asyncio.sleep(control.idle_seconds / 3)
-
+async def loaded_charts(session, control, publishers):
+    symbols = await symbols_for(session, publishers + 11, control)
+    held = symbols[:publishers]
     try:
-        await subscribe(session, publishers)
-        tasks = {symbol: asyncio.create_task(history(symbol)) for symbol in held}
+        await subscribe(session, held)
 
         async def charts():
-            for task in tasks.values():
-                if task.done():
-                    task.result()
             status, body = await health(HUB_URL)
             listed = len(listed_charts(await control.observations()))
             return status, body, listed
 
-        expected = 2 + 2 * pairs + int(extra_publisher)
+        expected = 3 + publishers
         await until(
             charts,
             lambda result: result[0] is HTTPStatus.OK
@@ -99,25 +85,15 @@ async def loaded_charts(session, control, pairs, extra_publisher=False):
             f"the owned terminal's {expected} listed charts",
             interval=1,
         )
-        yield held, symbols[pairs + int(extra_publisher) :], tasks
+        yield held, symbols[publishers:]
     finally:
-        for task in tasks.values():
-            task.cancel()
-        await asyncio.gather(*tasks.values(), return_exceptions=True)
-        await unsubscribe(session, publishers)
+        await unsubscribe(session, held)
 
 
 async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live, throwaway):
     session, _ = live
-    async with loaded_charts(session, throwaway, 48, extra_publisher=True) as (
-        old,
-        candidates,
-        holders,
-    ):
+    async with loaded_charts(session, throwaway, 96) as (old, candidates):
         since = time.time()
-        for symbol in old[:15]:
-            holders[symbol].cancel()
-        await asyncio.gather(*(holders[symbol] for symbol in old[:15]), return_exceptions=True)
         await unsubscribe(session, old[:15])
         fresh = candidates[:10]
         try:
@@ -137,11 +113,7 @@ async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live
 
 async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
     session, _ = live
-    async with loaded_charts(session, throwaway, 48, extra_publisher=True) as (
-        old,
-        candidates,
-        holders,
-    ):
+    async with loaded_charts(session, throwaway, 96) as (old, candidates):
         last_slot, fresh = candidates[:2]
         since = time.time()
         retry_s = float(
@@ -159,17 +131,17 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             await until(
                 lambda: health(HUB_URL),
                 lambda result: result[0] is HTTPStatus.OK
-                and result[1]["result"]["chart_count"] == 100,
+                and result[1]["result"]["chart_count"] == 99
+                and result[1]["result"]["chart_limit_refused_at"] == 99,
                 CHART_SETUP_S,
-                "the final listed chart filling the terminal",
+                "the terminal's refusal of the chart after 99",
             )
             status, body = await health(HUB_URL)
             assert status is HTTPStatus.OK and body["result"]["chart_limit"], body
             await session.subscribe(Subscription(Stream.TICKS, fresh))
             log = await until(
                 lambda: throwaway.logs(since),
-                lambda text: f"cannot open '{fresh}': chart capacity is " in text
-                and "the terminal's chart limit is 100" in text
+                lambda text: f"cannot open '{fresh}': the terminal refused a chart at 99" in text
                 and f"cannot open the publisher chart of {fresh}" in text,
                 POLL_S + calls.READ_DEADLINE_S,
                 "the terminal's capacity refusal and the hub's warning",
@@ -196,14 +168,12 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
                     }
                 )
             released = old[-1]
-            holders[released].cancel()
-            await asyncio.gather(holders[released], return_exceptions=True)
             await unsubscribe(session, [released])
             # Retained close bookkeeping + idle grace + the next sweep.
             close_s = _CLOSE_BOUND_S + throwaway.idle_seconds + _IDLE_SWEEP_S
             await until(
                 lambda: health(HUB_URL),
-                lambda result: result[1]["result"]["chart_count"] < 100,
+                lambda result: result[1]["result"]["chart_count"] < 99,
                 close_s,
                 "a released chart's capacity",
             )
@@ -332,29 +302,6 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
         await asyncio.gather(*reads, return_exceptions=True)
         await unsubscribe(observed, [SYMBOL, *([] if sibling is None else [sibling])])
         await observed.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
-
-
-async def test_a_slow_pass_names_its_longest_step(live, throwaway):
-    session, _ = live
-    symbol = (await symbols_for(session, 1, throwaway))[0]
-    since = time.time()
-    history = asyncio.create_task(
-        session.deferring(calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL)
-    )
-    try:
-        await session.subscribe(Subscription(Stream.TICKS, symbol))
-        log = await until(
-            lambda: throwaway.logs(since),
-            lambda text: "ticks: slow tick:" in text and "PASS_" in text,
-            2 * calls.HISTORY_BUSY_S,
-            "a cold chart/history pass's slow-step report",
-            interval=1,
-        )
-        assert " ms (" in log
-    finally:
-        history.cancel()
-        await asyncio.gather(history, return_exceptions=True)
-        await unsubscribe(session, [symbol])
 
 
 async def test_a_five_thousand_tick_burst_keeps_reads_ahead_of_the_remaining_pushes(

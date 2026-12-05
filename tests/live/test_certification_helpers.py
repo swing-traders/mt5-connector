@@ -1,23 +1,32 @@
 """Terminal-free tests of certification's client-side preparation."""
 
 import asyncio
+import json
+import sys
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.error import URLError
 
 import pytest
 import test_ea_scheduling as scheduling
+import test_first_tick as first_tick
+import test_history_busy as history_busy
 import test_hub_certification as hub_certification
+import test_spawner_live as spawner_live
 from certification import (
+    COLD_READ_SYMBOL,
+    HISTORY_SYMBOLS,
     ProbeCommand,
     ProbeEvent,
     Throwaway,
     container_log_time,
     journal_after,
     journal_event_time,
+    listed_charts,
     pending_chart_close,
     publisher_ready,
     retained_publisher_closes,
@@ -30,6 +39,89 @@ from test_hub_certification import (
 
 from mt5connector.wire import calls, mirror
 from mt5connector.wire.push_wire import ChartRole
+
+
+@pytest.fixture
+def probe_control(monkeypatch, tmp_path):
+    for key, value in {
+        "MT5_CERT_CONTAINER": "owned-test",
+        "MT5_CERT_NETWORK": "owned-network",
+        "MT5_CERT_PROBE_FILE": str(tmp_path / "probe.tsv"),
+        "MT5_CERT_IDLE_SECONDS": "10",
+        "MT5_CERT_RESYNC_SYMBOL": "",
+        "MT5_CERT_RUNTIME": "podman",
+    }.items():
+        monkeypatch.setenv(key, value)
+    return Throwaway()
+
+
+def probe_reply(rows):
+    start = "".join(rows.splitlines(keepends=True)[:2])
+    return f"{len(rows.encode())}\n{json.dumps(start)}\n{rows}"
+
+
+async def test_probe_observations_read_only_complete_new_rows_and_keep_snapshots(probe_control):
+    probe = Path(probe_control.probe_file)
+
+    async def run(*arguments):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, *arguments[3:], stdout=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await process.communicate()
+        assert process.returncode == 0
+        return stdout.decode()
+
+    probe_control.run = run
+    header = (
+        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
+        "\tvalue\tlast_error\tchart_count\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
+    )
+    start = "1\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+    added = "2\tCHART_ADDED\tCAF\u00c9\t42\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+    probe.write_text(header + start)
+    first = await probe_control.observations()
+    assert len(first) == 1
+    incomplete = added.encode()[: added.encode().index(b"\xc3") + 1]
+    with probe.open("ab") as output:
+        output.write(incomplete)
+    assert await probe_control.observations() == first
+    with probe.open("ab") as output:
+        output.write(added.encode()[len(incomplete) :])
+    second = await probe_control.observations()
+    assert len(first) == 1 and len(second) == 2
+    assert second[0] == first[0]
+    assert second[1].symbol == "CAF\u00c9"
+    kept = list(second)
+    second.clear()
+    assert await probe_control.observations() == kept
+    # A reloaded probe can replace its file with more bytes than the old offset.
+    restarted = start.replace("1\tSTART", "3\tSTART")
+    probe.write_text(header + restarted + added * 3)
+    third = await probe_control.observations()
+    assert len(third) == 4 and third[0].microseconds == 3
+    assert len(kept) == 2
+    probe.write_text(header + restarted)
+    assert len(await probe_control.observations()) == 1
+
+
+async def test_probe_observations_yield_during_a_large_first_read(probe_control):
+    header = (
+        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
+        "\tvalue\tlast_error\tchart_count\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
+    )
+    row = "1\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+    probe_control.run = AsyncMock(return_value=probe_reply(header + row * 1024))
+    progress = []
+    reading = asyncio.create_task(probe_control.observations())
+
+    async def sibling():
+        while not reading.done():
+            progress.append(True)
+            await asyncio.sleep(0)
+
+    await asyncio.gather(reading, sibling())
+    assert len(reading.result()) == 1024
+    assert progress, "a large first read held the event loop until it finished"
 
 
 @pytest.mark.parametrize(
@@ -63,7 +155,10 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
     monkeypatch.setattr(hub_certification, "ask", ask)
     observed_health = AsyncMock(
         side_effect=[
-            (HTTPStatus.OK, {"result": {"pending": [{"role": "history", "symbol": symbol}]}}),
+            (
+                HTTPStatus.OK,
+                {"result": {"pending": [{"role": "history", "symbol": COLD_READ_SYMBOL}]}},
+            ),
             startup_error,
             (HTTPStatus.SERVICE_UNAVAILABLE, {}),
             (HTTPStatus.OK, {}),
@@ -100,8 +195,6 @@ async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted
     control = SimpleNamespace(
         idle_seconds=2, observations=AsyncMock(side_effect=lambda: list(observations))
     )
-    status = SimpleNamespace(trade_allowed=False)
-    monkeypatch.setattr(scheduling, "ask", AsyncMock(return_value=SimpleNamespace(result=status)))
     monkeypatch.setattr(
         scheduling, "symbols_for", AsyncMock(return_value=[f"S{i}" for i in range(12)])
     )
@@ -114,15 +207,9 @@ async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted
         return await until(read, accepts, 1, description, interval=0.001)
 
     monkeypatch.setattr(scheduling, "until", quickly)
-    session = AsyncMock()
-
-    async def deferred(*args, **kwargs):
-        await released.wait()
-
-    session.deferring.side_effect = deferred
 
     async def prepare():
-        async with scheduling.loaded_charts(session, control, 1):
+        async with scheduling.loaded_charts(AsyncMock(), control, 1):
             entered.set()
             await released.wait()
 
@@ -163,10 +250,12 @@ async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
         await asyncio.gather(pending, return_exceptions=True)
 
 
-async def test_fresh_publisher_selection_excludes_the_history_resync_symbol(monkeypatch):
+async def test_fresh_publisher_selection_excludes_the_history_symbols(monkeypatch):
     listing = [
-        SimpleNamespace(name=symbol, trade_mode=mirror.SYMBOL_TRADE_MODE_FULL)
-        for symbol in ("HISTORY", "OTHER")
+        SimpleNamespace(
+            name=symbol, trade_mode=mirror.SYMBOL_TRADE_MODE_FULL, path=f"Stocks\\{symbol}"
+        )
+        for symbol in ("HISTORY", *HISTORY_SYMBOLS, "OTHER")
     ]
     monkeypatch.setattr(
         hub_certification, "ask", AsyncMock(return_value=SimpleNamespace(result=listing))
@@ -184,14 +273,14 @@ async def test_overlap_is_verified_while_the_canonical_history_read_is_deferred(
     resumed = asyncio.Event()
     subscribed = asyncio.Event()
     reader = asyncio.StreamReader()
-    reader.feed_data(b"INFO chart close pending: history HISTORY\n")
+    reader.feed_data(f"INFO chart close pending: history {COLD_READ_SYMBOL}\n".encode())
     log = "\n".join(
         [
-            "INFO re-sync of HISTORY: due",
-            "INFO chart close pending: history HISTORY",
+            f"INFO re-sync of {COLD_READ_SYMBOL}: due",
+            f"INFO chart close pending: history {COLD_READ_SYMBOL}",
             "INFO chart open sent: publisher OTHER",
             "INFO the spawner opened the publisher chart of OTHER",
-            "INFO chart close answered: history HISTORY",
+            f"INFO chart close answered: history {COLD_READ_SYMBOL}",
         ]
     )
 
@@ -208,7 +297,7 @@ async def test_overlap_is_verified_while_the_canonical_history_read_is_deferred(
 
     session = SimpleNamespace(deferring=history, subscribe=subscribe, unsubscribe=AsyncMock())
     control = SimpleNamespace(
-        resync_symbol="HISTORY",
+        resync_symbol=COLD_READ_SYMBOL,
         container="owned-test",
         run=AsyncMock(return_value='{"files": [], "recorded": false}'),
         follow_logs=follow_logs,
@@ -408,8 +497,8 @@ async def test_a_closed_terminal_trade_session_is_a_normal_candidate_refusal():
     control.command.assert_awaited_once_with(ProbeCommand.TRADE_SESSION, "SYMBOL")
 
 
-async def test_first_tick_probe_keeps_native_time_and_error_facts(monkeypatch):
-    control = object.__new__(Throwaway)
+async def test_first_tick_probe_keeps_native_time_and_error_facts(monkeypatch, probe_control):
+    control = probe_control
     control.container = "owned-test"
     control.control_file = "/probe/commands.tsv"
     control.probe_file = "/probe/rows.tsv"
@@ -423,7 +512,10 @@ async def test_first_tick_probe_keeps_native_time_and_error_facts(monkeypatch):
         "3\tFRAME_FIRST\tTEST\t0\t0\t0\t0\t0\t42\t1700463480\t0\t0\t0\t0\t0\t0\t0\t0\n"
         "4\tACK\tTEST\t0\t0\t0\t0\t0\t42\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
     )
-    control.run = AsyncMock(return_value=rows)
+    start = "".join(rows.splitlines(keepends=True)[:2])
+    control.run = AsyncMock(
+        side_effect=[probe_reply(rows), probe_reply(rows), f"{len(rows)}\n{json.dumps(start)}\n"]
+    )
     facts = await control.first_tick("TEST", from_msc=1700438400000)
     assert facts == {
         "from_msc": 1700438400000,
@@ -435,12 +527,12 @@ async def test_first_tick_probe_keeps_native_time_and_error_facts(monkeypatch):
     assert control.run.call_args_list[0].kwargs["input_text"] == "42\t9\tTEST\t1700438400000\n"
 
 
-async def test_a_failed_stray_reports_its_native_error_and_chart_count():
-    control = object.__new__(Throwaway)
+async def test_a_failed_stray_reports_its_native_error_and_chart_count(probe_control):
+    control = probe_control
     control.container = "owned-test"
     control.probe_file = "/probe/rows.tsv"
     control.run = AsyncMock(
-        return_value=(
+        return_value=probe_reply(
             "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
             "\tvalue\tlast_error\tchart_count"
             "\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
@@ -450,3 +542,158 @@ async def test_a_failed_stray_reports_its_native_error_and_chart_count():
     )
     with pytest.raises(AssertionError, match="last_error=4101, chart_count=99"):
         await control.observations()
+
+
+async def test_same_symbol_backlog_is_held_until_the_fresh_open_is_acknowledged(monkeypatch):
+    old = [f"OLD{i}" for i in range(15)]
+    created = SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=42, symbol="FRESH")
+    gone = SimpleNamespace(event=ProbeEvent.CHART_GONE, chart=42, symbol="FRESH")
+    closes = [
+        SimpleNamespace(event=ProbeEvent.CHART_GONE, chart=100 + i, symbol=s)
+        for i, s in enumerate(old)
+    ]
+    rows = []
+    resumed = []
+    requested = "\n".join(
+        f"2026-12-04T00:00:00Z INFO: the publisher chart of {s} out of use for 10 s: closing it"
+        for s in old
+    )
+    finished = (
+        requested
+        + "\n"
+        + "\n".join(
+            ["ticks: opened the publisher chart of 'FRESH'"]
+            + [f"ticks: closed the publisher chart of '{s}'" for s in old]
+            + ["publisher EA for FRESH connected:"]
+            + ["ticks: chart 42 reads as 'FRESH'", "ticks: closed chart 42 of 'FRESH'"]
+        )
+    )
+
+    async def command(operation, symbol, *, pause_terminal=False):
+        rows.append(created)
+        return created
+
+    async def resume():
+        resumed.append(True)
+        rows.extend([*closes, gone])
+
+    control = SimpleNamespace(
+        idle_seconds=10,
+        command=command,
+        observations=AsyncMock(side_effect=lambda: list(rows)),
+        logs=AsyncMock(side_effect=lambda _: finished if resumed else requested),
+        caught_up_log=AsyncMock(return_value=finished),
+        resume_terminal=resume,
+    )
+    session = SimpleNamespace(subscribe=AsyncMock())
+    monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=[*old, "FRESH"]))
+    monkeypatch.setattr(hub_certification, "subscribe", AsyncMock())
+    monkeypatch.setattr(hub_certification, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(hub_certification, "journal_after", lambda log, _: log.splitlines())
+    await hub_certification.test_fifteen_closes_do_not_delay_a_fresh_open(
+        (session, object()), control, True
+    )
+    assert resumed, "the paused terminal was left stopped"
+    assert created.chart not in listed_charts(rows)
+    assert {row.symbol for row in rows if row.event is ProbeEvent.CHART_GONE} == {*old, "FRESH"}
+
+
+@pytest.mark.parametrize("case", ["cold-read", "re-sync", "first-tick"])
+async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypatch, case):
+    session = SimpleNamespace(deferring=AsyncMock(), request=AsyncMock())
+    control = SimpleNamespace(resync_symbol="USDJPY.a", run=AsyncMock())
+    monkeypatch.setenv("MT5_CERT_FIRST_TICK_SYMBOL", "USDJPY.a")
+    monkeypatch.setenv("MT5_CERT_FIRST_TICK_FROM_MSC", "1")
+    if case == "cold-read":
+        reading = history_busy.cold_symbol(session, control, "USDJPY.a")
+    elif case == "re-sync":
+        reading = hub_certification.test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(
+            (session, object()), control
+        )
+    else:
+        reading = first_tick.test_the_stores_first_tick_is_measured_against_the_m1_frame(
+            (session, object()), control
+        )
+    with pytest.raises(AssertionError, match="reads history only on EURUSD.a, GBPUSD.a"):
+        await reading
+    session.deferring.assert_not_awaited()
+    session.request.assert_not_awaited()
+    control.run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("duplicated", "accepted"),
+    [("AAL.LSE", False), ("FRESH.LSE", True)],
+    ids=["established", "fresh"],
+)
+async def test_the_reload_tolerates_a_duplicate_only_of_the_fresh_publisher(
+    monkeypatch, duplicated, accepted
+):
+    held = ["AAL.LSE", *(f"OLD{index}.LSE" for index in range(1, 30))]
+    system = {1: "EURUSD.a", 2: "GBPUSD.a", 3: "USDJPY.a"}
+    charts = {**system, **{100 + index: symbol for index, symbol in enumerate(held)}}
+    established = [
+        SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=c, symbol=s) for c, s in charts.items()
+    ]
+    reloaded = [
+        *established,
+        SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=200, symbol="FRESH.LSE"),
+        SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=201, symbol=duplicated),
+        SimpleNamespace(event=ProbeEvent.CHART_GONE, chart=201, symbol=duplicated),
+        SimpleNamespace(event=ProbeEvent.CHART_SAMPLE, chart=0, symbol=""),
+    ]
+    delivered = datetime.now(UTC) + timedelta(hours=1)
+
+    def journal(symbol, message):
+        return (
+            f"{delivered.isoformat()} experts: AA\t0\t{delivered:%H:%M:%S.%f}"[:-3]
+            + f"\tticks ({symbol},M1)\tticks: {message}"
+        )
+
+    log = "\n".join(
+        [
+            journal("EURUSD.a", "ticks EA initializing as the spawner"),
+            *(
+                line
+                for chart, symbol in charts.items()
+                if chart != 1
+                for line in (
+                    journal(symbol, f"chart {chart} reads as '{symbol}'"),
+                    journal(
+                        symbol, f"chart {chart} identified as the publisher chart of '{symbol}'"
+                    ),
+                )
+            ),
+            "INFO publisher EA for FRESH.LSE connected: 1",
+            f"WARNING refusing a second publisher EA for {duplicated} from 2",
+            journal(
+                duplicated, f"another EA serves the publisher of '{duplicated}'; closing this chart"
+            ),
+        ]
+    )
+    phase = {"rows": established}
+
+    async def command(*args):
+        phase["rows"] = reloaded
+        return SimpleNamespace(chart=1, microseconds=0)
+
+    async def observations():
+        return phase["rows"]
+
+    control = SimpleNamespace(
+        command=command, observations=observations, logs=AsyncMock(return_value=log)
+    )
+    session = SimpleNamespace(subscribe=AsyncMock(), unsubscribe=AsyncMock())
+    monkeypatch.setattr(
+        hub_certification, "symbols_for", AsyncMock(return_value=[*held, "FRESH.LSE", "SPARE"])
+    )
+    monkeypatch.setattr(spawner_live, "restart_probe", AsyncMock())
+    monkeypatch.setattr(spawner_live, "publisher_ready", AsyncMock())
+    reload_case = spawner_live.test_reload_identifies_each_chart_without_duplicate_opens(
+        (session, None, control, None)
+    )
+    if accepted:
+        await reload_case
+    else:
+        with pytest.raises(AssertionError):
+            await reload_case

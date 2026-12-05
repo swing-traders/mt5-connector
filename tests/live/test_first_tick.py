@@ -4,7 +4,7 @@ import json
 import os
 
 import pytest
-from certification import ProbeCommand, until
+from certification import ProbeCommand, assert_history_symbol, until
 from test_hub_certification import live as live
 from test_hub_certification import throwaway as throwaway
 from test_hub_live import synced
@@ -21,6 +21,7 @@ pytestmark = pytest.mark.skipif(
 async def test_the_stores_first_tick_is_measured_against_the_m1_frame(live, throwaway):
     session, _ = live
     symbol = os.environ["MT5_CERT_FIRST_TICK_SYMBOL"]
+    assert_history_symbol(symbol)
     from_msc = int(os.environ["MT5_CERT_FIRST_TICK_FROM_MSC"])
     refusal = ""
     try:

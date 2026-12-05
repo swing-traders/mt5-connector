@@ -72,6 +72,10 @@ if script == "chart_probe":
     assert len(spawners) == 1, "the terminal map must identify one spawner"
     chart_window = int(spawners[0]["window"])
     assert u.IsWindow(chart_window), "the mapped spawner window no longer exists"
+    # The map holds the chart's view; the MDI client activates only the frame that contains it.
+    while chart_window and u.GetParent(chart_window) != mdi:
+        chart_window = u.GetParent(chart_window)
+    assert chart_window, "the mapped spawner window is not a chart in the terminal"
     print("PROBE_TARGET", spawners[0], flush=True)
     output = common / "connector-chart-probe.tsv"
 else:
