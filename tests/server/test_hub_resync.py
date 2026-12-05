@@ -2273,12 +2273,11 @@ async def test_a_spawner_disconnect_during_the_resync_sweep_keeps_its_requested_
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     listing_paused = asyncio.Event()
     resume_listing = asyncio.Event()
-    armed = False
     listing = TickStore.listing
 
     async def pause_listing(store):
         result = await listing(store)
-        if armed and not resume_listing.is_set():
+        if "202611" in result.get("EURUSD", set()) and not resume_listing.is_set():
             listing_paused.set()
             await resume_listing.wait()
         return result
@@ -2293,7 +2292,6 @@ async def test_a_spawner_disconnect_during_the_resync_sweep_keeps_its_requested_
                 ChartRole.HISTORY, "EURUSD"
             )
             path = month_file(tmp_path)
-            armed = True
             await asyncio.wait_for(listing_paused.wait(), SWEEP_BOUND_S)
             await chart_closed(spawner, run_server)
             await eventually(lambda: health(port)[1]["result"]["spawner"] is False)
