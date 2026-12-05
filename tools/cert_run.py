@@ -82,7 +82,7 @@ CASES = {
     ),
     Case.CEILING: CaseSpec(
         "tests/live/test_hub_certification.py::"
-        "test_read_only_ceiling_45_pairs_15_idle_and_10_fresh",
+        "test_read_only_ceiling_86_publishers_15_idle_and_10_fresh",
         ceiling=True,
     ),
     Case.RESYNC: CaseSpec(

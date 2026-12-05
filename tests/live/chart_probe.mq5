@@ -15,7 +15,8 @@ enum ProbeCommand
 {
     OPEN_STRAY = 1, CLOSE_SYMBOL = 2, SELECT_SYMBOL = 3, FIND_PUBLISHER = 4,
     CREATE_TICKS = 5, BURST_TICKS = 6, TRADE_SESSION = 7, LOG_BOUNDARY = 8, FIRST_TICK_READ = 9,
-    SETTLE_STORE = 10, FIRST_TICK_WINDOWS = 11, RELOAD_SPAWNER = 12, APPLY_PUBLISHER = 13
+    SETTLE_STORE = 10, FIRST_TICK_WINDOWS = 11, RELOAD_SPAWNER = 12, APPLY_PUBLISHER = 13,
+    OPEN_PUBLISHER = 14
 };
 struct ChartState { long id; string symbol; };
 struct WatchState { string symbol; bool visible; int positions; int orders; };
@@ -338,7 +339,7 @@ void Commands()
     long opened = 0;
     int commandError = 0;
     int commandChartCount = 0;
-    if (operation == OPEN_STRAY)
+    if (operation == OPEN_STRAY || operation == OPEN_PUBLISHER)
     {
         ResetLastError();
         if (SymbolSelect(symbol, true))
@@ -347,6 +348,12 @@ void Commands()
         for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
             commandChartCount++;
         ok = opened != 0;
+        if (ok && operation == OPEN_PUBLISHER)
+        {
+            ResetLastError();
+            ok = ChartApplyTemplate(opened, "ticks.tpl");
+            commandError = GetLastError();
+        }
     }
     else if (operation == CLOSE_SYMBOL)
     {

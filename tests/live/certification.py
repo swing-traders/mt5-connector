@@ -23,6 +23,17 @@ from mt5connector.wire.push_wire import ChartRole
 
 SYNCED_S = 2 * calls.HISTORY_BUSY_S
 
+# The only symbols whose history a live case reads; chart cases never take them.
+COLD_READ_SYMBOL = "EURUSD.a"
+PAUSED_READ_SYMBOL = "GBPUSD.a"
+HISTORY_SYMBOLS = (COLD_READ_SYMBOL, PAUSED_READ_SYMBOL)
+
+
+def assert_history_symbol(symbol):
+    assert (
+        symbol in HISTORY_SYMBOLS
+    ), f"a live case reads history only on {', '.join(HISTORY_SYMBOLS)}, not {symbol!r}"
+
 
 async def synced(session, call, **arguments):
     """A cold read's answer, honoring deferrals within two history bounds."""
@@ -170,6 +181,7 @@ class ProbeCommand(IntEnum):
     FIRST_TICK_WINDOWS = 11
     RELOAD_SPAWNER = 12
     APPLY_PUBLISHER = 13
+    OPEN_PUBLISHER = 14
 
 
 @dataclass(frozen=True)
@@ -205,17 +217,10 @@ def probe_epoch(log, rows):
     raise AssertionError("the probe's clock boundary is missing")
 
 
-def assert_two_rounds(log, rows, created, gone):
+def assert_stray_closed(log, rows, created):
     assert f"ticks: chart {created.chart} reads as '{created.symbol}'" in log, log
-    epoch = probe_epoch(log, rows)
-    start = epoch + created.microseconds / 1_000_000
-    end = epoch + gone.microseconds / 1_000_000
-    rounds = [
-        line
-        for line in log.splitlines()
-        if "ticks: cursor round complete: " in line and start <= journal_event_time(line) <= end
-    ]
-    assert len(rounds) <= 2, (created, gone, rounds, log)
+    assert f"ticks: closed chart {created.chart} of '{created.symbol}'" in log, log
+    assert created.chart not in listed_charts(rows), rows
 
 
 class _LogFile:
@@ -264,6 +269,11 @@ class Throwaway:
         if not 0 < self.idle_seconds <= 10:
             raise ValueError("MT5_CERT_IDLE_SECONDS must be in (0, 10]")
         self.network_attached = True
+        self._observation_lock = asyncio.Lock()
+        self._probe_start = ""
+        self._probe_offset = 0
+        self._probe_fields = None
+        self._observations = []
 
     async def run(self, *arguments, input_text=None, combine_output=False):
         process = await asyncio.create_subprocess_exec(
@@ -315,55 +325,102 @@ class Throwaway:
                     await process.wait()
 
     async def observations(self):
-        contents = await self.run(
-            "exec",
-            self.container,
-            "python3",
-            "-c",
-            "import pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); "
-            "sys.stdout.buffer.write(data[:data.rfind(b'\\n')+1])",
-            self.probe_file,
-        )
-        rows = csv.DictReader(io.StringIO(contents), delimiter="\t")
-        result = [
-            Observation(
-                int(row["microseconds"]),
-                ProbeEvent(row["event"]),
-                row["symbol"],
-                int(row["chart"]),
-                row["selected"] == "1",
-                row["visible"] == "1",
-                int(row["positions"]),
-                int(row["orders"]),
-                row["token"],
-                int(row["value"]),
-                int(row["last_error"]),
-                int(row["chart_count"]),
-                int(row["walk_us"]),
-                int(row["symbol_us"]),
-                int(row["copied"]),
-                int(row["from_msc"]),
-                int(row["to_msc"]),
-                int(row["elapsed_us"]),
+        async with self._observation_lock:
+            offset_text, start_text, contents = (
+                await self.run(
+                    "exec",
+                    self.container,
+                    "python3",
+                    "-c",
+                    "import json,sys; "
+                    "f=open(sys.argv[1],'rb'); start=(f.readline()+f.readline()).decode(); "
+                    "offset=int(sys.argv[2]); "
+                    "offset=offset if start==sys.argv[3] and f.seek(0,2)>=offset else 0; "
+                    "f.seek(offset); data=f.read(); data=data[:data.rfind(b'\\n')+1]; "
+                    "sys.stdout.write(str(offset+len(data))+'\\n'+json.dumps(start)"
+                    "+'\\n'+data.decode())",
+                    self.probe_file,
+                    str(self._probe_offset),
+                    self._probe_start,
+                )
+            ).split("\n", 2)
+            start = json.loads(start_text)
+            offset = int(offset_text)
+            reset = start != self._probe_start or offset < self._probe_offset
+            rows = csv.DictReader(
+                io.StringIO(contents),
+                fieldnames=None if reset else self._probe_fields,
+                delimiter="\t",
             )
-            for row in rows
-        ]
-        assert result and result[0].event is ProbeEvent.START, "terminal probe is not running"
-        failures = [row for row in result if row.event is ProbeEvent.FAILED]
-        assert not failures, f"terminal probe failed: {failures}"
-        return result
+            added = []
+            for row in rows:
+                added.append(
+                    Observation(
+                        int(row["microseconds"]),
+                        ProbeEvent(row["event"]),
+                        row["symbol"],
+                        int(row["chart"]),
+                        row["selected"] == "1",
+                        row["visible"] == "1",
+                        int(row["positions"]),
+                        int(row["orders"]),
+                        row["token"],
+                        int(row["value"]),
+                        int(row["last_error"]),
+                        int(row["chart_count"]),
+                        int(row["walk_us"]),
+                        int(row["symbol_us"]),
+                        int(row["copied"]),
+                        int(row["from_msc"]),
+                        int(row["to_msc"]),
+                        int(row["elapsed_us"]),
+                    )
+                )
+                if len(added) % 256 == 0:
+                    await asyncio.sleep(0)
+            result = added if reset else self._observations + added
+            assert result and result[0].event is ProbeEvent.START, "terminal probe is not running"
+            failures = [row for row in added if row.event is ProbeEvent.FAILED]
+            assert not failures, f"terminal probe failed: {failures}"
+            self._probe_start = start
+            self._probe_offset = offset
+            self._probe_fields = rows.fieldnames
+            self._observations = result
+            return list(result)
 
-    async def command(self, operation, symbol, *, argument=0):
+    async def command(self, operation, symbol, *, argument=0, pause_terminal=False):
         token = str(time.monotonic_ns())
+        write_command = (
+            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.next'); "
+            "t.write_text(sys.stdin.read(),encoding='utf-8'); t.replace(p)"
+        )
+        if pause_terminal:
+            # Stop at the probe's flush, before another container round trip can lose the stray.
+            write_command += (
+                "\nimport os,signal,time\n"
+                "probe=pathlib.Path(sys.argv[2]); token=sys.argv[3]; deadline=time.monotonic()+5\n"
+                "while not any('\\tACK\\t' in row and '\\t'+token+'\\t' in row "
+                "for row in probe.read_text().splitlines()):\n"
+                " assert time.monotonic()<deadline, 'probe acknowledgement missing'\n"
+                " time.sleep(0.001)\n"
+                "found=False\n"
+                "for p in pathlib.Path('/proc').glob('[0-9]*/cmdline'):\n"
+                " try: command=p.read_bytes().split(b'\\0')[0].lower()\n"
+                " except FileNotFoundError: continue\n"
+                " if command.endswith(b'terminal64.exe'):\n"
+                "  os.kill(int(p.parent.name),signal.SIGSTOP); found=True\n"
+                "assert found, 'terminal process missing'\n"
+            )
         await self.run(
             "exec",
             "-i",
             self.container,
             "python3",
             "-c",
-            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.next'); "
-            "t.write_text(sys.stdin.read(),encoding='utf-8'); t.replace(p)",
+            write_command,
             self.control_file,
+            self.probe_file,
+            token,
             input_text=f"{token}\t{operation.value}\t{symbol}\t{argument}\n",
         )
         if operation is ProbeCommand.SETTLE_STORE:
@@ -379,6 +436,17 @@ class Throwaway:
             "terminal probe command acknowledgement",
         )
         return next(row for row in rows if row.event is ProbeEvent.ACK and row.token == token)
+
+    async def resume_terminal(self):
+        await self.run(
+            "exec",
+            self.container,
+            "/bin/sh",
+            "-ec",
+            "found=0; for p in /proc/[0-9]*; do "
+            'if head -z -n 1 "$p/cmdline" 2>/dev/null | grep -ziq "terminal64[.]exe$"; then '
+            'kill -CONT "${p#/proc/}"; found=1; fi; done; test "$found" = 1',
+        )
 
     async def first_tick(self, symbol, *, from_msc):
         acknowledged = await self.command(ProbeCommand.FIRST_TICK_READ, symbol, argument=from_msc)

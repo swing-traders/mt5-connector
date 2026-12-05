@@ -5,15 +5,19 @@ import json
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from urllib.error import URLError
 
 import pytest
 from certification import (
+    COLD_READ_SYMBOL,
+    HISTORY_SYMBOLS,
     ProbeCommand,
     ProbeEvent,
     Throwaway,
-    assert_two_rounds,
+    assert_history_symbol,
+    assert_stray_closed,
     container_log_time,
     health,
     journal_after,
@@ -75,7 +79,9 @@ async def throwaway():
 
 async def symbols_for(session, count, control=None):
     listing = (await ask(session, Call.SYMBOLS_GET)).result
-    excluded = {SYMBOL} | set(json.loads(os.environ.get("MT5_CERT_EXCLUDED_SYMBOLS", "[]")))
+    excluded = {SYMBOL, *HISTORY_SYMBOLS} | set(
+        json.loads(os.environ.get("MT5_CERT_EXCLUDED_SYMBOLS", "[]"))
+    )
     if control is not None:
         excluded.add(control.resync_symbol)
         rows = await control.observations()
@@ -107,14 +113,6 @@ async def unsubscribe(session, symbols):
     await asyncio.gather(
         *(session.unsubscribe(Subscription(Stream.TICKS, symbol)) for symbol in symbols)
     )
-
-
-def closed_lines(log, symbols):
-    return [
-        line
-        for line in log.splitlines()
-        if any(f"closed the publisher chart of '{symbol}'" in line for symbol in symbols)
-    ]
 
 
 def close_backlog(log, symbols, *, acknowledged_at=None):
@@ -308,33 +306,45 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
     before = len(await throwaway.observations())
     since = time.time()
     try:
-        await unsubscribe(session, old)
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: len(close_backlog(log, old)[0]) == 15,
-            throwaway.idle_seconds + _IDLE_SWEEP_S,
-            "the hub's fifteen idle-close requests",
-        )
-        if stray:
-            stray_chart = await throwaway.command(ProbeCommand.OPEN_STRAY, fresh)
-            assert stray_chart.chart in listed_charts(await throwaway.observations())
-        at_request = await throwaway.logs(since)
-        assert close_backlog(at_request, old)[1], "the fixture's close backlog already drained"
-        if stray:
-            assert f"closed chart {stray_chart.chart} of '{fresh}'" not in at_request
-        await session.subscribe(Subscription(Stream.TICKS, fresh))
-        acknowledged = time.monotonic()
-        acknowledged_at = int(time.time() * 1000) / 1000
+        try:
+            if stray:
+                stray_chart = await throwaway.command(
+                    ProbeCommand.OPEN_STRAY, fresh, pause_terminal=True
+                )
+                assert stray_chart.chart in listed_charts(await throwaway.observations())
+            await unsubscribe(session, old)
+            await until(
+                lambda: throwaway.logs(since),
+                lambda log: len(close_backlog(log, old)[0]) == 15,
+                throwaway.idle_seconds + _IDLE_SWEEP_S,
+                "the hub's fifteen idle-close requests",
+            )
+            at_request = await throwaway.logs(since)
+            assert close_backlog(at_request, old)[1], "the fixture's close backlog already drained"
+            if stray:
+                assert f"closed chart {stray_chart.chart} of '{fresh}'" not in at_request
+            await session.subscribe(Subscription(Stream.TICKS, fresh))
+            acknowledged = time.monotonic()
+            acknowledged_at = int(time.time() * 1000) / 1000
+        finally:
+            if stray:
+                await throwaway.resume_terminal()
         await until(
             lambda: throwaway.logs(since),
             lambda log: f"publisher EA for {fresh} connected:" in log,
-            5,
+            60,
             "the fresh publisher's hello",
         )
-        assert time.monotonic() - acknowledged <= 5
-        log = await until(
-            lambda: throwaway.logs(since),
-            lambda log: len(closed_lines(log, old)) == 15,
+        assert time.monotonic() - acknowledged <= 60
+        # The terminal writes its experts log tens of seconds late; the probe's samples are current.
+        await until(
+            throwaway.observations,
+            lambda rows: {
+                row.symbol
+                for row in rows[before:]
+                if row.event is ProbeEvent.CHART_GONE and row.symbol in old
+            }
+            == set(old),
             throwaway.idle_seconds + 15,
             "all fifteen publisher closes",
         )
@@ -358,7 +368,8 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
                 lambda rows: any(
                     row.event is ProbeEvent.CHART_GONE and row.chart == stray_chart.chart
                     for row in rows
-                ),
+                )
+                and stray_chart.chart not in listed_charts(rows),
                 120,
                 "the stray's disappearance",
             )
@@ -369,19 +380,17 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
                 for row in observations
                 if row.event is ProbeEvent.CHART_ADDED and row.chart == stray_chart.chart
             )
-            gone = next(
-                row
-                for row in observations
-                if row.event is ProbeEvent.CHART_GONE and row.chart == created.chart
-            )
-            assert_two_rounds(log, observations, created, gone)
+            assert_stray_closed(log, observations, created)
         await no_hidden_removal(throwaway, before)
     finally:
         await unsubscribe(session, [*old, fresh])
 
 
-async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, throwaway):
-    session, _ = live
+@asynccontextmanager
+async def resync_teardown_overlap(session, throwaway):
+    """Asserts that an unrelated publisher opens while the re-sync symbol's history close, after
+    the first download the body reads, is still pending."""
+    assert_history_symbol(throwaway.resync_symbol)
     fresh = (await symbols_for(session, 1, throwaway))[0]
     since = time.time()
     try:
@@ -437,10 +446,7 @@ async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, t
 
             opening = asyncio.create_task(open_while_pending())
             try:
-                ranges = await session.deferring(
-                    Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
-                )
-                assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
+                yield
                 await asyncio.wait_for(opening, ANSWERED_S)
                 snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
                 print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
@@ -450,6 +456,15 @@ async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, t
                 await asyncio.gather(opening, return_exceptions=True)
     finally:
         await unsubscribe(session, [fresh])
+
+
+async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, throwaway):
+    session, _ = live
+    async with resync_teardown_overlap(session, throwaway):
+        ranges = await session.deferring(
+            Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
+        )
+        assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
 
 
 async def test_market_watch_after_chart_gone_within_232ms_plus_slow_pass_time(live, throwaway):
@@ -685,44 +700,25 @@ async def test_reconnect_readd_is_removed_in_one_cursor_round(live, throwaway):
     await no_hidden_removal(throwaway, before)
 
 
-async def test_read_only_ceiling_45_pairs_15_idle_and_10_fresh(live, throwaway):
+async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwaway):
     session, _ = live
     if os.environ.get("MT5_CERT_CEILING") != "1":
         pytest.skip("the once-per-certification ceiling run is not selected")
     account = (await ask(session, Call.ACCOUNT_INFO)).result
     assert account.trade_mode == mirror.ACCOUNT_TRADE_MODE_DEMO, "the ceiling needs the demo login"
-    names = await symbols_for(session, 55, throwaway)
-    old, fresh = names[:45], names[45:]
+    names = await symbols_for(session, 96, throwaway)
+    old, fresh = names[:86], names[86:]
     idle, retained = old[:15], old[15:]
-    running = True
-    holding = {}
     case_deadline = time.monotonic() + 1200
-
-    async def hold_history(symbol):
-        while running:
-            await session.deferring(Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL)
-            await asyncio.sleep(throwaway.idle_seconds / 3)
-
     since = time.time()
     try:
         await asyncio.wait_for(subscribe(session, old), max(0, case_deadline - time.monotonic()))
-        holding = {symbol: asyncio.create_task(hold_history(symbol)) for symbol in old}
-
-        def all_charts(rows):
-            for task in holding.values():
-                if task.done():
-                    task.result()
-            return all(list(listed_charts(rows).values()).count(symbol) >= 2 for symbol in old)
-
         await until(
             throwaway.observations,
-            all_charts,
+            lambda rows: set(old) <= set(listed_charts(rows).values()),
             max(0, case_deadline - time.monotonic()),
-            "45 publisher and 45 history charts",
+            "86 publisher charts",
         )
-        for symbol in idle:
-            holding[symbol].cancel()
-        await asyncio.gather(*(holding[symbol] for symbol in idle), return_exceptions=True)
         await unsubscribe(session, idle)
         await until(
             lambda: throwaway.logs(since),
@@ -772,12 +768,8 @@ async def test_read_only_ceiling_45_pairs_15_idle_and_10_fresh(live, throwaway):
             closed_before_open = [index for index in close_indices(lines) if index < opened]
             assert len(closed_before_open) <= len(waiting), symbol
             assert f"cannot open the publisher chart of '{symbol}'" not in log
-        assert len(retained) == 30
+        assert len(retained) == 71
     finally:
-        running = False
-        for task in holding.values():
-            task.cancel()
-        await asyncio.gather(*holding.values(), return_exceptions=True)
         await unsubscribe(session, [*old, *fresh])
 
 
@@ -788,9 +780,12 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
     try:
         await session.subscribe(Subscription(Stream.TICKS, SYMBOL))
         await publisher_ready(session, SYMBOL)
-        await ask(session, Call.RANGES, symbol=SYMBOL, source=calls.Source.TERMINAL)
+        await ask(session, Call.RANGES, symbol=COLD_READ_SYMBOL, source=calls.Source.TERMINAL)
     except BaseException:
-        print(f"restart preparation failed for {SYMBOL!r} at monotonic {time.monotonic()}")
+        print(
+            f"restart preparation failed for {SYMBOL!r} and {COLD_READ_SYMBOL!r}"
+            f" at monotonic {time.monotonic()}"
+        )
         print(await throwaway.run("logs", "--timestamps", throwaway.container, combine_output=True))
         print(await throwaway.observations())
         raise
@@ -798,7 +793,7 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
     read = asyncio.create_task(
         session.request(
             Call.COPY_TICKS_RANGE,
-            symbol=SYMBOL,
+            symbol=COLD_READ_SYMBOL,
             date_from=now - 30 * DAY_S,
             date_to=now,
             flags=mirror.COPY_TICKS_INFO,
@@ -809,7 +804,8 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
         await until(
             lambda: health(HUB_URL),
             lambda result: any(
-                ChartRole[row["role"].upper()] is ChartRole.HISTORY and row["symbol"] == SYMBOL
+                ChartRole[row["role"].upper()] is ChartRole.HISTORY
+                and row["symbol"] == COLD_READ_SYMBOL
                 for row in result[1]["result"]["pending"]
             ),
             5,

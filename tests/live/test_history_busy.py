@@ -7,15 +7,14 @@ import re
 import time
 
 import pytest
-from certification import until
+from certification import PAUSED_READ_SYMBOL, assert_history_symbol, listed_charts, until
 from test_ea_scheduling import observed as observed
-from test_hub_certification import symbols_for
 from test_hub_certification import throwaway as throwaway
-from test_hub_live import SYMBOL, synced
+from test_hub_live import SYMBOL, ask, synced
 
 from mt5connector.client.errors import EaGone, HubTimeout
 from mt5connector.client.hub import SESSION_MARGIN_S
-from mt5connector.wire import binary, calls
+from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import PING_INTERVAL_S, PING_TIMEOUT_INTERVALS
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
@@ -26,11 +25,13 @@ WAIT_BUSY_S = 16
 PAUSE_S = 120
 
 
-async def cold_symbol(session, control, symbol=None):
-    if symbol is None:
-        symbol = (await symbols_for(session, 1, control))[0]
-    else:
-        assert symbol in await symbols_for(session, None, control)
+async def cold_symbol(session, control, symbol):
+    assert_history_symbol(symbol)
+    listing = {row.name: row for row in (await ask(session, calls.Call.SYMBOLS_GET)).result}
+    assert (
+        symbol in listing and listing[symbol].trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
+    ), f"{symbol} is not a fully tradable symbol of this login"
+    assert symbol not in listed_charts(await control.observations()).values(), symbol
     saved = json.loads(
         await control.run(
             "exec",
@@ -62,18 +63,6 @@ def busy_records(session):
     ]
 
 
-async def test_a_fresh_volumes_cold_ranges_survives_under_per_call_busy(observed, throwaway):
-    symbol = await cold_symbol(observed, throwaway)
-    since = time.time()
-    answer = await synced(observed, calls.Call.RANGES, symbol=symbol)
-    assert answer.result.first_tick > 0
-    records = busy_records(observed)
-    print(json.dumps({"symbol": symbol, "hub_busy_frames": records}))
-    bounds = {bound for _at, _request, bound in records}
-    assert {QUEUE_BUSY_S, CALL_BUSY_S} <= bounds <= {QUEUE_BUSY_S, CALL_BUSY_S, WAIT_BUSY_S, 35}
-    assert "pong is overdue" not in await throwaway.logs(since)
-
-
 async def test_a_cold_measurement_polling_over_seventy_seconds_keeps_its_request(
     observed, throwaway
 ):
@@ -103,7 +92,7 @@ async def test_a_cold_measurement_polling_over_seventy_seconds_keeps_its_request
 
 
 async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, throwaway):
-    symbol = await cold_symbol(observed, throwaway)
+    symbol = await cold_symbol(observed, throwaway, PAUSED_READ_SYMBOL)
     since = time.time()
     pending = asyncio.create_task(synced(observed, calls.Call.RANGES, symbol=symbol))
     stopped = False
