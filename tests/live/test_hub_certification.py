@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import time
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -312,6 +313,9 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
                     ProbeCommand.OPEN_STRAY, fresh, pause_terminal=True
                 )
                 assert stray_chart.chart in listed_charts(await throwaway.observations())
+            else:
+                # The spawner serves fifteen closes faster than the fresh subscription reaches it.
+                await throwaway.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
             await unsubscribe(session, old)
             await until(
                 lambda: throwaway.logs(since),
@@ -327,8 +331,7 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
             acknowledged = time.monotonic()
             acknowledged_at = int(time.time() * 1000) / 1000
         finally:
-            if stray:
-                await throwaway.resume_terminal()
+            await throwaway.resume_terminal()
         await until(
             lambda: throwaway.logs(since),
             lambda log: f"publisher EA for {fresh} connected:" in log,
@@ -411,46 +414,58 @@ async def resync_teardown_overlap(session, throwaway):
         assert (
             not prepared["files"] and not prepared["recorded"]
         ), "the re-sync setup requires a symbol with no tick store or first-download record"
+        terminal = await throwaway.terminal_host_pid()
         async with throwaway.follow_logs(since) as stream:
 
-            async def open_while_pending():
+            async def follow_until(ending, description):
                 while True:
                     raw = await stream.readline()
-                    assert raw, "hub log follower ended before the re-sync close"
-                    line = raw.decode().rstrip()
-                    if line.endswith(
-                        f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}"
-                    ):
-                        began = time.monotonic()
-                        await session.subscribe(Subscription(Stream.TICKS, fresh))
-                        log = await until(
-                            lambda: throwaway.logs(since),
-                            lambda text: f"the spawner opened the publisher chart of {fresh}"
-                            in text,
-                            max(0, 2 - (time.monotonic() - began)),
-                            "the unrelated publisher's chart-open acknowledgement",
-                        )
-                        assert time.monotonic() - began <= 2
-                        lines = log.splitlines()
-                        opened = next(
-                            index
-                            for index, line in enumerate(lines)
-                            if line.endswith(f"chart open sent: {ChartRole.PUBLISHER} {fresh}")
-                        )
-                        before_open = "\n".join(lines[:opened])
-                        assert f"re-sync of {throwaway.resync_symbol}:" in before_open
-                        assert pending_chart_close(
-                            before_open, ChartRole.HISTORY, throwaway.resync_symbol
-                        ), "the re-sync close was answered before the unrelated open"
+                    assert raw, f"hub log follower ended before {description}"
+                    if raw.decode().rstrip().endswith(ending):
                         return
+
+            async def open_while_pending():
+                await follow_until(
+                    f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}",
+                    "the re-sync close",
+                )
+                began = time.monotonic()
+                await session.subscribe(Subscription(Stream.TICKS, fresh))
+                await follow_until(
+                    f"chart open sent: {ChartRole.PUBLISHER} {fresh}",
+                    "the unrelated publisher's open",
+                )
+                os.kill(terminal, signal.SIGCONT)
+                log = await until(
+                    lambda: throwaway.logs(since),
+                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text,
+                    max(0, 2 - (time.monotonic() - began)),
+                    "the unrelated publisher's chart-open acknowledgement",
+                )
+                assert time.monotonic() - began <= 2
+                lines = log.splitlines()
+                opened = next(
+                    index
+                    for index, line in enumerate(lines)
+                    if line.endswith(f"chart open sent: {ChartRole.PUBLISHER} {fresh}")
+                )
+                before_open = "\n".join(lines[:opened])
+                assert f"re-sync of {throwaway.resync_symbol}:" in before_open
+                assert pending_chart_close(
+                    before_open, ChartRole.HISTORY, throwaway.resync_symbol
+                ), "the re-sync close was answered before the unrelated open"
 
             opening = asyncio.create_task(open_while_pending())
             try:
                 yield
+                # The terminal answers the close faster than the follower and a subscription reach
+                # the hub; stopped before the next sweep sends it, it holds the close pending.
+                os.kill(terminal, signal.SIGSTOP)
                 await asyncio.wait_for(opening, ANSWERED_S)
                 snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
                 print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
             finally:
+                os.kill(terminal, signal.SIGCONT)
                 if not opening.done():
                     opening.cancel()
                 await asyncio.gather(opening, return_exceptions=True)
@@ -789,18 +804,22 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
         print(await throwaway.run("logs", "--timestamps", throwaway.container, combine_output=True))
         print(await throwaway.observations())
         raise
-    now = int(time.time())
-    read = asyncio.create_task(
-        session.request(
-            Call.COPY_TICKS_RANGE,
-            symbol=COLD_READ_SYMBOL,
-            date_from=now - 30 * DAY_S,
-            date_to=now,
-            flags=mirror.COPY_TICKS_INFO,
-            source=calls.Source.TERMINAL,
-        )
-    )
+    read = None
+    killed = False
     try:
+        # A stopped history EA cannot answer the read before the kill takes effect.
+        await throwaway.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
+        now = int(time.time())
+        read = asyncio.create_task(
+            session.request(
+                Call.COPY_TICKS_RANGE,
+                symbol=COLD_READ_SYMBOL,
+                date_from=now - 30 * DAY_S,
+                date_to=now,
+                flags=mirror.COPY_TICKS_INFO,
+                source=calls.Source.TERMINAL,
+            )
+        )
         await until(
             lambda: health(HUB_URL),
             lambda result: any(
@@ -812,6 +831,7 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
             "the history read in flight",
         )
         await throwaway.run("kill", "--signal", "KILL", throwaway.container)
+        killed = True
         with pytest.raises(ResponseLost):
             await asyncio.wait_for(read, 15)
         began = time.monotonic()
@@ -819,8 +839,10 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
             await asyncio.wait_for(session.request(Call.ACCOUNT_INFO), 0.05)
         assert time.monotonic() - began < 0.05
     finally:
+        if not killed:
+            await throwaway.resume_terminal()
         await throwaway.start()
-        if not read.done():
+        if read is not None and not read.done():
             read.cancel()
             await asyncio.gather(read, return_exceptions=True)
 

@@ -150,14 +150,23 @@ async def observed_scenario(control, url):
 async def publishers(session, control, count):
     names = await certification_cases.symbols_for(session, count + 2, control)
     held = names[:count]
+    deadline = time.monotonic() + 1200
     try:
-        await asyncio.gather(*(session.subscribe(Subscription(Stream.TICKS, s)) for s in held))
+        # Each publisher's reads re-send an open that got 4102.
+        await asyncio.wait_for(
+            certification_cases.subscribe(session, held), max(0, deadline - time.monotonic())
+        )
 
         def ready(rows):
             charts = list(listed_charts(rows).values())
             return len(charts) == 3 + count and set(held) <= set(charts)
 
-        await until(control.observations, ready, 1200, "the requested publisher charts")
+        await until(
+            control.observations,
+            ready,
+            max(0, deadline - time.monotonic()),
+            "the requested publisher charts",
+        )
         yield held, names[count:]
     finally:
         await certification_cases.unsubscribe(session, held)
@@ -369,21 +378,42 @@ async def test_duplicate_publisher_closes_its_stray(scenario):
 async def test_publisher_capacity_latches_and_clears(scenario):
     session, _, control, url = scenario
     names = await certification_cases.symbols_for(session, 100, control)
+    unused = iter(names)
+    baseline = set(listed_charts(await control.observations()))
     wanted = []
     since = time.time()
     try:
-        for symbol in names:
-            wanted.append(symbol)
-            await session.subscribe(Subscription(Stream.TICKS, symbol))
-            _, body = await until(
-                lambda: health(url),
-                lambda result: result[1]["result"]["chart_limit"]
-                or result[1]["result"]["chart_count"] >= 3 + len(wanted),
+        latched = False
+        while not latched:
+            for symbol in unused:
+                wanted.append(symbol)
+                await session.subscribe(Subscription(Stream.TICKS, symbol))
+                _, body = await until(
+                    lambda: health(url),
+                    lambda result: result[1]["result"]["chart_limit"]
+                    or result[1]["result"]["chart_count"] >= 3 + len(wanted),
+                    120,
+                    "the publisher open or native capacity refusal",
+                )
+                if body["result"]["chart_limit"]:
+                    break
+                await publisher_ready(session, symbol)
+            else:
+                raise AssertionError("the terminal refused no chart before the symbols ran out")
+            # A 4102 open's bare chart counts toward the refusal until the spawner closes it.
+            await until(
+                control.observations,
+                lambda rows: Counter(
+                    listed for chart, listed in listed_charts(rows).items() if chart not in baseline
+                )
+                == Counter(wanted[:-1]),
                 120,
-                "the publisher open or native capacity refusal",
+                "the unallocated charts' cleanup",
             )
-            if body["result"]["chart_limit"]:
-                break
+            _, body = await health(url)
+            latched = body["result"]["chart_limit"]
+            if not latched:
+                await certification_cases.unsubscribe(session, [wanted.pop()])
         status, body = await health(url)
         assert status is HTTPStatus.OK, body
         assert body["result"]["chart_count"] == 99, body
@@ -391,7 +421,7 @@ async def test_publisher_capacity_latches_and_clears(scenario):
         log = await control.caught_up_log(since)
         assert "ChartOpen failed: 4105" in log, log
         since = time.time()
-        refused = names[len(wanted)]
+        refused = next(unused)
         wanted.append(refused)
         await session.subscribe(Subscription(Stream.TICKS, refused))
         log = await until(

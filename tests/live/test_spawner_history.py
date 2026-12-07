@@ -1,6 +1,6 @@
-"""The shared spawner terminal's history reads, on the fixed history pairs, before any chart case.
+"""The shared spawner terminal's history reads, on the fixed history symbols, before any chart case.
 
-Collected first by its name, so each pair is still cold on the run's fresh volume.
+Collected first by its name, so each symbol is still cold on the run's fresh volume.
 """
 
 import json

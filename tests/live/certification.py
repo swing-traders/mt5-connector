@@ -24,8 +24,8 @@ from mt5connector.wire.push_wire import ChartRole
 SYNCED_S = 2 * calls.HISTORY_BUSY_S
 
 # The only symbols whose history a live case reads; chart cases never take them.
-COLD_READ_SYMBOL = "EURUSD.a"
-PAUSED_READ_SYMBOL = "GBPUSD.a"
+COLD_READ_SYMBOL = "ACX.MAD"
+PAUSED_READ_SYMBOL = "ARM.NAS.a"
 HISTORY_SYMBOLS = (COLD_READ_SYMBOL, PAUSED_READ_SYMBOL)
 
 
@@ -447,6 +447,17 @@ class Throwaway:
             'if head -z -n 1 "$p/cmdline" 2>/dev/null | grep -ziq "terminal64[.]exe$"; then '
             'kill -CONT "${p#/proc/}"; found=1; fi; done; test "$found" = 1',
         )
+
+    async def terminal_host_pid(self):
+        """terminal64.exe's host PID, which a host signal reaches without a container round trip."""
+        listing = await self.run("top", self.container, "hpid", "args")
+        pids = [
+            int(row.split(None, 1)[0])
+            for row in listing.splitlines()[1:]
+            if re.search(r"terminal64\.exe(?:\s|$)", row, re.IGNORECASE)
+        ]
+        assert len(pids) == 1, f"expected one terminal process: {listing}"
+        return pids[0]
 
     async def first_tick(self, symbol, *, from_msc):
         acknowledged = await self.command(ProbeCommand.FIRST_TICK_READ, symbol, argument=from_msc)
