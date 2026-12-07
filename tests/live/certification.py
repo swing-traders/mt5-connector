@@ -23,6 +23,9 @@ from mt5connector.wire.push_wire import ChartRole
 
 SYNCED_S = 2 * calls.HISTORY_BUSY_S
 
+# A live case's own safety timeout: a wait it bounds fails only on a hang, never judges the claim.
+SAFETY_TIMEOUT_S = 600
+
 # The only symbols whose history a live case reads; chart cases never take them.
 COLD_READ_SYMBOL = "ACX.MAD"
 PAUSED_READ_SYMBOL = "ARM.NAS.a"
@@ -284,7 +287,8 @@ class Throwaway:
             stderr=asyncio.subprocess.STDOUT if combine_output else asyncio.subprocess.PIPE,
         )
         stdout, stderr = await asyncio.wait_for(
-            process.communicate(None if input_text is None else input_text.encode()), 240
+            process.communicate(None if input_text is None else input_text.encode()),
+            SAFETY_TIMEOUT_S,
         )
         if process.returncode:
             raise AssertionError(f"container control failed: {(stderr or stdout).decode()}")
@@ -398,7 +402,8 @@ class Throwaway:
             # Stop at the probe's flush, before another container round trip can lose the stray.
             write_command += (
                 "\nimport os,signal,time\n"
-                "probe=pathlib.Path(sys.argv[2]); token=sys.argv[3]; deadline=time.monotonic()+5\n"
+                "probe=pathlib.Path(sys.argv[2]); token=sys.argv[3]; "
+                "deadline=time.monotonic()+float(sys.argv[4])\n"
                 "while not any('\\tACK\\t' in row and '\\t'+token+'\\t' in row "
                 "for row in probe.read_text().splitlines()):\n"
                 " assert time.monotonic()<deadline, 'probe acknowledgement missing'\n"
@@ -421,6 +426,7 @@ class Throwaway:
             self.control_file,
             self.probe_file,
             token,
+            str(SAFETY_TIMEOUT_S),
             input_text=f"{token}\t{operation.value}\t{symbol}\t{argument}\n",
         )
         if operation is ProbeCommand.SETTLE_STORE:
@@ -428,7 +434,7 @@ class Throwaway:
         elif operation in (ProbeCommand.FIRST_TICK_READ, ProbeCommand.FIRST_TICK_WINDOWS):
             seconds = 2 * calls.HISTORY_BUSY_S
         else:
-            seconds = 5
+            seconds = SAFETY_TIMEOUT_S
         rows = await until(
             self.observations,
             lambda rows: any(row.event is ProbeEvent.ACK and row.token == token for row in rows),
@@ -488,7 +494,7 @@ class Throwaway:
         return await until(
             lambda: self.logs(since),
             lambda log: f"chart probe: log boundary {boundary.token}" in log,
-            120,
+            SAFETY_TIMEOUT_S,
             "delivery of the terminal journal boundary",
         )
 

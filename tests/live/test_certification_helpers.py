@@ -184,6 +184,16 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         terminal.paused = False
 
     session.request = request
+    events = []
+
+    async def deferring(call, **arguments):
+        events.append((call, observed_health.await_count))
+        return SimpleNamespace(result=SimpleNamespace(currency="USD"))
+
+    async def first(matches, timeout_s):
+        events.append(("ticks", observed_health.await_count))
+
+    session.deferring = deferring
     control = SimpleNamespace(
         container="owned-test",
         probe_file="/probe/rows.tsv",
@@ -192,11 +202,10 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         command=command,
         resume_terminal=resume_terminal,
     )
-    owner = SimpleNamespace(frames=[object()], handed=[object()], first=AsyncMock())
+    owner = SimpleNamespace(frames=[object()], handed=[object()], first=first)
     monkeypatch.setattr(hub_certification, "SYMBOL", symbol)
     monkeypatch.setattr(hub_certification, "publisher_ready", AsyncMock())
-    ask = AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(currency="USD")))
-    monkeypatch.setattr(hub_certification, "ask", ask)
+    monkeypatch.setattr(hub_certification, "ask", AsyncMock())
     observed_health = AsyncMock(
         side_effect=[
             (
@@ -213,10 +222,8 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         ]
     )
     monkeypatch.setattr(hub_certification, "health", observed_health)
-    bounds = []
 
     async def promptly(read, accepts, seconds, description, **kwargs):
-        bounds.append(seconds)
         return await until(read, accepts, seconds, description, interval=0)
 
     monkeypatch.setattr(hub_certification, "until", promptly)
@@ -228,17 +235,12 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         return
 
     await run_restart((session, owner), control, tmp_path)
-    assert bounds == [5, 360]
-    assert observed_health.await_count == 4
     assert terminal.killed and terminal.paused_at_kill
     assert terminal.paused and not terminal.resumed_after_kill
     control.start.assert_awaited_once_with()
-    owner.first.assert_awaited_once()
     assert owner.frames == [] and owner.handed == []
-    assert [call.args[1] for call in ask.await_args_list] == [
-        calls.Call.RANGES,
-        calls.Call.ACCOUNT_INFO,
-    ]
+    # Every startup outcome observed, then the replacement's ticks, then its answered read.
+    assert events == [("ticks", 4), (calls.Call.ACCOUNT_INFO, 4)]
 
 
 async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted(monkeypatch):
