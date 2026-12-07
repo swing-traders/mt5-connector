@@ -879,6 +879,12 @@ class Hub:
                 passed = binary.Answer(
                     pending.client_id, answer.part, answer.last, answer.last_error, count, result
                 )
+            if (
+                pending.served.wait is calls.Wait.HISTORY
+                and pending.source is calls.Source.TERMINAL
+                and passed.error is None
+            ):
+                self._resync.terminal_read(pending.symbol)
             pending.next_part += 1
             if answer.last:
                 self._requests.remove(pending)
