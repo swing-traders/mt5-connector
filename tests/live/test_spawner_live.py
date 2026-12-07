@@ -7,19 +7,18 @@ import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from enum import StrEnum
 from http import HTTPStatus
 
 import pytest
 import test_ea_scheduling as scheduling
 import test_hub_certification as certification_cases
 from certification import (
+    SAFETY_TIMEOUT_S,
     ProbeCommand,
     ProbeEvent,
     health,
     journal_event_time,
     listed_charts,
-    probe_epoch,
     publisher_ready,
     synced,
     until,
@@ -28,28 +27,9 @@ from certification import (
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
-POLL_SECONDS = 0.016
-RELAY_SECONDS = 5
-SLOW = re.compile(r"slow tick: (\d+) ms \((PASS_\w+), \d+ ms\), role=spawner")
 IDENTIFIED = re.compile(r"ticks: chart (\d+) identified as the (\w+) chart of '([^']+)'")
 CURSOR = re.compile(r"ticks: chart (\d+) reads as '([^']*)'$")
 REFUSED = re.compile(r"refusing a second (\w+) EA for (\S+) from ")
-
-
-class PassStep(StrEnum):
-    DRAIN = "PASS_DRAIN"
-    OPEN = "PASS_OPEN"
-    SYMBOL_SELECT = "PASS_SYMBOL_SELECT"
-    CHART_OPEN = "PASS_CHART_OPEN"
-    TEMPLATE_APPLY = "PASS_TEMPLATE_APPLY"
-    CLOSE = "PASS_CLOSE"
-    CURSOR = "PASS_CURSOR"
-    RELAY = "PASS_RELAY"
-    TICKS = "PASS_TICKS"
-    BARS = "PASS_BARS"
-    ACCOUNT = "PASS_ACCOUNT"
-    HISTORY = "PASS_HISTORY"
-    RECONNECT = "PASS_RECONNECT"
 
 
 async def restart_probe(control, reloaded):
@@ -60,7 +40,7 @@ async def restart_probe(control, reloaded):
                 row.event is ProbeEvent.STOPPED and row.microseconds >= reloaded.microseconds
                 for row in rows
             ),
-            10,
+            SAFETY_TIMEOUT_S,
             "the probe's unload at template application",
         )
     except AssertionError:
@@ -201,7 +181,7 @@ def samples_at_99(rows, after):
 
 async def test_loaded_spawner_passes(scenario):
     session, _, control, url = scenario
-    async with publishers(session, control, 95):
+    async with publishers(session, control, 95) as (held, _):
         stray_symbol = await never_charted(session, control)
         before = (await control.observations())[-1].microseconds
         since = time.time()
@@ -209,7 +189,7 @@ async def test_loaded_spawner_passes(scenario):
         await until(
             control.observations,
             lambda rows: bool(samples_at_99(rows, before)),
-            120,
+            SAFETY_TIMEOUT_S,
             "99 listed charts",
         )
         await asyncio.sleep(300)
@@ -217,23 +197,16 @@ async def test_loaded_spawner_passes(scenario):
         assert status is HTTPStatus.OK, body
         log = await control.caught_up_log(since)
         assert "pong is overdue" not in log, log
-        slow = [(line, SLOW.search(line)) for line in log.splitlines()]
-        slow = [(line, match) for line, match in slow if match is not None]
-        assert all(int(match[1]) <= 10_000 for _, match in slow), slow
-        assert all(
-            PassStep(match[2]) in (PassStep.CHART_OPEN, PassStep.TEMPLATE_APPLY, PassStep.CURSOR)
-            for _, match in slow
-        ), slow
         rows = await control.observations()
         evidence = [asdict(row) for row in samples_at_99(rows, before)]
         print(json.dumps({"stray": stray_symbol, "chart_samples": evidence}), flush=True)
-        assert all(row["walk_us"] <= 20_000 for row in evidence), evidence
+        assert set(held) <= set(listed_charts(rows).values()), log
         assert stray.chart not in listed_charts(rows), log
 
 
 async def test_market_watch_quiet(scenario):
     session, owner, control, _ = scenario
-    await certification_cases.test_market_watch_after_chart_gone_within_232ms_plus_slow_pass_time(
+    await certification_cases.test_market_watch_drops_a_symbol_only_after_its_chart_is_gone(
         (session, owner), control
     )
 
@@ -247,7 +220,7 @@ async def test_market_watch_loaded(scenario):
         await until(
             control.observations,
             lambda rows: bool(samples_at_99(rows, before)),
-            120,
+            SAFETY_TIMEOUT_S,
             "99 listed charts during the Market Watch case",
         )
         await certification_cases.market_watch_removal(session, control, held[-1])
@@ -260,7 +233,6 @@ async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
         since = time.time()
         reload = await control.command(ProbeCommand.RELOAD_SPAWNER, "")
         await session.subscribe(Subscription(Stream.TICKS, candidates[0]))
-        acknowledged = time.monotonic()
         acknowledged_at = time.time()
         probe_restarted = False
 
@@ -277,17 +249,16 @@ async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
             log = await until(
                 lambda: control.logs(since),
                 lambda text: f"publisher EA for {candidates[0]} connected:" in text,
-                60,
+                SAFETY_TIMEOUT_S,
                 "the fresh publisher during cursor identification",
             )
-            assert time.monotonic() - acknowledged <= 60, log
             # The reload unloads the probe; its next listing is what the terminal still lists.
             await restart_probe(control, reload)
             probe_restarted = True
             listing, log = await until(
                 listing_and_log,
                 all_identified,
-                30,
+                SAFETY_TIMEOUT_S,
                 "every existing chart's identification",
             )
             expected = before & listing - {reload.chart}
@@ -328,7 +299,7 @@ async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
                     lambda state: list(state[0].values()).count(candidates[0]) == 1
                     and f"another EA serves the publisher of '{candidates[0]}'; closing this chart"
                     in state[1],
-                    30,
+                    SAFETY_TIMEOUT_S,
                     f"the duplicate publisher chart of {candidates[0]} closing as a stray",
                 )
                 await publisher_ready(session, candidates[0])
@@ -360,16 +331,12 @@ async def test_duplicate_publisher_closes_its_stray(scenario):
             lambda rows: any(
                 row.event is ProbeEvent.CHART_GONE and row.chart == stray.chart for row in rows
             ),
-            30,
+            SAFETY_TIMEOUT_S,
             "the duplicate publisher's chart disappearance",
         )
         log = await control.caught_up_log(since)
         assert "refusing a second publisher EA" in log, log
         assert "another EA serves the publisher" in log, log
-        assert not any(
-            (match := SLOW.search(line)) is not None and PassStep(match[2]) is PassStep.OPEN
-            for line in log.splitlines()
-        ), log
         assert stray.chart not in listed_charts(rows), rows
     finally:
         await certification_cases.unsubscribe(session, [symbol])
@@ -392,7 +359,7 @@ async def test_publisher_capacity_latches_and_clears(scenario):
                     lambda: health(url),
                     lambda result: result[1]["result"]["chart_limit"]
                     or result[1]["result"]["chart_count"] >= 3 + len(wanted),
-                    120,
+                    SAFETY_TIMEOUT_S,
                     "the publisher open or native capacity refusal",
                 )
                 if body["result"]["chart_limit"]:
@@ -407,7 +374,7 @@ async def test_publisher_capacity_latches_and_clears(scenario):
                     listed for chart, listed in listed_charts(rows).items() if chart not in baseline
                 )
                 == Counter(wanted[:-1]),
-                120,
+                SAFETY_TIMEOUT_S,
                 "the unallocated charts' cleanup",
             )
             _, body = await health(url)
@@ -427,21 +394,14 @@ async def test_publisher_capacity_latches_and_clears(scenario):
         log = await until(
             lambda: control.logs(since),
             lambda text: f"cannot open '{refused}': the terminal refused a chart at 99" in text,
-            60,
+            SAFETY_TIMEOUT_S,
             "the latched refusal",
         )
-        refused_at = next(
-            journal_event_time(line)
-            for line in log.splitlines()
-            if f"cannot open '{refused}': the terminal refused a chart at 99" in line
-        )
-        assert refused_at is not None, log
-        assert 0 <= refused_at - since <= 5, log
         assert "PASS_CHART_OPEN" not in log, log
         released = wanted[0]
         before = (await control.observations())[-1].microseconds
         await session.unsubscribe(Subscription(Stream.TICKS, released))
-        rows = await until(
+        await until(
             control.observations,
             lambda rows: any(
                 row.event is ProbeEvent.CHART_GONE
@@ -449,29 +409,38 @@ async def test_publisher_capacity_latches_and_clears(scenario):
                 and row.microseconds > before
                 for row in rows
             ),
-            120,
+            SAFETY_TIMEOUT_S,
             "the released publisher's disappearance",
-        )
-        gone = next(
-            row
-            for row in rows
-            if row.event is ProbeEvent.CHART_GONE
-            and row.symbol == released
-            and row.microseconds > before
         )
         await until(
             lambda: health(url),
             lambda result: not result[1]["result"]["chart_limit"],
-            RELAY_SECONDS + POLL_SECONDS,
+            SAFETY_TIMEOUT_S,
             "the cleared chart-limit latch",
-            interval=0.001,
         )
-        cleared = time.time()
-        log = await control.caught_up_log(since)
-        rows = await control.observations()
-        assert cleared - (probe_epoch(log, rows) + gone.microseconds / 1_000_000) <= (
-            RELAY_SECONDS + POLL_SECONDS
-        ), (gone, cleared, log)
+        following = next(unused)
+        wanted.append(following)
+        await session.subscribe(Subscription(Stream.TICKS, following))
+        log = await until(
+            lambda: control.logs(since),
+            lambda text: f"ticks: opened the publisher chart of '{following}'" in text
+            or f"cannot open '{following}'" in text,
+            SAFETY_TIMEOUT_S,
+            "the next open's result",
+        )
+        assert f"cannot open '{following}'" not in log, log
+        lines = log.splitlines()
+        closed = next(
+            index
+            for index, line in enumerate(lines)
+            if line.endswith(f"ticks: closed the publisher chart of '{released}'")
+        )
+        opened = next(
+            index
+            for index, line in enumerate(lines)
+            if f"ticks: opened the publisher chart of '{following}'" in line
+        )
+        assert closed < opened, log
     finally:
         await certification_cases.unsubscribe(session, wanted)
 

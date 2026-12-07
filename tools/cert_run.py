@@ -107,7 +107,7 @@ CASES = {
     ),
     Case.WATCH: CaseSpec(
         "tests/live/test_hub_certification.py::"
-        "test_market_watch_after_chart_gone_within_232ms_plus_slow_pass_time"
+        "test_market_watch_drops_a_symbol_only_after_its_chart_is_gone"
     ),
     Case.HIDDEN: CaseSpec(
         "tests/live/test_hub_certification.py::"
@@ -115,7 +115,7 @@ CASES = {
     ),
     Case.RECONNECT: CaseSpec(
         "tests/live/test_hub_certification.py::"
-        "test_reconnect_readd_is_removed_in_one_cursor_round"
+        "test_reconnect_readd_is_removed_after_its_readd_never_while_its_chart_is_listed"
     ),
     Case.PAUSED: CaseSpec(
         "tests/live/test_history_busy.py::"

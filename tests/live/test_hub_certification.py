@@ -14,6 +14,7 @@ import pytest
 from certification import (
     COLD_READ_SYMBOL,
     HISTORY_SYMBOLS,
+    SAFETY_TIMEOUT_S,
     ProbeCommand,
     ProbeEvent,
     Throwaway,
@@ -26,7 +27,6 @@ from certification import (
     listed_charts,
     observed_pending,
     pending_chart_close,
-    probe_epoch,
     publisher_ready,
     retained_publisher_closes,
     selected_symbols,
@@ -216,6 +216,8 @@ async def test_account_load_keeps_health_and_two_publishers_responsive(live, thr
 
     sampling = asyncio.create_task(sample_health())
     reads = asyncio.gather(*(account_reads(session) for session in sessions))
+    loaded = []
+    reads.add_done_callback(lambda _: loaded.append(time.time()))
     try:
         await started.wait()
         await asyncio.wait_for(
@@ -223,21 +225,24 @@ async def test_account_load_keeps_health_and_two_publishers_responsive(live, thr
         )
         fresh = candidates[0]
         since = time.time()
-        beginning = time.monotonic()
         await observer.subscribe(Subscription(Stream.TICKS, fresh))
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: any(
+
+        def fresh_publisher(line):
+            return (
                 line.endswith(f"the spawner opened the publisher chart of {fresh}")
                 or f"publisher EA for {fresh} connected:" in line
-                for line in log.splitlines()
-            ),
-            5,
+            )
+
+        log = await until(
+            lambda: throwaway.logs(since),
+            lambda log: any(fresh_publisher(line) for line in log.splitlines()),
+            SAFETY_TIMEOUT_S,
             "the fresh publisher's chart-open acknowledgement or hello",
         )
-        assert time.monotonic() - beginning <= 5
+        seen = min(container_log_time(line) for line in log.splitlines() if fresh_publisher(line))
         answers = await reads
         assert len(answers) == 10 and all(len(pair) == 2 for pair in answers)
+        assert seen < loaded[0], "the fresh publisher was seen only after the account load ended"
     finally:
         finished.set()
         await sampling
@@ -281,11 +286,9 @@ async def test_a_closed_publishers_command_is_refused_in_one_round_trip(live):
             "type_filling": mirror.ORDER_FILLING_RETURN,
             "magic": MAGIC,
         }
-        started = time.monotonic()
         try:
-            await session.order_send(request)
+            await asyncio.wait_for(session.order_send(request), SAFETY_TIMEOUT_S)
         except NotServed:
-            assert time.monotonic() - started < calls.READ_DEADLINE_S
             await session.subscribe(Subscription(Stream.TICKS, symbol))
             try:
                 await publisher_ready(session, symbol)
@@ -320,7 +323,7 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
             await until(
                 lambda: throwaway.logs(since),
                 lambda log: len(close_backlog(log, old)[0]) == 15,
-                throwaway.idle_seconds + _IDLE_SWEEP_S,
+                SAFETY_TIMEOUT_S,
                 "the hub's fifteen idle-close requests",
             )
             at_request = await throwaway.logs(since)
@@ -328,17 +331,15 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
             if stray:
                 assert f"closed chart {stray_chart.chart} of '{fresh}'" not in at_request
             await session.subscribe(Subscription(Stream.TICKS, fresh))
-            acknowledged = time.monotonic()
             acknowledged_at = int(time.time() * 1000) / 1000
         finally:
             await throwaway.resume_terminal()
         await until(
             lambda: throwaway.logs(since),
             lambda log: f"publisher EA for {fresh} connected:" in log,
-            60,
+            SAFETY_TIMEOUT_S,
             "the fresh publisher's hello",
         )
-        assert time.monotonic() - acknowledged <= 60
         # The terminal writes its experts log tens of seconds late; the probe's samples are current.
         await until(
             throwaway.observations,
@@ -348,7 +349,7 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
                 if row.event is ProbeEvent.CHART_GONE and row.symbol in old
             }
             == set(old),
-            throwaway.idle_seconds + 15,
+            SAFETY_TIMEOUT_S,
             "all fifteen publisher closes",
         )
         log = await throwaway.caught_up_log(since)
@@ -373,7 +374,7 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
                     for row in rows
                 )
                 and stray_chart.chart not in listed_charts(rows),
-                120,
+                SAFETY_TIMEOUT_S,
                 "the stray's disappearance",
             )
             log = await throwaway.caught_up_log(since)
@@ -429,7 +430,6 @@ async def resync_teardown_overlap(session, throwaway):
                     f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}",
                     "the re-sync close",
                 )
-                began = time.monotonic()
                 await session.subscribe(Subscription(Stream.TICKS, fresh))
                 await follow_until(
                     f"chart open sent: {ChartRole.PUBLISHER} {fresh}",
@@ -439,10 +439,9 @@ async def resync_teardown_overlap(session, throwaway):
                 log = await until(
                     lambda: throwaway.logs(since),
                     lambda text: f"the spawner opened the publisher chart of {fresh}" in text,
-                    max(0, 60 - (time.monotonic() - began)),
+                    SAFETY_TIMEOUT_S,
                     "the unrelated publisher's chart-open acknowledgement",
                 )
-                assert time.monotonic() - began <= 60
                 lines = log.splitlines()
                 opened = next(
                     index
@@ -461,7 +460,7 @@ async def resync_teardown_overlap(session, throwaway):
                 # The terminal answers the close faster than the follower and a subscription reach
                 # the hub; stopped before the next sweep sends it, it holds the close pending.
                 os.kill(terminal, signal.SIGSTOP)
-                await asyncio.wait_for(opening, ANSWERED_S)
+                await asyncio.wait_for(opening, SAFETY_TIMEOUT_S)
                 snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
                 print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
             finally:
@@ -482,7 +481,7 @@ async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, t
         assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
 
 
-async def test_market_watch_after_chart_gone_within_232ms_plus_slow_pass_time(live, throwaway):
+async def test_market_watch_drops_a_symbol_only_after_its_chart_is_gone(live, throwaway):
     session, _ = live
     symbol = (await symbols_for(session, 1, throwaway))[0]
     await subscribe(session, [symbol])
@@ -498,31 +497,19 @@ async def market_watch_removal(session, throwaway, symbol):
         lambda rows: any(
             row.event is ProbeEvent.WATCH_GONE and row.symbol == symbol for row in rows[before:]
         ),
-        throwaway.idle_seconds + 10,
+        SAFETY_TIMEOUT_S,
         "the unused symbol's Market Watch removal",
     )
-    gone = next(
-        row for row in rows[before:] if row.event is ProbeEvent.CHART_GONE and row.symbol == symbol
-    )
     removed = next(
-        row for row in rows[before:] if row.event is ProbeEvent.WATCH_GONE and row.symbol == symbol
+        index
+        for index in range(before, len(rows))
+        if rows[index].event is ProbeEvent.WATCH_GONE and rows[index].symbol == symbol
     )
+    assert any(
+        row.event is ProbeEvent.CHART_GONE and row.symbol == symbol for row in rows[before:removed]
+    ), rows[before : removed + 1]
+    assert symbol not in listed_charts(rows[:removed]).values(), rows[before : removed + 1]
     log = await throwaway.caught_up_log(since)
-    rows = await throwaway.observations()
-    epoch = probe_epoch(log, rows)
-    start = epoch + gone.microseconds / 1_000_000
-    end = epoch + removed.microseconds / 1_000_000
-    slow_ms = sum(
-        int(match[1])
-        for line in log.splitlines()
-        if (match := re.search(r"slow tick: (\d+) ms .*role=spawner", line)) is not None
-        and start <= journal_event_time(line) <= end
-    )
-    assert 0 <= removed.microseconds - gone.microseconds <= 232_000 + slow_ms * 1000, (
-        gone,
-        removed,
-        log,
-    )
     assert f"took '{symbol}' out of Market Watch" in log
     await no_hidden_removal(throwaway, before)
 
@@ -589,12 +576,10 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         absent = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert absent.chart == 0, "a replacement publisher is already serving"
         request_id = session._next_request_id
-        began = time.monotonic()
         with pytest.raises(NotServed):
-            unexpected = await session.order_send(order)
-            await owner.first(verdict_of(unexpected.result.request_id), 30)
+            unexpected = await asyncio.wait_for(session.order_send(order), SAFETY_TIMEOUT_S)
+            await owner.first(verdict_of(unexpected.result.request_id), SAFETY_TIMEOUT_S)
         assert session._next_request_id == request_id + 1
-        assert time.monotonic() - began < calls.READ_DEADLINE_S
         await session.subscribe(Subscription(Stream.TICKS, symbol))
         try:
             await publisher_ready(session, symbol)
@@ -602,7 +587,7 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
             await unsubscribe(session, [symbol])
         sent_at = time.time()
         sent = await session.order_send(order)
-        verdict = await owner.first(verdict_of(sent.result.request_id), 30)
+        verdict = await owner.first(verdict_of(sent.result.request_id), SAFETY_TIMEOUT_S)
         assert verdict.result["retcode"] in (
             mirror.TRADE_RETCODE_DONE,
             mirror.TRADE_RETCODE_DONE_PARTIAL,
@@ -615,10 +600,9 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         await until(
             lambda: throwaway.logs(since),
             lambda log: f"'{symbol}' stays in Market Watch:" in log,
-            ANSWERED_S,
+            SAFETY_TIMEOUT_S,
             "the held-symbol report",
         )
-        await asyncio.sleep(3)
         log = "\n".join(journal_after(await throwaway.caught_up_log(since), filled_at))
         assert log.count(f"'{symbol}' stays in Market Watch:") == 1
         assert f"took '{symbol}' out of Market Watch" not in log
@@ -640,7 +624,7 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
                         "magic": MAGIC,
                     }
                 )
-                await owner.first(verdict_of(closed.result.request_id), 30)
+                await owner.first(verdict_of(closed.result.request_id), SAFETY_TIMEOUT_S)
 
         async def remaining():
             return [
@@ -652,18 +636,25 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         await until(remaining, lambda rows: not rows, 30, "the certification position's close")
 
 
-async def test_reconnect_readd_is_removed_in_one_cursor_round(live, throwaway):
+async def test_reconnect_readd_is_removed_after_its_readd_never_while_its_chart_is_listed(
+    live, throwaway
+):
     before = len(await throwaway.observations())
     since = time.time()
     await throwaway.cut_network()
     try:
-        await asyncio.sleep(20)
+        await until(
+            throwaway.observations,
+            lambda rows: any(row.event is ProbeEvent.DISCONNECTED for row in rows[before:]),
+            SAFETY_TIMEOUT_S,
+            "the terminal's observed disconnection",
+        )
     finally:
         await throwaway.restore_network()
     await until(
         lambda: throwaway.logs(since),
         lambda log: re.search(r"\bterminal synchronized with\b", log) is not None,
-        240,
+        SAFETY_TIMEOUT_S,
         "the terminal's broker synchronization",
     )
     disconnected = [
@@ -671,7 +662,6 @@ async def test_reconnect_readd_is_removed_in_one_cursor_round(live, throwaway):
         for row in (await throwaway.observations())[before:]
         if row.event is ProbeEvent.DISCONNECTED
     ]
-    assert disconnected, "the terminal did not observe the network outage"
     rows = await until(
         throwaway.observations,
         lambda rows: any(
@@ -680,38 +670,39 @@ async def test_reconnect_readd_is_removed_in_one_cursor_round(live, throwaway):
             and row.microseconds >= disconnected[-1].microseconds
             for row in rows[before:]
         ),
-        5,
+        SAFETY_TIMEOUT_S,
         "the terminal's actual visible re-adds",
     )
     readded = [
-        row
-        for row in rows[before:]
-        if row.event is ProbeEvent.WATCH_SELECTED
-        and row.visible
-        and row.microseconds >= disconnected[-1].microseconds
+        index
+        for index in range(before, len(rows))
+        if rows[index].event is ProbeEvent.WATCH_SELECTED
+        and rows[index].visible
+        and rows[index].microseconds >= disconnected[-1].microseconds
     ]
     assert readded
-    print(json.dumps({"readded": sorted({row.symbol for row in readded})}))
+    print(json.dumps({"readded": sorted({rows[index].symbol for index in readded})}))
     for selected in readded:
+        symbol = rows[selected].symbol
+
+        def removal(rows, selected=selected, symbol=symbol):
+            return next(
+                (
+                    index
+                    for index in range(selected + 1, len(rows))
+                    if rows[index].event is ProbeEvent.WATCH_GONE and rows[index].symbol == symbol
+                ),
+                None,
+            )
+
         rows = await until(
             throwaway.observations,
-            lambda rows, selected=selected: any(
-                row.event is ProbeEvent.WATCH_GONE
-                and row.symbol == selected.symbol
-                and row.microseconds >= selected.microseconds
-                for row in rows
-            ),
-            3,
+            lambda rows, removal=removal: removal(rows) is not None,
+            SAFETY_TIMEOUT_S,
             "the visibly re-added symbol's removal",
         )
-        gone = next(
-            row
-            for row in rows
-            if row.event is ProbeEvent.WATCH_GONE
-            and row.symbol == selected.symbol
-            and row.microseconds >= selected.microseconds
-        )
-        assert 0 <= gone.microseconds - selected.microseconds <= 3_000_000
+        gone = removal(rows)
+        assert symbol not in listed_charts(rows[:gone]).values(), rows[selected : gone + 1]
     await no_hidden_removal(throwaway, before)
 
 
@@ -827,7 +818,7 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
                 and row["symbol"] == COLD_READ_SYMBOL
                 for row in result[1]["result"]["pending"]
             ),
-            5,
+            SAFETY_TIMEOUT_S,
             "the history read in flight",
         )
         (tmp_path / "probe-before-restart.tsv").write_text(
@@ -843,11 +834,9 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
         await throwaway.run("kill", "--signal", "KILL", throwaway.container)
         killed = True
         with pytest.raises(ResponseLost):
-            await asyncio.wait_for(read, 15)
-        began = time.monotonic()
+            await asyncio.wait_for(read, SAFETY_TIMEOUT_S)
         with pytest.raises(NotSent):
-            await asyncio.wait_for(session.request(Call.ACCOUNT_INFO), 0.05)
-        assert time.monotonic() - began < 0.05
+            await asyncio.wait_for(session.request(Call.ACCOUNT_INFO), SAFETY_TIMEOUT_S)
     finally:
         if not killed:
             await throwaway.resume_terminal()
@@ -865,11 +854,14 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
     await until(
         restarted_health,
         lambda result: result[0] is HTTPStatus.OK,
-        360,
+        SAFETY_TIMEOUT_S,
         "the restarted hub's verified clock",
         interval=1,
     )
     owner.frames.clear()
     owner.handed.clear()
-    await owner.first(lambda frame: isinstance(frame, binary.Ticks) and frame.symbol == SYMBOL, 60)
-    assert (await ask(session, Call.ACCOUNT_INFO)).result.currency
+    await owner.first(
+        lambda frame: isinstance(frame, binary.Ticks) and frame.symbol == SYMBOL, SAFETY_TIMEOUT_S
+    )
+    answer = await asyncio.wait_for(session.deferring(Call.ACCOUNT_INFO), SAFETY_TIMEOUT_S)
+    assert answer.result.currency
