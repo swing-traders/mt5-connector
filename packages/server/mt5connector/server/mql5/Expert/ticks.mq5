@@ -4015,6 +4015,7 @@ void Sweep()
         {
             ArraySwap(g_unallocatedSeen, g_unallocatedThisRound);
             ArrayResize(g_unallocatedThisRound, 0);
+            ArrayResize(g_unreadCharts, 0);
             KeepListed(g_listedThisRound);
             ArrayResize(g_listedThisRound, 0);
             g_cleanupPhase = CLEANUP_SYMBOLS;

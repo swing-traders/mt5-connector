@@ -454,7 +454,7 @@ class Throwaway:
         pids = [
             int(row.split(None, 1)[0])
             for row in listing.splitlines()[1:]
-            if re.search(r"terminal64\.exe(?:\s|$)", row, re.IGNORECASE)
+            if re.match(r"\d+\s+[A-Za-z]:\\[^/]*\\terminal64\.exe(?:\s|$)", row, re.IGNORECASE)
         ]
         assert len(pids) == 1, f"expected one terminal process: {listing}"
         return pids[0]

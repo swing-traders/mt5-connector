@@ -61,6 +61,8 @@ async def test_the_terminal_host_pid_is_its_one_terminal64_process(probe_control
     listing = (
         "HPID    COMMAND\n"
         "5100    /bin/sh /opt/mt5/entrypoint.sh\n"
+        "5170    start.exe /exec /home/mt5/.wine/drive_c/Program Files/MetaTrader 5/"
+        "terminal64.exe /config:setup.ini /portable\n"
         "5180    C:\\Program Files\\MetaTrader 5\\terminal64.exe /config:setup.ini /portable\n"
         "5190    C:\\windows\\system32\\services.exe\n"
     )
