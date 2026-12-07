@@ -1648,6 +1648,44 @@ async def test_a_first_read_of_a_streamed_store_re_syncs_every_month(tmp_path, c
             await consumer.close()
 
 
+async def test_a_refused_terminal_read_never_makes_a_streamed_store_due(
+    tmp_path, clock, run_server, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    path = month_file(tmp_path)
+    swept = asyncio.Event()
+    listing = TickStore.listing
+
+    async def observed_listing(store):
+        result = await listing(store)
+        swept.set()
+        return result
+
+    monkeypatch.setattr(TickStore, "listing", observed_listing)
+    async with (
+        run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
+        verified(port) as spawner,
+    ):
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            response = await consumer.received(timeout=SWEEP_BOUND_S)
+            assert response.request_id == 1
+            assert response.error.kind is binary.ErrorKind.NO_PUBLISHER
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            clock[0] += 86_400
+            swept.clear()
+            await asyncio.wait_for(swept.wait(), SWEEP_BOUND_S)
+            await no_chart_message(spawner)
+            assert not (tmp_path / ".mt5-connector/resync.json").exists()
+            assert path.read_bytes() == b"recorded live"
+            assert "re-sync of EURUSD:" not in caplog.text
+        finally:
+            await consumer.close()
+
+
 async def test_terminal_reads_of_a_streamed_store_make_it_due_on_the_next_pass(
     tmp_path, clock, run_server, monkeypatch, caplog
 ):

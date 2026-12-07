@@ -196,6 +196,12 @@ class Resync:
             self._records[symbol] = _Record(synced_through=now)
             self._dirty = True
 
+    def terminal_read(self, symbol: str) -> None:
+        """Records a listed store's answered terminal read without certifying its months."""
+        if symbol in self._listing and symbol not in self._records:
+            self._records[symbol] = _Record()
+            self._dirty = True
+
     def end_first_download(self, symbol: str, *, syncing: bool = False) -> None:
         """Releases a request's initial download, holding an EA deferral for its re-ask."""
         download = self._first_downloads.get(symbol)
@@ -247,9 +253,6 @@ class Resync:
     ) -> str:
         """The symbol's outstanding re-sync, examining due months before it can be served."""
         if source is calls.Source.TERMINAL:
-            if symbol in self._listing and symbol not in self._records:
-                self._records[symbol] = _Record()
-                self._dirty = True
             machine = self._machines.get(symbol)
             if machine is not None and machine.needs_confirmation:
                 return f"the months of {symbol} are deleted for its re-sync; back once measured"
