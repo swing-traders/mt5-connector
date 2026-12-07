@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import signal
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -53,6 +55,20 @@ def probe_control(monkeypatch, tmp_path):
     }.items():
         monkeypatch.setenv(key, value)
     return Throwaway()
+
+
+async def test_the_terminal_host_pid_is_its_one_terminal64_process(probe_control, monkeypatch):
+    listing = (
+        "HPID    COMMAND\n"
+        "5100    /bin/sh /opt/mt5/entrypoint.sh\n"
+        "5180    C:\\Program Files\\MetaTrader 5\\terminal64.exe /config:setup.ini /portable\n"
+        "5190    C:\\windows\\system32\\services.exe\n"
+    )
+    monkeypatch.setattr(probe_control, "run", AsyncMock(return_value=listing))
+    assert await probe_control.terminal_host_pid() == 5180
+    probe_control.run.return_value = listing.replace("terminal64", "metaeditor64")
+    with pytest.raises(AssertionError, match="expected one terminal process"):
+        await probe_control.terminal_host_pid()
 
 
 def probe_reply(rows):
@@ -125,16 +141,24 @@ async def test_probe_observations_yield_during_a_large_first_read(probe_control)
 
 
 @pytest.mark.parametrize(
-    "startup_error",
-    [URLError("not listening"), ConnectionResetError(104, "reset"), ConnectionRefusedError(111)],
-    ids=["url-error", "connection-reset", "connection-refused"],
+    ("startup_error", "fail_before_kill"),
+    [
+        (URLError("not listening"), False),
+        (ConnectionResetError(104, "reset"), False),
+        (ConnectionRefusedError(111), False),
+        (None, True),
+    ],
+    ids=["url-error", "connection-reset", "connection-refused", "pre-kill-failure"],
 )
 async def test_restart_readiness_retries_startup_disconnects_then_verifies_replay(
-    monkeypatch, startup_error
+    monkeypatch, startup_error, fail_before_kill
 ):
     pending = asyncio.get_running_loop().create_future()
     symbol = "TEST"
     session = SimpleNamespace(subscribe=AsyncMock())
+    terminal = SimpleNamespace(
+        paused=False, killed=False, paused_at_kill=None, resumed_after_kill=False
+    )
 
     async def request(call, **arguments):
         if call is calls.Call.COPY_TICKS_RANGE:
@@ -142,11 +166,25 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         raise hub_certification.NotSent("hub is restarting")
 
     async def kill(*arguments):
+        terminal.paused_at_kill = terminal.paused
+        terminal.killed = True
         pending.set_exception(hub_certification.ResponseLost("hub was killed"))
+
+    async def command(operation, symbol, *, pause_terminal=False):
+        if pause_terminal:
+            terminal.paused = True
+
+    async def resume_terminal():
+        terminal.resumed_after_kill = terminal.killed
+        terminal.paused = False
 
     session.request = request
     control = SimpleNamespace(
-        container="owned-test", run=AsyncMock(side_effect=kill), start=AsyncMock()
+        container="owned-test",
+        run=AsyncMock(side_effect=kill),
+        start=AsyncMock(),
+        command=command,
+        resume_terminal=resume_terminal,
     )
     owner = SimpleNamespace(frames=[object()], handed=[object()], first=AsyncMock())
     monkeypatch.setattr(hub_certification, "SYMBOL", symbol)
@@ -156,8 +194,12 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
     observed_health = AsyncMock(
         side_effect=[
             (
-                HTTPStatus.OK,
-                {"result": {"pending": [{"role": "history", "symbol": COLD_READ_SYMBOL}]}},
+                RuntimeError("health failed before kill")
+                if fail_before_kill
+                else (
+                    HTTPStatus.OK,
+                    {"result": {"pending": [{"role": "history", "symbol": COLD_READ_SYMBOL}]}},
+                )
             ),
             startup_error,
             (HTTPStatus.SERVICE_UNAVAILABLE, {}),
@@ -172,10 +214,18 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         return await until(read, accepts, seconds, description, interval=0)
 
     monkeypatch.setattr(hub_certification, "until", promptly)
+    if fail_before_kill:
+        with pytest.raises(RuntimeError, match="health failed before kill"):
+            await run_restart((session, owner), control)
+        assert not terminal.killed
+        assert not terminal.paused
+        return
+
     await run_restart((session, owner), control)
     assert bounds == [5, 360]
     assert observed_health.await_count == 4
-    control.run.assert_awaited_once_with("kill", "--signal", "KILL", control.container)
+    assert terminal.killed and terminal.paused_at_kill
+    assert terminal.paused and not terminal.resumed_after_kill
     control.start.assert_awaited_once_with()
     owner.first.assert_awaited_once()
     assert owner.frames == [] and owner.handed == []
@@ -293,12 +343,16 @@ async def test_overlap_is_verified_while_the_canonical_history_read_is_deferred(
         return SimpleNamespace(result=SimpleNamespace(first_tick=1))
 
     async def subscribe(*args):
+        reader.feed_data(b"INFO chart open sent: publisher OTHER\n")
         subscribed.set()
 
+    signals = []
+    monkeypatch.setattr(os, "kill", lambda pid, sent: signals.append((pid, sent)))
     session = SimpleNamespace(deferring=history, subscribe=subscribe, unsubscribe=AsyncMock())
     control = SimpleNamespace(
         resync_symbol=COLD_READ_SYMBOL,
         container="owned-test",
+        terminal_host_pid=AsyncMock(return_value=4242),
         run=AsyncMock(return_value='{"files": [], "recorded": false}'),
         follow_logs=follow_logs,
         logs=AsyncMock(return_value=log),
@@ -316,6 +370,7 @@ async def test_overlap_is_verified_while_the_canonical_history_read_is_deferred(
     finally:
         resumed.set()
         await pending
+    assert signals[-1] == (4242, signal.SIGCONT), "the stopped terminal was left stopped"
 
 
 def test_pending_close_log_is_keyed_by_role_and_symbol_and_reopens_after_a_new_send():
@@ -614,7 +669,7 @@ async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypa
         reading = first_tick.test_the_stores_first_tick_is_measured_against_the_m1_frame(
             (session, object()), control
         )
-    with pytest.raises(AssertionError, match="reads history only on EURUSD.a, GBPUSD.a"):
+    with pytest.raises(AssertionError, match="reads history only on ACX.MAD, ARM.NAS.a"):
         await reading
     session.deferring.assert_not_awaited()
     session.request.assert_not_awaited()
@@ -689,6 +744,7 @@ async def test_the_reload_tolerates_a_duplicate_only_of_the_fresh_publisher(
     )
     monkeypatch.setattr(spawner_live, "restart_probe", AsyncMock())
     monkeypatch.setattr(spawner_live, "publisher_ready", AsyncMock())
+    monkeypatch.setattr(hub_certification, "publisher_ready", AsyncMock())
     reload_case = spawner_live.test_reload_identifies_each_chart_without_duplicate_opens(
         (session, None, control, None)
     )
