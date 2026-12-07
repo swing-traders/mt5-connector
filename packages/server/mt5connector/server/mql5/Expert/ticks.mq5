@@ -3783,6 +3783,22 @@ bool KnownStray(const long chart)
     return false;
 }
 
+long UnallocatedChart(const string symbol)
+{
+    for (int i = 0; i < ArraySize(g_strayCharts); i++)
+    {
+        const long chart = g_strayCharts[i];
+        bool templateFailed = false;
+        for (int j = 0; j < ArraySize(g_templateFailedCharts) && !templateFailed; j++)
+            templateFailed = g_templateFailedCharts[j] == chart;
+        if (!templateFailed && !Allocated(chart) && !IsClosing(chart) && !Swept(chart))
+            for (int j = 0; j < ArraySize(g_knownCharts); j++)
+                if (g_knownCharts[j] == chart && g_knownSymbols[j] == symbol && Listed(chart))
+                    return chart;
+    }
+    return -1;
+}
+
 bool IdentifyChart(const long chart, const string symbol)
 {
     string marker;
@@ -3840,14 +3856,6 @@ void Push(string &values[], const string value)
 // Forgets the swept charts the terminal no longer lists, since it may reuse an id.
 void KeepListed(const long &listed[])
 {
-    for (int i = ArraySize(g_unreadCharts) - 1; i >= 0; i--)
-    {
-        bool found = false;
-        for (int j = 0; j < ArraySize(listed) && !found; j++)
-            found = listed[j] == g_unreadCharts[i];
-        if (!found)
-            ArrayRemove(g_unreadCharts, i, 1);
-    }
     for (int i = ArraySize(g_sweptCharts) - 1; i >= 0; i--)
     {
         bool found = false;
@@ -3986,7 +3994,7 @@ bool InspectChart(const long chart)
     if (KnownStray(chart))
     {
         Push(g_unallocatedThisRound, chart);
-        if (Seen(chart) && !g_chartCloseUsed)
+        if (Seen(chart) && !g_chartCloseUsed && !WaitingOpen(g_knownSymbols[known]))
             CloseUnallocated(chart, g_knownSymbols[known]);
     }
     return true;
@@ -4067,21 +4075,26 @@ string TemplateOf(const ENUM_CHART_ROLE role)
         return ChartTemplate;
 }
 
-void CreateChart(const ENUM_CHART_ROLE role, const string symbol,
+void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long unallocated,
                  ENUM_CHART_OPEN_CALL &failing, int &error)
 {
-    ResetLastError();
-    const ulong openedAt = GetTickCount64();
-    const long chart = ChartOpen(symbol, PERIOD_M1);
-    error = GetLastError();
-    ObserveStep(PASS_CHART_OPEN, openedAt);
+    long chart = unallocated;
+    if (chart < 0)
+    {
+        ResetLastError();
+        const ulong openedAt = GetTickCount64();
+        chart = ChartOpen(symbol, PERIOD_M1);
+        error = GetLastError();
+        ObserveStep(PASS_CHART_OPEN, openedAt);
+    }
     if (chart == 0)
     {
         failing = OPEN_CALL_CHART_OPEN;
     }
     else
     {
-        g_limitRefusedAt = 0;
+        if (unallocated < 0)
+            g_limitRefusedAt = 0;
         ResetLastError();
         const ulong templateAt = GetTickCount64();
         const bool applied = ChartApplyTemplate(chart, TemplateOf(role));
@@ -4093,13 +4106,21 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol,
             Push(g_templateFailedCharts, chart);
             Push(g_templateFailedSymbols, symbol);
             RememberKnownChart(chart, symbol);
-            Push(g_strayCharts, chart);
+            if (!KnownStray(chart))
+                Push(g_strayCharts, chart);
             g_cleanupReportRound = true;
         }
         else
         {
             RememberOpened(chart, role, symbol);
-            PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
+            for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
+                if (g_strayCharts[i] == chart)
+                    ArrayRemove(g_strayCharts, i, 1);
+            if (unallocated >= 0)
+                PrintFormat("ticks: adopted chart %I64d as the %s chart of '%s'", chart,
+                            ChartRoleName(role), symbol);
+            else
+                PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
         }
     }
 }
@@ -4117,11 +4138,15 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
         g_limitRefusedAt = 0;
     ENUM_CHART_OPEN_CALL failing = OPEN_CALL_NONE;
     int error = 0;
+    long unallocated = -1;
+    if (opened < 0)
+        unallocated = UnallocatedChart(symbol);
     if (opened >= 0)
     {
         PrintFormat("ticks: the %s chart of '%s' is loading its EA", ChartRoleName(role), symbol);
     }
-    else if (count >= CHARTS_MAX || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt))
+    else if (unallocated < 0
+             && (count >= CHARTS_MAX || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt)))
     {
         failing = OPEN_CALL_LIMIT;
         error = ERR_CHART_CANNOT_OPEN;
@@ -4148,7 +4173,7 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
             }
             else
             {
-                CreateChart(role, symbol, failing, error);
+                CreateChart(role, symbol, unallocated, failing, error);
                 if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_CANNOT_OPEN)
                     g_limitRefusedAt = count;
             }
@@ -4362,7 +4387,8 @@ void ServeChartFrame()
     }
     bool closingAtLimit = false;
     if (nextOpen >= 0 && ArraySize(g_closingCharts) > 0
-        && OpenedIndex(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]) < 0)
+        && OpenedIndex(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]) < 0
+        && UnallocatedChart(g_chartFrameSymbols[nextOpen]) < 0)
     {
         const uint count = ChartCount();
         closingAtLimit = count >= CHARTS_MAX
@@ -4393,7 +4419,7 @@ void ServeChartFrame()
             const string symbol = g_templateFailedSymbols[0];
             ArrayRemove(g_templateFailedCharts, 0, 1);
             ArrayRemove(g_templateFailedSymbols, 0, 1);
-            if (Listed(chart) && !IsClosing(chart))
+            if (Listed(chart) && !IsClosing(chart) && !Allocated(chart))
                 CloseUnallocated(chart, symbol);
         }
     }
