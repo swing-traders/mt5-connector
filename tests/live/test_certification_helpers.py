@@ -153,7 +153,7 @@ async def test_probe_observations_yield_during_a_large_first_read(probe_control)
     ids=["url-error", "connection-reset", "connection-refused", "pre-kill-failure"],
 )
 async def test_restart_readiness_retries_startup_disconnects_then_verifies_replay(
-    monkeypatch, startup_error, fail_before_kill
+    monkeypatch, tmp_path, startup_error, fail_before_kill
 ):
     pending = asyncio.get_running_loop().create_future()
     symbol = "TEST"
@@ -168,6 +168,9 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
         raise hub_certification.NotSent("hub is restarting")
 
     async def kill(*arguments):
+        if arguments[0] == "exec":
+            return "probe before restart\n"
+        assert (tmp_path / "probe-before-restart.tsv").read_text() == "probe before restart\n"
         terminal.paused_at_kill = terminal.paused
         terminal.killed = True
         pending.set_exception(hub_certification.ResponseLost("hub was killed"))
@@ -183,6 +186,7 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
     session.request = request
     control = SimpleNamespace(
         container="owned-test",
+        probe_file="/probe/rows.tsv",
         run=AsyncMock(side_effect=kill),
         start=AsyncMock(),
         command=command,
@@ -218,12 +222,12 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
     monkeypatch.setattr(hub_certification, "until", promptly)
     if fail_before_kill:
         with pytest.raises(RuntimeError, match="health failed before kill"):
-            await run_restart((session, owner), control)
+            await run_restart((session, owner), control, tmp_path)
         assert not terminal.killed
         assert not terminal.paused
         return
 
-    await run_restart((session, owner), control)
+    await run_restart((session, owner), control, tmp_path)
     assert bounds == [5, 360]
     assert observed_health.await_count == 4
     assert terminal.killed and terminal.paused_at_kill

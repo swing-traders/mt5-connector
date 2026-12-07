@@ -118,17 +118,18 @@ def spawner_terminal(tmp_path_factory):
             if port is not None:
                 try:
                     if control is not None:
-                        (directory / "probe.tsv").write_text(
-                            runtime.command(
-                                "podman",
-                                "exec",
-                                name,
-                                "python3",
-                                "-c",
-                                "import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text())",
-                                control.probe_file,
-                            )
+                        probe = runtime.command(
+                            "podman",
+                            "exec",
+                            name,
+                            "python3",
+                            "-c",
+                            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+                            "print(p.read_text() if p.exists() else '',end='')",
+                            control.probe_file,
                         )
+                        if probe:
+                            (directory / "probe.tsv").write_text(probe)
                 finally:
                     (directory / "terminal-hub.log").write_text(runtime.logs(name))
                     asyncio.run(confirm_flat(runtime, port))

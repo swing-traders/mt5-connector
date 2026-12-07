@@ -7,6 +7,6 @@ from test_hub_certification import (
 from test_spawner_live import scenario as scenario
 
 
-async def test_restart_with_a_history_read_in_flight(scenario):
+async def test_restart_with_a_history_read_in_flight(scenario, tmp_path):
     session, owner, control, _ = scenario
-    await restart_case((session, owner), control)
+    await restart_case((session, owner), control, tmp_path)

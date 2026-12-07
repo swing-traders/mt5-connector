@@ -427,9 +427,16 @@ async def test_publisher_capacity_latches_and_clears(scenario):
         log = await until(
             lambda: control.logs(since),
             lambda text: f"cannot open '{refused}': the terminal refused a chart at 99" in text,
-            5,
+            60,
             "the latched refusal",
         )
+        refused_at = next(
+            journal_event_time(line)
+            for line in log.splitlines()
+            if f"cannot open '{refused}': the terminal refused a chart at 99" in line
+        )
+        assert refused_at is not None, log
+        assert 0 <= refused_at - since <= 5, log
         assert "PASS_CHART_OPEN" not in log, log
         released = wanted[0]
         before = (await control.observations())[-1].microseconds
