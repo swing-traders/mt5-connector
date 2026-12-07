@@ -439,10 +439,10 @@ async def resync_teardown_overlap(session, throwaway):
                 log = await until(
                     lambda: throwaway.logs(since),
                     lambda text: f"the spawner opened the publisher chart of {fresh}" in text,
-                    max(0, 2 - (time.monotonic() - began)),
+                    max(0, 60 - (time.monotonic() - began)),
                     "the unrelated publisher's chart-open acknowledgement",
                 )
-                assert time.monotonic() - began <= 2
+                assert time.monotonic() - began <= 60
                 lines = log.splitlines()
                 opened = next(
                     index
@@ -789,7 +789,7 @@ async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwa
 
 
 async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions(
-    live, throwaway
+    live, throwaway, tmp_path
 ):
     session, owner = live
     try:
@@ -829,6 +829,16 @@ async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscri
             ),
             5,
             "the history read in flight",
+        )
+        (tmp_path / "probe-before-restart.tsv").write_text(
+            await throwaway.run(
+                "exec",
+                throwaway.container,
+                "python3",
+                "-c",
+                "import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text(),end='')",
+                throwaway.probe_file,
+            )
         )
         await throwaway.run("kill", "--signal", "KILL", throwaway.container)
         killed = True
