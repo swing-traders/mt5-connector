@@ -135,6 +135,68 @@ async def no_chart_message(spawner):
         await spawner.received(timeout=SWEEP_BOUND_S)
 
 
+@pytest.mark.parametrize("at_start", [False, True], ids=["store-appears", "startup-store"])
+async def test_a_streamed_only_store_stays_untouched_until_its_first_history_read(
+    tmp_path, clock, run_server, monkeypatch, caplog, at_start
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    swept = asyncio.Event()
+    listing = TickStore.listing
+
+    async def observed_listing(store):
+        result = await listing(store)
+        swept.set()
+        return result
+
+    monkeypatch.setattr(TickStore, "listing", observed_listing)
+    path = month_file(tmp_path) if at_start else None
+    async with (
+        run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
+        verified(port) as spawner,
+    ):
+        await asyncio.wait_for(swept.wait(), SWEEP_BOUND_S)
+        await no_chart_message(spawner)
+        if not at_start:
+            path = month_file(tmp_path)
+        for day in range(2):
+            swept.clear()
+            clock[0] += day * 86_400
+            await asyncio.wait_for(swept.wait(), SWEEP_BOUND_S)
+            await no_chart_message(spawner)
+            assert path.read_bytes() == b"recorded live"
+            assert "re-sync of EURUSD:" not in caplog.text
+
+        consumer = await Consumer.connect(port)
+        ea = None
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD")
+            assert (await consumer.received()).error.kind is binary.ErrorKind.SYNCING
+            await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+            clock[1] += 20
+            clock[0] += 20
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+            path.write_bytes(b"downloaded")
+            await measured(ea)
+            await verify_month(ea, empty=True)
+            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: stored(tmp_path)["months"] == {"202611": clock[0]})
+            caplog.clear()
+            clock[0] += 86_400
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            assert "due 202611 (attempt 1 of 3); the scheduled pass" in caplog.text
+            await chart_closed(ea, run_server)
+            await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+        finally:
+            await consumer.close()
+            if ea is not None:
+                await ea.close()
+
+
 async def test_an_unused_no_reply_open_is_closed_and_not_replayed_on_spawner_reconnect(
     tmp_path, clock, run_server, caplog
 ):
@@ -309,6 +371,7 @@ async def test_start_deletes_downloads_verifies_and_claims_only_ended_broker_blo
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         clock[1] += 600
@@ -321,7 +384,7 @@ async def test_start_deletes_downloads_verifies_and_claims_only_ended_broker_blo
             path.write_bytes(b"downloaded")
             await measured(ea)
             await verify_month(ea)
-            await eventually(lambda: (tmp_path / ".mt5-connector" / "resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["months"] == {"202611": clock[0]}
             ranges = await listed(port, ea)
             assert ranges.first_tick == epoch("2026-11-01T00:00:00")
@@ -380,6 +443,7 @@ async def test_three_failed_attempts_are_reported_and_a_later_pass_clears_them(
     tmp_path, clock, returned, run_server
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, chart_idle_seconds=10, resync_reopen_seconds=20) as port,
         verified(port) as spawner,
@@ -398,14 +462,14 @@ async def test_three_failed_attempts_are_reported_and_a_later_pass_clears_them(
                 await verify_month(ea, failure=True)
             await requests_finished(port)
             if attempt < 2:
-                assert not (tmp_path / ".mt5-connector" / "resync.json").exists()
+                assert stored(tmp_path)["months"] == {}
             clock[1] += 10
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
                 ChartRole.HISTORY, "EURUSD"
             )
             await chart_closed(ea, run_server)
             clock[1] += 20
-        await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+        await eventually(lambda: stored(tmp_path)["outcome"] == "failed")
         assert stored(tmp_path)["months"] == {}
         assert stored(tmp_path)["outcome"] == "failed"
         assert "202611" in stored(tmp_path)["month"]
@@ -552,6 +616,7 @@ async def test_a_newest_month_without_ended_bars_is_verified_without_a_tick_read
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         clock[1] += 600
@@ -563,7 +628,7 @@ async def test_a_newest_month_without_ended_bars_is_verified_without_a_tick_read
             path.write_bytes(b"downloaded")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector" / "resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert (await listed(port, ea)).claimable_through == epoch("2026-11-09T00:00:00")
         finally:
@@ -575,6 +640,7 @@ async def test_a_positions_deals_read_reaches_the_history_ea_while_its_resync_is
 ):
     # The resync gates the symbol's bars and ticks; a position's deals read no series.
     month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port):
         ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
         consumer = await Consumer.connect(port)
@@ -606,6 +672,7 @@ async def test_a_due_history_request_is_answered_syncing_and_reaches_no_ea(
     tmp_path, clock, run_server, call, source
 ):
     month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port):
         ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
         consumer = await Consumer.connect(port)
@@ -642,6 +709,7 @@ async def test_a_due_symbol_is_deleted_at_the_charts_close_and_reopened_after_th
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
         verified(port) as spawner,
@@ -657,6 +725,7 @@ async def test_a_due_symbol_is_deleted_at_the_charts_close_and_reopened_after_th
 
 async def test_two_symbols_re_sync_independently(tmp_path, clock, run_server):
     eurusd = month_file(tmp_path)
+    record(tmp_path, {}, symbols=("EURUSD", "AUDCAD"))
     audcad = tmp_path / "broker" / "ticks" / "AUDCAD" / "202611.tkc"
     audcad.parent.mkdir(parents=True)
     audcad.write_bytes(b"recorded live")
@@ -679,7 +748,7 @@ async def test_two_symbols_re_sync_independently(tmp_path, clock, run_server):
             await measured(fast)
             await verify_month(fast, empty=True)
             await eventually(
-                lambda: (tmp_path / ".mt5-connector" / "resync.json").exists(),
+                lambda: bool(stored(tmp_path)["months"]),
                 timeout=SWEEP_BOUND_S,
             )
             assert stored(tmp_path)["months"] == {"202611": clock[0]}
@@ -828,6 +897,7 @@ async def test_the_passs_measurement_deferred_syncing_is_asked_again_without_los
     tmp_path, clock, run_server, caplog
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
         verified(port) as spawner,
@@ -870,7 +940,7 @@ async def test_the_passs_measurement_deferred_syncing_is_asked_again_without_los
                 )
             )
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert "failed" not in caplog.text
         finally:
@@ -927,6 +997,7 @@ async def test_deleting_one_symbols_months_does_not_wait_for_anothers(
     tmp_path, clock, run_server, monkeypatch, delete_error
 ):
     eurusd = month_file(tmp_path)
+    record(tmp_path, {}, symbols=("EURUSD", "AUDCAD"))
     audcad = month_file(tmp_path, symbol="AUDCAD")
     entered = threading.Event()
     released = threading.Event()
@@ -960,7 +1031,7 @@ async def test_deleting_one_symbols_months_does_not_wait_for_anothers(
                 eurusd.write_bytes(b"downloaded")
                 await measured(ea)
                 await verify_month(ea, empty=True)
-                await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+                await eventually(lambda: bool(stored(tmp_path)["months"]))
                 assert stored(tmp_path)["months"] == {"202611": clock[0]}
                 assert audcad.exists()
                 assert (await listed(port, ea)).resync_failure == ""
@@ -1007,6 +1078,7 @@ async def test_terminal_source_gates_only_the_deleted_window_and_symbols_are_ind
     tmp_path, clock, run_server, monkeypatch
 ):
     eurusd = month_file(tmp_path)
+    record(tmp_path, {}, symbols=("EURUSD", "AUDCAD"))
     audcad = month_file(tmp_path, symbol="AUDCAD")
     entered = threading.Event()
     released = threading.Event()
@@ -1079,7 +1151,7 @@ async def test_terminal_source_gates_only_the_deleted_window_and_symbols_are_ind
                 assert (await consumer.received()).error.kind is binary.ErrorKind.SYNCING
                 assert audcad.exists()
                 await ea.send(answer(verification.request_id, calls.Call.COPY_RATES_RANGE, rows))
-                await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+                await eventually(lambda: bool(stored(tmp_path)["months"]))
                 assert (await listed(port, ea)).resync_failure == ""
             finally:
                 await ea.close()
@@ -1156,6 +1228,7 @@ async def test_two_charts_close_anchors_stay_independent_during_a_slow_delete(
 
 async def test_a_months_record_is_stamped_at_the_fresh_eas_hello(tmp_path, clock, run_server):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
         verified(port) as spawner,
@@ -1170,7 +1243,7 @@ async def test_a_months_record_is_stamped_at_the_fresh_eas_hello(tmp_path, clock
             await measured(ea)
             clock[0] += 120
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["months"] == {"202611": fetched_at}
         finally:
             await ea.close()
@@ -1509,6 +1582,7 @@ async def test_a_failed_chart_open_does_not_delay_another_symbols_re_sync(
     tmp_path, clock, run_server
 ):
     eurusd = month_file(tmp_path)
+    record(tmp_path, {}, symbols=("EURUSD", "AUDCAD"))
     audcad = tmp_path / "broker" / "ticks" / "AUDCAD" / "202611.tkc"
     audcad.parent.mkdir(parents=True)
     audcad.write_bytes(b"recorded live")
@@ -1526,7 +1600,7 @@ async def test_a_failed_chart_open_does_not_delay_another_symbols_re_sync(
             eurusd.write_bytes(b"downloaded")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert (await listed(port, ea)).resync_failure == ""
             consumer = await Consumer.connect(port)
             try:
@@ -1540,9 +1614,7 @@ async def test_a_failed_chart_open_does_not_delay_another_symbols_re_sync(
             await ea.close()
 
 
-async def test_a_store_present_before_any_request_is_never_taken_as_server_data(
-    tmp_path, clock, run_server
-):
+async def test_a_first_read_of_a_streamed_store_re_syncs_every_month(tmp_path, clock, run_server):
     october = month_file(tmp_path, "202610")
     november = month_file(tmp_path)
     async with (
@@ -1554,6 +1626,7 @@ async def test_a_store_present_before_any_request_is_never_taken_as_server_data(
             await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD")
             assert (await consumer.received()).error.kind is binary.ErrorKind.SYNCING
             await eventually(lambda: not october.exists() and not november.exists())
+            assert not (tmp_path / ".mt5-connector/resync.json").exists()
             clock[1] += 20
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
                 ChartRole.HISTORY, "EURUSD"
@@ -1565,12 +1638,201 @@ async def test_a_store_present_before_any_request_is_never_taken_as_server_data(
                 await measured(ea)
                 await verify_month(ea, empty=True)
                 await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+                assert october.read_bytes() == b"downloaded"
+                assert november.read_bytes() == b"downloaded"
                 assert stored(tmp_path)["months"] == {"202610": clock[0], "202611": clock[0]}
                 assert "synced_through" not in stored(tmp_path)
             finally:
                 await ea.close()
         finally:
             await consumer.close()
+
+
+async def test_terminal_reads_of_a_streamed_store_make_it_due_on_the_next_pass(
+    tmp_path, clock, run_server, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    october = month_file(tmp_path, "202610")
+    november = month_file(tmp_path)
+    sweeping = asyncio.Event()
+    resume = asyncio.Event()
+    listing = TickStore.listing
+
+    async def paused_listing(store):
+        result = await listing(store)
+        sweeping.set()
+        await asyncio.wait_for(resume.wait(), 2 * SWEEP_BOUND_S)
+        return result
+
+    monkeypatch.setattr(TickStore, "listing", paused_listing)
+    async with (
+        run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
+        verified(port) as spawner,
+    ):
+        await asyncio.wait_for(sweeping.wait(), SWEEP_BOUND_S)
+        consumer = await Consumer.connect(port)
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            await measured(ea)
+            response = await consumer.received(timeout=SWEEP_BOUND_S)
+            assert response.request_id == 1
+            assert response.error is None
+            ranges = calls.read_hub_result(calls.CALLS[calls.Call.RANGES], response)
+            assert ranges.first_tick == FIRST_TICK
+            assert ranges.claimable_through == FIRST_TICK
+            await consumer.ask(
+                2,
+                calls.Call.COPY_TICKS_RANGE,
+                symbol="EURUSD",
+                date_from=FIRST_TICK,
+                date_to=FIRST_TICK + 60,
+                flags=mirror.COPY_TICKS_INFO,
+                source=calls.Source.TERMINAL,
+            )
+            request = await ea.request(timeout=SWEEP_BOUND_S)
+            assert arguments_of(request)[0] is calls.Call.COPY_TICKS_RANGE
+            ticks = np.zeros(0, dtype=np.dtype(list(mirror.TICKS.dtype)))
+            await ea.send(answer(request.request_id, calls.Call.COPY_TICKS_RANGE, ticks))
+            response = await consumer.received(timeout=SWEEP_BOUND_S)
+            assert response.request_id == 2
+            assert response.error is None
+            assert (
+                len(calls.read_hub_result(calls.CALLS[calls.Call.COPY_TICKS_RANGE], response)) == 0
+            )
+            await no_chart_message(spawner)
+            assert october.read_bytes() == b"recorded live"
+            assert november.read_bytes() == b"recorded live"
+            assert "re-sync of EURUSD:" not in caplog.text
+
+            resume.set()
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            assert stored(tmp_path)["months"] == {}
+            assert "synced_through" not in stored(tmp_path)
+            assert "due 202610, 202611 (attempt 1 of 3); the scheduled pass" in caplog.text
+            await chart_closed(ea, run_server)
+            await eventually(lambda: not october.exists() and not november.exists())
+            clock[1] += 20
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+            october.write_bytes(b"downloaded")
+            november.write_bytes(b"downloaded")
+            await measured(ea)
+            await verify_month(ea, empty=True)
+            await eventually(
+                lambda: stored(tmp_path)["months"] == {"202610": clock[0], "202611": clock[0]}
+            )
+            assert october.read_bytes() == b"downloaded"
+            assert november.read_bytes() == b"downloaded"
+            assert "synced_through" not in stored(tmp_path)
+
+            caplog.clear()
+            clock[0] += 86_400
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            assert "due 202611 (attempt 1 of 3); the scheduled pass" in caplog.text
+            await chart_closed(ea, run_server)
+            await eventually(lambda: not november.exists())
+            assert october.read_bytes() == b"downloaded"
+            clock[1] += 20
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+            november.write_bytes(b"downloaded next day")
+            await measured(ea)
+            await verify_month(ea, empty=True)
+            await eventually(lambda: stored(tmp_path)["months"]["202611"] == clock[0])
+            assert stored(tmp_path)["months"] == {
+                "202610": clock[0] - 86_400,
+                "202611": clock[0],
+            }
+            assert november.read_bytes() == b"downloaded next day"
+            assert "synced_through" not in stored(tmp_path)
+        finally:
+            resume.set()
+            await ea.close()
+            await consumer.close()
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["no-real-tick", "no-result"])
+async def test_an_uncompleted_first_read_leaves_the_next_archive_as_a_first_download(
+    tmp_path, clock, run_server, first_months_listed, failed
+):
+    async with (
+        run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
+        verified(port) as spawner,
+    ):
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD")
+            request = await ea.request()
+            if failed:
+                await ea.send(
+                    binary.Answer(
+                        request.request_id,
+                        0,
+                        True,
+                        4401,
+                        error=binary.AnswerError(binary.ErrorKind.EA_ERROR, "measurement failed"),
+                    )
+                )
+            else:
+                await ea.send(answer(request.request_id, calls.Call.RANGES, (100_000, [], 0)))
+            response = await consumer.received()
+            if failed:
+                assert response.error.kind is binary.ErrorKind.EA_ERROR
+            else:
+                assert response.error is None
+                assert (
+                    calls.read_hub_result(calls.CALLS[calls.Call.RANGES], response).first_tick == 0
+                )
+            await no_chart_message(spawner)
+            assert not (tmp_path / ".mt5-connector/resync.json").exists()
+
+            await consumer.ask(2, calls.Call.RANGES, symbol="EURUSD")
+            request = await ea.request()
+            october = month_file(tmp_path, "202610")
+            november = month_file(tmp_path)
+            october.write_bytes(b"downloaded archive")
+            await asyncio.wait_for(first_months_listed.wait(), SWEEP_BOUND_S)
+            await ea.send(
+                answer(
+                    request.request_id,
+                    calls.Call.RANGES,
+                    (100_000, [], CLOCK.to_broker(epoch("2026-10-01T00:00:00"))),
+                )
+            )
+            assert (await consumer.received()).error.kind is binary.ErrorKind.SYNCING
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            await chart_closed(ea, run_server)
+            await eventually(lambda: not november.exists())
+            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            assert october.read_bytes() == b"downloaded archive"
+            assert stored(tmp_path)["synced_through"] == clock[0]
+            assert stored(tmp_path)["months"] == {"202610": clock[0]}
+            clock[1] += 20
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+            november.write_bytes(b"downloaded")
+            await measured(ea, first_tick=epoch("2026-10-01T00:00:00"))
+            await verify_month(ea, empty=True)
+            await eventually(lambda: len(stored(tmp_path)["months"]) == 2)
+            assert october.read_bytes() == b"downloaded archive"
+        finally:
+            await consumer.close()
+            await ea.close()
 
 
 @pytest.mark.parametrize("reask", [False, True], ids=["hold-expires", "reasked"])
@@ -1909,6 +2171,7 @@ async def test_an_ea_gone_mid_re_sync_is_re_requested_closed_and_waits_from_that
     tmp_path, clock, run_server, download_seconds
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, chart_idle_seconds=60) as port,
         verified(port) as spawner,
@@ -1962,6 +2225,7 @@ async def test_a_month_written_back_during_the_wait_is_deleted_again_before_reop
 
     monkeypatch.setattr(TickStore, "listing", observed_listing)
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         listed_files.clear()
@@ -1978,7 +2242,7 @@ async def test_a_month_written_back_during_the_wait_is_deleted_again_before_reop
             path.write_bytes(b"downloaded by the fresh EA")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["months"] == {"202611": clock[0]}
             assert (await listed(port, ea)).claimable_through == epoch("2026-11-09T00:00:00")
             await no_chart_message(spawner)
@@ -1990,6 +2254,7 @@ async def test_a_measurement_syncing_past_idle_grace_keeps_its_ea_for_the_reask(
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         clock[1] += 600
@@ -2022,7 +2287,7 @@ async def test_a_measurement_syncing_past_idle_grace_keeps_its_ea_for_the_reask(
             path.write_bytes(b"downloaded by the same history EA")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["months"] == {"202611": clock[0]}
             clock[1] += 900
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
@@ -2036,6 +2301,7 @@ async def test_a_long_measurement_keeps_its_history_chart_through_verification(
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, chart_idle_seconds=60) as port,
         verified(port) as spawner,
@@ -2064,7 +2330,7 @@ async def test_a_long_measurement_keeps_its_history_chart_through_verification(
             )
             await no_chart_message(spawner)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["months"] == {"202611": clock[0]}
             assert (await listed(port, ea)).claimable_through == epoch("2026-11-09T00:00:00")
         finally:
@@ -2084,7 +2350,13 @@ async def test_a_pending_idle_close_is_not_the_resyncs_own_history_close(
         try:
             await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
             request = await ea.request(timeout=SWEEP_BOUND_S)
-            await ea.send(answer(request.request_id, calls.Call.RANGES, (100_000, [], 0)))
+            await ea.send(
+                answer(
+                    request.request_id,
+                    calls.Call.RANGES,
+                    (100_000, [], CLOCK.to_broker(FIRST_TICK)),
+                )
+            )
             assert (await consumer.received()).error is None
             clock[1] += 60
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
@@ -2135,6 +2407,7 @@ async def test_an_ea_gone_between_measurement_asks_fails_and_restarts_the_attemp
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         ea = await deferred_measurement(path, clock, port, spawner)
         try:
@@ -2162,7 +2435,7 @@ async def test_an_ea_gone_between_measurement_asks_fails_and_restarts_the_attemp
             path.write_bytes(b"downloaded by the next attempt")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
         finally:
             await ea.close()
@@ -2173,6 +2446,7 @@ async def test_a_no_reply_open_is_reasked_on_the_next_sweep_without_spending_the
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         clock[1] += 600
@@ -2199,7 +2473,7 @@ async def test_a_no_reply_open_is_reasked_on_the_next_sweep_without_spending_the
                 )
             )
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert "measuring 202611 (attempt 1 of 3)" in caplog.text
             assert "attempt 1 of 3 failed" not in caplog.text
@@ -2212,6 +2486,7 @@ async def test_a_due_resync_reasks_a_no_reply_open_after_the_consumer_stops_aski
     tmp_path, clock, run_server, caplog
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    record(tmp_path, {})
     async with (
         run_server(history_store=tmp_path, chart_idle_seconds=60) as port,
         verified(port) as spawner,
@@ -2256,7 +2531,7 @@ async def test_a_due_resync_reasks_a_no_reply_open_after_the_consumer_stops_aski
             path.write_bytes(b"downloaded after the pending open connected")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert stored(tmp_path)["months"] == {"202611": clock[0]}
             assert "attempt 1 of 3 failed" not in caplog.text
@@ -2271,6 +2546,7 @@ async def test_a_spawner_disconnect_during_the_resync_sweep_keeps_its_requested_
     tmp_path, clock, run_server, monkeypatch, caplog
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
+    record(tmp_path, {})
     listing_paused = asyncio.Event()
     resume_listing = asyncio.Event()
     listing = TickStore.listing
@@ -2305,7 +2581,7 @@ async def test_a_spawner_disconnect_during_the_resync_sweep_keeps_its_requested_
                 )
                 assert path.read_bytes() == b"recorded live"
                 assert "released 202611 (attempt 1 of 3)" not in caplog.text
-                assert not (tmp_path / ".mt5-connector/resync.json").exists()
+                assert stored(tmp_path)["months"] == {}
                 await reconnected.close()
         finally:
             resume_listing.set()
@@ -2317,6 +2593,7 @@ async def test_failed_reopens_after_a_deferred_measurements_ea_leaves_end_the_re
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         ea = await deferred_measurement(path, clock, port, spawner)
         await chart_closed(ea, run_server)
@@ -2356,6 +2633,7 @@ async def test_a_chart_failure_during_a_pending_pass_read_fails_its_attempt(
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         clock[1] += 600
@@ -2388,7 +2666,7 @@ async def test_a_chart_failure_during_a_pending_pass_read_fails_its_attempt(
             path.write_bytes(b"downloaded on attempt two")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert caplog.text.count("attempt 1 of 3 failed") == 1
             assert "attempt 2 of 3 failed" not in caplog.text
@@ -2411,7 +2689,13 @@ async def test_an_idle_close_pending_at_dispatch_spends_no_attempt(
         try:
             await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
             request = await ea.request(timeout=SWEEP_BOUND_S)
-            await ea.send(answer(request.request_id, calls.Call.RANGES, (100_000, [], 0)))
+            await ea.send(
+                answer(
+                    request.request_id,
+                    calls.Call.RANGES,
+                    (100_000, [], CLOCK.to_broker(FIRST_TICK)),
+                )
+            )
             assert (await consumer.received()).error is None
             clock[1] += 60
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
@@ -2459,7 +2743,7 @@ async def test_an_idle_close_pending_at_dispatch_spends_no_attempt(
             path.write_bytes(b"downloaded on the first attempt")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
         finally:
             await consumer.close()
@@ -2471,6 +2755,7 @@ async def test_an_own_close_stays_pending_across_a_sweep_and_rehello(
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
         clock[1] += 600
@@ -2513,7 +2798,7 @@ async def test_an_own_close_stays_pending_across_a_sweep_and_rehello(
             path.write_bytes(b"restored after the full wait")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert caplog.text.count("attempt 1 of 3 failed") == 1
             assert "attempt 2 of 3 failed" not in caplog.text
@@ -2528,6 +2813,7 @@ async def test_a_failed_attempt_retires_its_deletion_before_a_fresh_delete(
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {}, symbols=("EURUSD", "AUDCAD"))
     first_started = threading.Event()
     finish_old = threading.Event()
     old_done = threading.Event()
@@ -2605,7 +2891,7 @@ async def test_a_failed_attempt_retires_its_deletion_before_a_fresh_delete(
                 path.write_bytes(b"downloaded after a fresh deletion")
                 await measured(ea)
                 await verify_month(ea, empty=True)
-                await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+                await eventually(lambda: bool(stored(tmp_path)["months"]))
                 assert stored(tmp_path)["outcome"] == "downloaded"
                 assert caplog.text.count("attempt 1 of 3 failed") == 1
                 assert "attempt 2 of 3 failed" not in caplog.text
@@ -2645,6 +2931,7 @@ async def test_a_rehello_that_stays_has_its_own_close_renewed_before_reopening(
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         ea = await failed_measurements_own_close(path, clock, port, spawner)
         try:
@@ -2671,7 +2958,7 @@ async def test_a_rehello_that_stays_has_its_own_close_renewed_before_reopening(
             path.write_bytes(b"restored after the renewed close")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert "attempt 2 of 3 failed" not in caplog.text
         finally:
@@ -2683,6 +2970,7 @@ async def test_an_ended_resync_restores_normal_chart_re_requests_and_idle_closes
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     delete = TickStore.delete
     deletions = []
 
@@ -2740,6 +3028,7 @@ async def test_an_own_close_survives_a_spawner_reconnect_between_its_drops(
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         ea = await failed_measurements_own_close(path, clock, port, spawner)
         try:
@@ -2762,7 +3051,7 @@ async def test_an_own_close_survives_a_spawner_reconnect_between_its_drops(
                 path.write_bytes(b"restored after a spawner reconnect")
                 await measured(ea)
                 await verify_month(ea, empty=True)
-                await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+                await eventually(lambda: bool(stored(tmp_path)["months"]))
                 assert stored(tmp_path)["outcome"] == "downloaded"
                 assert "attempt 2 of 3 failed" not in caplog.text
         finally:
@@ -2774,6 +3063,7 @@ async def test_a_terminal_read_stays_gated_after_a_deleted_months_closing_rehell
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
         ea = await failed_measurements_own_close(path, clock, port, spawner)
         consumer = await Consumer.connect(port)
@@ -2815,7 +3105,7 @@ async def test_a_terminal_read_stays_gated_after_a_deleted_months_closing_rehell
             path.write_bytes(b"restored and confirmed by measurement")
             await measured(ea)
             await verify_month(ea, empty=True)
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: bool(stored(tmp_path)["months"]))
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert (await listed(port, ea)).resync_failure == ""
         finally:
@@ -2829,6 +3119,7 @@ async def test_shutdown_cancels_deletion_waiters_without_waiting_for_their_threa
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     month_file(tmp_path)
+    record(tmp_path, {})
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -2867,6 +3158,7 @@ async def test_a_hanging_deletion_and_its_retirement_end_failed_after_three_hist
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     month_file(tmp_path)
+    record(tmp_path, {}, symbols=("EURUSD", "AUDCAD"))
     other = month_file(tmp_path, symbol="AUDCAD")
     started = threading.Event()
     release = threading.Event()
@@ -2918,7 +3210,7 @@ async def test_a_hanging_deletion_and_its_retirement_end_failed_after_three_hist
                     lambda attempt=attempt: f"attempt {attempt} of 3 failed" in caplog.text,
                     timeout=SWEEP_BOUND_S,
                 )
-            await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+            await eventually(lambda: stored(tmp_path)["outcome"] == "failed")
             assert stored(tmp_path)["outcome"] == "failed"
             assert "900" in stored(tmp_path)["reason"]
             assert workers == ["EURUSD"]
@@ -2946,6 +3238,7 @@ async def test_a_deletion_completed_after_its_history_bound_still_fails_the_atte
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     started = threading.Event()
     release = threading.Event()
     completed = asyncio.Event()
@@ -2995,7 +3288,7 @@ async def test_a_deletion_completed_after_its_history_bound_still_fails_the_atte
                 path.write_bytes(b"restored after the late deletion failed")
                 await measured(ea)
                 await verify_month(ea, empty=True)
-                await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
+                await eventually(lambda: bool(stored(tmp_path)["months"]))
                 assert stored(tmp_path)["outcome"] == "downloaded"
                 assert "attempt 2 of 3 failed" not in caplog.text
             finally:
@@ -3010,6 +3303,7 @@ async def test_a_deletion_deadline_survives_a_closing_rehello_back_to_due(
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     path = month_file(tmp_path)
+    record(tmp_path, {})
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
@@ -3074,6 +3368,7 @@ async def test_a_new_daily_dispatch_stays_gated_while_an_old_deletion_thread_dra
 ):
     caplog.set_level(logging.INFO, logger="mt5connector.server.hub_resync")
     month_file(tmp_path)
+    record(tmp_path, {})
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()

@@ -213,6 +213,8 @@ class Resync:
             and self._monotonic() >= download.retry_at
         ):
             del self._first_downloads[symbol]
+            if symbol in self._listing:
+                self.dispatch(symbol, self._listing[symbol], Cause.STORE)
 
     def dispatch(self, symbol: str, months, cause: Cause) -> None:
         """Starts a fixed-month re-sync; an existing machine is a caller error."""
@@ -245,6 +247,9 @@ class Resync:
     ) -> str:
         """The symbol's outstanding re-sync, examining due months before it can be served."""
         if source is calls.Source.TERMINAL:
+            if symbol in self._listing and symbol not in self._records:
+                self._records[symbol] = _Record()
+                self._dirty = True
             machine = self._machines.get(symbol)
             if machine is not None and machine.needs_confirmation:
                 return f"the months of {symbol} are deleted for its re-sync; back once measured"
@@ -310,7 +315,7 @@ class Resync:
         self._listing = await self._store.listing()
         for symbol in list(self._first_downloads):
             self._expire_first_download(symbol)
-        for symbol in self._listing.keys() | self._records.keys():
+        for symbol in self._records:
             self._examine(symbol, now)
         for machine in list(self._machines.values()):
             deletion = self._retiring.get(machine.symbol, machine.deleting)
