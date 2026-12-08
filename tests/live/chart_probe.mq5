@@ -86,7 +86,7 @@ void Charts()
         // A closing chart's empty property read must not erase its observed identity.
         if (current[index].symbol == "" && prior != -1)
             current[index].symbol = previousCharts[prior].symbol;
-        if (prior == -1)
+        if (current[index].symbol != "" && (prior == -1 || previousCharts[prior].symbol == ""))
             Record(CHART_ADDED, current[index].symbol, chart);
     }
     Record(CHART_SAMPLE, "", 0, false, false, 0, 0, "", 0, 0, ArraySize(current),
