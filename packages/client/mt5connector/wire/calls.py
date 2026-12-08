@@ -271,12 +271,13 @@ CALLS: dict[Call, Row] = {
             Wait.HISTORY,
             hub_arguments=(_SOURCE,),
         ),
-        # A publisher answers each request id its outcome log holds with its REQUEST transaction.
+        # The execution EA answers each request id the symbol's outcome ring holds with its REQUEST
+        # transaction.
         Row(
             Call.OUTCOMES,
             (_SYMBOL, Argument("request_ids", ArgType.REQUEST_IDS, required=True)),
             Shape.TRANSACTIONS,
-            ChartRole.PUBLISHER,
+            ChartRole.EXECUTION,
             Wait.READ,
         ),
         Row(Call.COMMISSION_SCHEDULE, (_SYMBOL,), Shape.SCHEDULE, None, Wait.READ),

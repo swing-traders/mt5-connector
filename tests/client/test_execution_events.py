@@ -641,6 +641,23 @@ async def test_an_order_filled_while_its_requests_link_reads_the_venue_is_not_ac
     assert h.names() == []
 
 
+async def test_a_verdict_the_terminal_repeats_accepts_its_placed_order_once(exec_venue):
+    h = build(exec_venue)
+    order = h.place(h.limit(), status=OrderStatus.SUBMITTED)
+    await h.connect()
+    comment = execution.order_comment(order.client_order_id)
+    h.venue.orders_get.side_effect = resting_by_ticket(ours_order(ticket=9500, comment=comment))
+    verdict = request_done(9500, comment, MAGIC, action=mirror.TRADE_ACTION_PENDING)
+
+    # The terminal hands one verdict over again before the first one's accept has read the venue.
+    h.push.deliver(verdict)
+    h.push.deliver(verdict)
+    await h.drained()
+
+    assert h.names() == ["OrderAccepted"]
+    assert h.events[0].venue_order_id == VenueOrderId("9500")
+
+
 async def test_a_request_of_an_order_nt_holds_accepted_emits_nothing(exec_venue):
     h = build(exec_venue)
     order = h.place(h.limit(), ticket=9001)

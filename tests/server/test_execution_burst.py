@@ -56,11 +56,8 @@ async def serve_quotes(publisher: FakeEa) -> None:
         await publisher.send(answer(request.request_id, Call.SYMBOL_INFO_TICK, quote))
 
 
-async def serve_orders(
-    execution: FakeEa, publisher: FakeEa, held: dict[int, dict], closed: list
-) -> None:
-    """Closes the position each order names, answers it sent, then has the symbol's publisher
-    publish its verdict."""
+async def serve_orders(execution: FakeEa, held: dict[int, dict], closed: list) -> None:
+    """Closes the position each order names, answers it sent, then publishes its verdict."""
     request_id = 500
     while True:
         request = await execution.request(timeout=None)
@@ -72,7 +69,7 @@ async def serve_orders(
             binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=request_id
         )
         await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
-        await publisher.send(
+        await execution.send(
             binary.TradeTransaction(
                 zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
                 zeroed(binary.TRADE_REQUEST, magic=order["magic"], symbol=order["symbol"]),
@@ -97,7 +94,7 @@ async def test_cleanup_after_a_failure_closes_every_position_by_its_verdict(monk
         serving = [
             asyncio.create_task(serve_account(account, held)),
             asyncio.create_task(serve_quotes(publisher)),
-            asyncio.create_task(serve_orders(execution, publisher, held, closed)),
+            asyncio.create_task(serve_orders(execution, held, closed)),
         ]
         burst = Burst(
             SimpleNamespace(redact=lambda message: message),

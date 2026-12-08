@@ -1,5 +1,6 @@
 // The chart's template assigns this EA its role: chart control, account-wide reads, a symbol's live
-// streams, its measured history, or every symbol's orders. Every frame it sends and reads is binary.
+// streams, its measured history, or every symbol's orders and order events. Every frame it sends and
+// reads is binary.
 #property script_show_inputs
 
 #include <MQL5Book/ws/wsclient.mqh>
@@ -27,7 +28,8 @@ input bool TimeOrders = false;
 // How long a chart the spawner closed may stay listed before the frames of its symbol are served
 // again.
 #define CHART_CLOSE_GONE_SECONDS 10
-// The REQUEST transactions a publisher keeps for the outcomes call, the latest first.
+// The REQUEST transactions the execution EA keeps of each symbol for the outcomes call, the latest
+// first.
 #define OUTCOME_RING 1000
 #define DAY_SECONDS 86400
 #define SLOW_TICK_MS 100
@@ -58,7 +60,7 @@ enum ENUM_PASS_STEP
 {
     PASS_DRAIN, PASS_OPEN, PASS_SYMBOL_SELECT, PASS_CHART_OPEN, PASS_TEMPLATE_APPLY,
     PASS_CLOSE, PASS_CURSOR, PASS_RELAY,
-    PASS_TICKS, PASS_BARS, PASS_ACCOUNT, PASS_HISTORY, PASS_RECONNECT
+    PASS_TICKS, PASS_BARS, PASS_QUEUE, PASS_HISTORY, PASS_RECONNECT
 };
 enum ENUM_CHART_OPEN_CALL
 {
@@ -100,12 +102,24 @@ enum ENUM_TICK_CURSOR_STATE
     CURSOR_READY
 };
 
-// A REQUEST transaction a publisher published: its request id, and its three structs as the
+// A REQUEST transaction the execution EA published: its request id, and its three structs as the
 // trade_transaction frame and an outcome carry them.
 struct Outcome
 {
     uint requestId;
     uchar record[];
+};
+
+// A symbol's outcome ring: `next` is the slot the next transaction takes.
+class OutcomeRing
+{
+public:
+    string symbol;
+    Outcome outcomes[OUTCOME_RING];
+    int held;
+    int next;
+
+    OutcomeRing(const string named) : symbol(named), held(0), next(0) {}
 };
 
 // The burst test's EA records of one order, in GetMicrosecondCount's microseconds: when the drain
@@ -215,10 +229,8 @@ long g_strayCharts[];
 long g_unreadCharts[];
 int g_identifyFailures = 0;
 
-// The publisher's outcome log, a ring: g_outcomeNext is the slot the next transaction takes.
-Outcome g_outcomes[OUTCOME_RING];
-int g_outcomesHeld = 0;
-int g_outcomeNext = 0;
+// The execution EA's outcome rings, one per symbol a REQUEST transaction named.
+OutcomeRing *g_outcomeRings[];
 
 // ── Frames to the hub ────────────────────────────────────────────────────────────────────────────
 
@@ -249,7 +261,7 @@ void SendHello()
 {
     // Request ids belong to the hub connection that issued them.
     DropAllHistory();
-    DropAllAccount();
+    DropAllQueued();
     BinaryWriter frame;
     frame.Begin(HUB_FRAME_HELLO, 0, 0);
     frame.String(HUB_ROLE_EA);
@@ -946,7 +958,9 @@ void ServeAccount(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer 
     }
 }
 
-class AccountRequest
+// A request answered from the timer, one part per pass after the drain: an account read, or an
+// outcomes read on the execution EA.
+class QueuedRequest
 {
 public:
     ulong id;
@@ -959,23 +973,23 @@ public:
     int first;
     int start;
 
-    AccountRequest(const ulong requestId, const ENUM_HUB_CALL requested)
+    QueuedRequest(const ulong requestId, const ENUM_HUB_CALL requested)
         : id(requestId), call(requested), prepared(false), lastError(0), part(0),
           first(0), start(0) {}
 };
-AccountRequest *g_account[];
+QueuedRequest *g_queued[];
 
-void DropAllAccount()
+void DropAllQueued()
 {
-    for (int i = 0; i < ArraySize(g_account); i++)
-        delete g_account[i];
-    ArrayFree(g_account);
+    for (int i = 0; i < ArraySize(g_queued); i++)
+        delete g_queued[i];
+    ArrayFree(g_queued);
 }
 
-void StartAccount(const ulong requestId, const ENUM_HUB_CALL call, const uint count,
-                  BinaryReader &reader)
+void StartQueued(const ulong requestId, const ENUM_HUB_CALL call, const uint count,
+                 BinaryReader &reader)
 {
-    AccountRequest *r = new AccountRequest(requestId, call);
+    QueuedRequest *r = new QueuedRequest(requestId, call);
     if (!r.arguments.Read(call, count, reader))
     {
         SendError(requestId, HUB_ERROR_EA_ERROR, "arguments out of the call's layout",
@@ -984,21 +998,24 @@ void StartAccount(const ulong requestId, const ENUM_HUB_CALL call, const uint co
     }
     else
     {
-        const int n = ArraySize(g_account);
-        ArrayResize(g_account, n + 1);
-        g_account[n] = r;
+        const int n = ArraySize(g_queued);
+        ArrayResize(g_queued, n + 1);
+        g_queued[n] = r;
     }
 }
 
-void ServeAccountQueue()
+void ServeQueue()
 {
-    if (ArraySize(g_account) == 0)
+    if (ArraySize(g_queued) == 0)
         return;
-    AccountRequest *r = g_account[0];
+    QueuedRequest *r = g_queued[0];
     if (!r.prepared)
     {
         ResetLastError();
-        ServeAccount(r.call, r.arguments, r.answer);
+        if (Role == ROLE_EXECUTION)
+            AnswerOutcomes(r.arguments, r.answer);
+        else
+            ServeAccount(r.call, r.arguments, r.answer);
         r.lastError = GetLastError();
         r.prepared = true;
         if (r.answer.rows.failed)
@@ -1025,7 +1042,7 @@ void ServeAccountQueue()
     }
     if (last)
     {
-        ArrayRemove(g_account, 0, 1);
+        ArrayRemove(g_queued, 0, 1);
         delete r;
     }
 }
@@ -1059,6 +1076,29 @@ void AnswerSymbolInfoTick(RequestArguments &arguments, Answer &answer)
     }
 }
 
+void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &answer)
+{
+    switch (call)
+    {
+    case HUB_CALL_SYMBOL_INFO:
+        AnswerSymbolInfo(arguments, answer);
+        break;
+    case HUB_CALL_SYMBOL_INFO_TICK:
+        AnswerSymbolInfoTick(arguments, answer);
+        break;
+    case HUB_CALL_POSITIONS_GET:
+    case HUB_CALL_ORDERS_GET:
+    case HUB_CALL_SYMBOL_MARGIN_RATE:
+        ServeAccount(call, arguments, answer);
+        break;
+    default:
+        answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
+        break;
+    }
+}
+
+// ── The execution EA's calls: every symbol's orders and outcomes ─────────────────────────────────
+
 void RecordOrderTiming(const ulong requestId, const MqlTradeRequest &request, const bool sent,
                        const MqlTradeResult &result, const ulong callAt, const ulong returnAt)
 {
@@ -1079,29 +1119,37 @@ void RecordOrderTiming(const ulong requestId, const MqlTradeRequest &request, co
 
 // Sends the request as it came; the answer means sent, and the REQUEST transaction carrying its
 // request_id is the venue's verdict. A request the terminal refuses itself is answered with the
-// result that says why.
+// result that says why; one met by a terminal not connected to its trade server is not sent and
+// fails.
 void AnswerOrderSend(const ulong requestId, RequestArguments &arguments, Answer &answer)
 {
-    MqlTradeResult result;
-    ZeroMemory(result);
-    bool sent;
-    ulong callAt = 0;
-    ulong returnAt = 0;
-    if (TimeOrders)
+    if (!TerminalInfoInteger(TERMINAL_CONNECTED))
     {
-        callAt = GetMicrosecondCount();
-        sent = OrderSendAsync(arguments.request, result);
-        returnAt = GetMicrosecondCount();
+        answer.Fail("the terminal is not connected to the trade server", 0);
     }
     else
-        sent = OrderSendAsync(arguments.request, result);
-    if (!sent)
-        PrintFormat("ticks: '%s' the terminal refused a trade request: error %d",
-                    arguments.request.symbol, GetLastError());
-    if (TimeOrders)
-        RecordOrderTiming(requestId, arguments.request, sent, result, callAt, returnAt);
-    WriteTradeResult(answer.rows, result);
-    answer.Record();
+    {
+        MqlTradeResult result;
+        ZeroMemory(result);
+        bool sent;
+        ulong callAt = 0;
+        ulong returnAt = 0;
+        if (TimeOrders)
+        {
+            callAt = GetMicrosecondCount();
+            sent = OrderSendAsync(arguments.request, result);
+            returnAt = GetMicrosecondCount();
+        }
+        else
+            sent = OrderSendAsync(arguments.request, result);
+        if (!sent)
+            PrintFormat("ticks: '%s' the terminal refused a trade request: error %d",
+                        arguments.request.symbol, GetLastError());
+        if (TimeOrders)
+            RecordOrderTiming(requestId, arguments.request, sent, result, callAt, returnAt);
+        WriteTradeResult(answer.rows, result);
+        answer.Record();
+    }
 }
 
 // Prints the order records of the drain that started at `started` and forgets them.
@@ -1126,55 +1174,52 @@ void PrintOrderTimings(const ulong started)
     }
 }
 
-// The outcome log's slot holding the request id's transaction, or -1.
-int OutcomeSlot(const uint requestId)
+// The outcome ring of the symbol, or NULL while no REQUEST transaction has named it.
+OutcomeRing *RingOf(const string symbol)
 {
-    for (int age = 0; age < g_outcomesHeld; age++)
+    for (int i = 0; i < ArraySize(g_outcomeRings); i++)
+        if (g_outcomeRings[i].symbol == symbol)
+            return g_outcomeRings[i];
+    return NULL;
+}
+
+// The ring's slot holding the request id's transaction, or -1.
+int OutcomeSlot(const OutcomeRing *ring, const uint requestId)
+{
+    for (int age = 0; age < ring.held; age++)
     {
-        const int slot = (g_outcomeNext - 1 - age + OUTCOME_RING) % OUTCOME_RING;
-        if (g_outcomes[slot].requestId == requestId)
+        const int slot = (ring.next - 1 - age + OUTCOME_RING) % OUTCOME_RING;
+        if (ring.outcomes[slot].requestId == requestId)
             return slot;
     }
     return -1;
 }
 
-// Each request id's transaction the outcome log holds, in the order asked; an id it no longer holds
-// answers nothing.
+// Each request id's transaction the symbol's outcome ring holds, in the order asked; an id it no
+// longer holds answers nothing.
 void AnswerOutcomes(RequestArguments &arguments, Answer &answer)
 {
-    for (int i = 0; i < ArraySize(arguments.ids); i++)
+    OutcomeRing *ring = RingOf(arguments.String(HUB_ARG_OUTCOMES_SYMBOL));
+    if (ring != NULL)
     {
-        const int slot = OutcomeSlot(arguments.ids[i]);
-        if (slot >= 0)
+        for (int i = 0; i < ArraySize(arguments.ids); i++)
         {
-            answer.rows.Bytes(g_outcomes[slot].record, 0, ArraySize(g_outcomes[slot].record));
-            answer.Record();
+            const int slot = OutcomeSlot(ring, arguments.ids[i]);
+            if (slot >= 0)
+            {
+                answer.rows.Bytes(ring.outcomes[slot].record, 0,
+                                  ArraySize(ring.outcomes[slot].record));
+                answer.Record();
+            }
         }
     }
 }
 
-void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &answer)
+void DropAllOutcomes()
 {
-    switch (call)
-    {
-    case HUB_CALL_SYMBOL_INFO:
-        AnswerSymbolInfo(arguments, answer);
-        break;
-    case HUB_CALL_SYMBOL_INFO_TICK:
-        AnswerSymbolInfoTick(arguments, answer);
-        break;
-    case HUB_CALL_OUTCOMES:
-        AnswerOutcomes(arguments, answer);
-        break;
-    case HUB_CALL_POSITIONS_GET:
-    case HUB_CALL_ORDERS_GET:
-    case HUB_CALL_SYMBOL_MARGIN_RATE:
-        ServeAccount(call, arguments, answer);
-        break;
-    default:
-        answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
-        break;
-    }
+    for (int i = 0; i < ArraySize(g_outcomeRings); i++)
+        delete g_outcomeRings[i];
+    ArrayFree(g_outcomeRings);
 }
 
 // ── The history EA's calls that answer at once: its symbol's deals ───────────────────────────────
@@ -1245,8 +1290,8 @@ void OnRequest(const ulong requestId, const uint count, BinaryReader &reader)
     else if (!HubServes(Role, call))
         SendError(requestId, HUB_ERROR_EA_ERROR, "the call is not served by this EA's role",
                   ERR_FUNCTION_NOT_ALLOWED);
-    else if (Role == ROLE_ACCOUNT)
-        StartAccount(requestId, call, count, reader);
+    else if (Role == ROLE_ACCOUNT || call == HUB_CALL_OUTCOMES)
+        StartQueued(requestId, call, count, reader);
     else if (!arguments.Read(call, count, reader))
         SendError(requestId, HUB_ERROR_EA_ERROR, "arguments out of the call's layout",
                   ERR_INVALID_PARAMETER);
@@ -3514,23 +3559,23 @@ void ServeHistory()
 
 // ── Transactions, as the trade_transaction frame and an outcome carry them ───────────────────────
 
-// The symbol a transaction is of: its request's for a request transaction, whose own symbol MQL5
-// leaves unfilled.
-string TransactionSymbol(const MqlTradeTransaction &trans, const MqlTradeRequest &request)
+// Keeps a REQUEST transaction in its symbol's outcome ring, which it starts when it is the first to
+// name the symbol.
+void RecordOutcome(const string symbol, const uint requestId, BinaryWriter &frame)
 {
-    if (trans.type == TRADE_TRANSACTION_REQUEST)
-        return request.symbol;
-    else
-        return trans.symbol;
-}
-
-void RecordOutcome(const uint requestId, BinaryWriter &frame)
-{
-    g_outcomes[g_outcomeNext].requestId = requestId;
-    frame.Slice(HUB_HEADER_SIZE, frame.Size() - HUB_HEADER_SIZE, g_outcomes[g_outcomeNext].record);
-    g_outcomeNext = (g_outcomeNext + 1) % OUTCOME_RING;
-    if (g_outcomesHeld < OUTCOME_RING)
-        g_outcomesHeld++;
+    OutcomeRing *ring = RingOf(symbol);
+    if (ring == NULL)
+    {
+        ring = new OutcomeRing(symbol);
+        const int n = ArraySize(g_outcomeRings);
+        ArrayResize(g_outcomeRings, n + 1, 64);
+        g_outcomeRings[n] = ring;
+    }
+    ring.outcomes[ring.next].requestId = requestId;
+    frame.Slice(HUB_HEADER_SIZE, frame.Size() - HUB_HEADER_SIZE, ring.outcomes[ring.next].record);
+    ring.next = (ring.next + 1) % OUTCOME_RING;
+    if (ring.held < OUTCOME_RING)
+        ring.held++;
 }
 
 // ── The wanted streams ───────────────────────────────────────────────────────────────────────────
@@ -4819,7 +4864,8 @@ void OnDeinit(const int reason)
 {
     EventKillTimer();
     DropAllHistory();
-    DropAllAccount();
+    DropAllQueued();
+    DropAllOutcomes();
     if (wss != NULL)
     {
         wss.close();
@@ -4861,11 +4907,11 @@ void OnTimer()
             PublishBars();
             ObserveStep(PASS_BARS, barsAt);
         }
-        if (Role == ROLE_ACCOUNT)
+        if (Role == ROLE_ACCOUNT || Role == ROLE_EXECUTION)
         {
-            const ulong accountAt = GetTickCount64();
-            ServeAccountQueue();
-            ObserveStep(PASS_ACCOUNT, accountAt);
+            const ulong queueAt = GetTickCount64();
+            ServeQueue();
+            ObserveStep(PASS_QUEUE, queueAt);
         }
         if (Role == ROLE_HISTORY)
         {
@@ -4903,18 +4949,14 @@ void OnTick()
     FinishPass(started);
 }
 
-// Every trade transaction of the publisher's symbol, as it arrives, a REQUEST transaction also into
-// the outcome log; the spawner's every one that names no symbol
+// The execution EA's: every trade transaction of the account, as it arrives, a REQUEST transaction
+// also into its symbol's outcome ring. Every EA receives the account's whole stream; it alone
+// publishes it, so each transaction is published once.
 void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest &request,
                         const MqlTradeResult &result)
 {
-    // Every EA receives the account's whole stream; the symbol filter publishes each transaction
-    // once.
-    const string symbol = TransactionSymbol(trans, request);
-    const bool publisher = Role == ROLE_PUBLISHER && symbol == _Symbol;
-    const bool spawner = Role == ROLE_SPAWNER && symbol == "";
-    if (!g_closing && (publisher || spawner))
+    if (!g_closing && Role == ROLE_EXECUTION)
     {
         BinaryWriter frame;
         frame.Begin(HUB_FRAME_TRADE_TRANSACTION, 0, 0);
@@ -4922,8 +4964,9 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
         WriteTradeRequest(frame, request);
         WriteTradeResult(frame, result);
         frame.Seal(0);
-        if (publisher && trans.type == TRADE_TRANSACTION_REQUEST)
-            RecordOutcome(result.request_id, frame);
+        // MQL5 fills only a request transaction's type; its request names the symbol.
+        if (trans.type == TRADE_TRANSACTION_REQUEST)
+            RecordOutcome(request.symbol, result.request_id, frame);
         Send(frame);
     }
 }

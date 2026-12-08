@@ -440,6 +440,8 @@ async def test_two_requests_an_ea_answers_in_reverse_order_resolve_each_with_its
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         eurusd = await publisher(port)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        await eventually(lambda: hub_doubles.health(port)[1]["result"]["execution"])
         session = HubSession(
             MT5Config(
                 account=12345678,
@@ -455,20 +457,17 @@ async def test_two_requests_an_ea_answers_in_reverse_order_resolve_each_with_its
 
         tick_read = asyncio.create_task(session.symbol_info_tick("EURUSD"))
         outcomes_read = asyncio.create_task(session.outcomes("EURUSD", (7,)))
-        asked = {}
-        for _ in range(2):
-            request = await eurusd.request()
-            asked[arguments_of(request)[0]] = request
-        await eurusd.send(answer(asked[Call.OUTCOMES].request_id, Call.OUTCOMES, []))
-        await eurusd.send(
-            answer(asked[Call.SYMBOL_INFO_TICK].request_id, Call.SYMBOL_INFO_TICK, tick())
-        )
+        tick_request = await eurusd.request()
+        outcomes_request = await execution.request()
+        await execution.send(answer(outcomes_request.request_id, Call.OUTCOMES, []))
+        await eurusd.send(answer(tick_request.request_id, Call.SYMBOL_INFO_TICK, tick()))
 
         outcomes = await asyncio.wait_for(outcomes_read, 1)
         ticked = await asyncio.wait_for(tick_read, 1)
         assert (outcomes.result, outcomes.last_error) == ((), 0)
         assert ticked.result._asdict() == tick(UTC_EPOCH)
         await session.disconnect()
+        await execution.close()
         await eurusd.close()
         await spawner.close()
     server.close()
@@ -1573,7 +1572,7 @@ async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
         sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
         await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
         await consumer.received()
-        await spawner.send(
+        await execution.send(
             binary.TradeTransaction(
                 zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
                 zeroed(binary.TRADE_REQUEST, comment="one"),
@@ -1629,7 +1628,7 @@ async def test_with_order_timing_on_each_order_is_logged_and_dropped_as_it_ends(
 async def test_outcomes_reach_the_consumer_as_the_transactions_held_with_epochs_in_true_utc():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
-        eurusd = await publisher(port)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         consumer = await Consumer.connect(port)
         held = binary.TradeTransaction(
             zeroed(
@@ -1653,8 +1652,8 @@ async def test_outcomes_reach_the_consumer_as_the_transactions_held_with_epochs_
         )
 
         await consumer.ask(6, Call.OUTCOMES, symbol="EURUSD", request_ids=(11, 12))
-        request = await eurusd.request()
-        await eurusd.send(answer(request.request_id, Call.OUTCOMES, [held]))
+        request = await execution.request()
+        await execution.send(answer(request.request_id, Call.OUTCOMES, [held]))
         reply = await consumer.received()
 
         assert arguments_of(request) == (
@@ -1669,7 +1668,7 @@ async def test_outcomes_reach_the_consumer_as_the_transactions_held_with_epochs_
             )
         ]
         await consumer.close()
-        await eurusd.close()
+        await execution.close()
         await spawner.close()
     server.close()
 

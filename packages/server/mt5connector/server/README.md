@@ -22,11 +22,11 @@ The hub (`mt5connector.server.ws_server`, port `MT5_HUB_PORT`) is the one endpoi
 
 | Role | What its EA serves |
 |---|---|
-| `spawner` | the charts the hub requests and the transactions that name no symbol |
+| `spawner` | the charts the hub requests |
 | `account` | account-wide reads: account and terminal facts, the symbol list, open positions and orders without a named symbol, deal and order history |
-| `publisher` | one symbol: its ticks, closed bars and transactions, its reads and trade outcomes, and its commission schedule and trading sessions |
+| `publisher` | one symbol: its ticks, closed bars and reads, and its commission schedule and trading sessions |
 | `history` | one symbol's history: its floors, bars and ticks |
-| `execution` | every symbol's trade commands |
+| `execution` | every symbol's trade commands, the account's trade transactions and the outcomes of its requests |
 
 - The hub addresses an EA by its role and symbol, the spawner, account and execution EAs by their roles alone. The first EA to say hello for a role and symbol serves it; the hub answers a later one `duplicate`, closes it, and logs a warning. A refused duplicate's frames are dropped silently.
 - The hub keeps no event store and replays nothing: a consumer that reconnects subscribes again and receives what is published from then on.
@@ -68,7 +68,7 @@ Inside a payload a `str` is a u16 byte count, then that many bytes of UTF-8; a S
 | `tick` | 13 | publisher → hub → consumers of the symbol's ticks | `symbol`, then `count` `MqlTick` records |
 | `bar` | 14 | publisher → hub | `symbol`, `timeframe` (int32 `ENUM_TIMEFRAMES`), one `MqlRates` record, once the bar has closed |
 | `bar` | 14 | hub → consumers of the series | `symbol`, `series` (`M1` to `W1`), one `MqlRates` record followed by its close, `time_close` (int64): 68 bytes |
-| `trade_transaction` | 15 | publisher, spawner → hub → consumers of `trade_transactions` | the `MqlTradeTransaction`, `MqlTradeRequest` and `MqlTradeResult` records one `OnTradeTransaction` call receives |
+| `trade_transaction` | 15 | execution EA → hub → consumers of `trade_transactions` | the `MqlTradeTransaction`, `MqlTradeRequest` and `MqlTradeResult` records one `OnTradeTransaction` call receives |
 | `server_time` | 16 | every EA → hub | `symbol`, the EA's own; `trade_server`, `current`, `gmt` (int64); `connected` (u8) |
 | `commissions` | 17 | publisher → hub | `symbol`; `ret` and `last_error` (int32) of its `SymbolInfoCommissions` call; a u16 rule count, each rule its `currency`, its five enum fields by their `EnumToString` names and a u16 tier count, each tier its `mode` and `volume_type` by name, `value`, `min_value`, `max_value`, `range_from`, `range_to` (float64) and `currency` |
 | `sessions` | 18 | publisher → hub | `symbol`; then `quote` and `trade`, seven days each, Sunday first, each a u16 session count and each session its `from` and `to` (int32 seconds from the broker day's 00:00); then `last_error` (int32) |
@@ -92,11 +92,11 @@ Each call is a row of the registry in `wire/calls.py`, served by the EA of its r
 | `orders_get` | 9 | publisher when `symbol` is named, account otherwise | `symbol`, `group`, `ticket` | `TradeOrder` rows | read |
 | `history_orders_get` | 10 | account | `date_from`, `date_to`, `group`, `ticket`, `position` | `TradeOrder` rows | read |
 | `history_deals_get` | 11 | account | `date_from`, `date_to`, `group`, `ticket`, `position` | `TradeDeal` rows | read |
-| `order_send` | 12 | publisher of the request's `symbol` | `request` | `MqlTradeResult` | command |
+| `order_send` | 12 | execution | `request` | `MqlTradeResult` | command |
 | `copy_rates_range` | 13 | history | `symbol`, `timeframe`, `date_from`, `date_to`; hub-only `source` | bars | history |
 | `copy_ticks_range` | 15 | history | `symbol`, `date_from`, `date_to`, `flags`; hub-only `source` | `MqlTick` rows; `ea_error` for a tick-era minute holding a positive-volume bar and no tick | history |
 | `ranges` | 17 | history | `symbol`; hub-only `source` | `maxbars`, `first_tick`, `claimable_through` (int64), `resync_failure` (str), then each floor held: `series`, `floor`, `measured_at`, `generation` (int64) | history |
-| `outcomes` | 18 | publisher | `symbol`, `request_ids` | per request id its outcome log holds, the `MqlTradeTransaction`, `MqlTradeRequest` and `MqlTradeResult` of its `REQUEST` transaction, back to back | read |
+| `outcomes` | 18 | execution | `symbol`, `request_ids` | per request id the symbol's outcome ring holds, the `MqlTradeTransaction`, `MqlTradeRequest` and `MqlTradeResult` of its `REQUEST` transaction, back to back | read |
 | `commission_schedule` | 19 | the hub | `symbol` | the schedule, laid out as a `commissions` frame's after its symbol | read |
 | `trading_sessions` | 20 | the hub | `symbol` | the sessions, laid out as a `sessions` frame's after its symbol | read |
 | `symbol_margin_rate` | 21 | publisher | `symbol` | sixteen doubles: initial and maintenance rate for `BUY`, `SELL`, `BUY_LIMIT`, `SELL_LIMIT`, `BUY_STOP`, `SELL_STOP`, `BUY_STOP_LIMIT`, `SELL_STOP_LIMIT`, in that order | read |
@@ -105,7 +105,7 @@ Each call is a row of the registry in `wire/calls.py`, served by the EA of its r
 - `last_error` is the MQL5 `GetLastError()` the EA read after the call, folded into every answer; the hub's own answers carry 0, but for a chart the spawner failed to open, which carry the error its `chart_failed` named.
 - `symbol_margin_rate` reads each order kind with `SymbolInfoMarginRate`; a failed read fails the call with its terminal error.
 - A result of rows travels in parts, numbered from 0, the last flagged; an EA's part carries at most 1,000,000 result bytes, which keeps its frame within the hub's 1 MiB message limit. A history EA answers `ranges` in one part: the terminal's `maxbars` (int64), the first real tick's time `first_tick` (int64, broker seconds, zero where none exists), then, for each series it holds a floor of, the series' timeframe (int32; 0, `TICK_TIMEFRAME`, for the ticks) and its floor (int64, broker seconds). An answer naming a timeframe no series serves, or one twice, is a frame the hub cannot handle.
-- `order_send` is served through `OrderSendAsync`: its answer, the `MqlTradeResult` with its `request_id` and retcode 10008, means sent; the venue's verdict arrives as the `REQUEST` transaction carrying the same `request_id`. A publisher keeps the last 1,000 `REQUEST` transactions of its symbol, and `outcomes` answers those of the request ids it is asked; an id it no longer holds is absent from the answer.
+- `order_send` is served through `OrderSendAsync`: its answer, the `MqlTradeResult` with its `request_id` and retcode 10008, means sent; the venue's verdict arrives as the `REQUEST` transaction carrying the same `request_id`. The execution EA keeps the last 1,000 `REQUEST` transactions of each symbol, and `outcomes` answers those of the request ids it is asked of the symbol; an id it no longer holds is absent from the answer.
 - `ranges` answers, in true UTC, beside the terminal's `maxbars`, every floor the hub holds for the symbol: each floor of the history EA's latest `ranges` answer, kept with the time the hub learned it and a generation that steps whenever its value changes or it returns after an answer that omitted it. A series with no rows is in none. `commission_schedule` and `trading_sessions` answer the latest relay of the symbol's publisher.
 
 ### Every request ends
@@ -116,8 +116,8 @@ Every request is answered once, by a result or an error, and nothing comes after
 |---|---|---|---|
 | `syncing` | EA, hub | yes | a history request its EA has not settled; a server-synced history request whose symbol's re-sync is due and not done; any history request while its symbol's months are deleted for re-sync; or a commission schedule or trading sessions not yet relayed |
 | `not_ready` | hub | yes | a read while the broker clock is not verified |
-| `no_publisher` | hub | yes | a read no EA serves by role and symbol: its chart is requested from the spawner and the request answered at once |
-| `not_served` | hub | no | a command the hub cannot execute now: the broker clock is not verified, or no publisher serves its symbol; the symbol's chart is still requested |
+| `no_publisher` | hub | yes | a read no EA serves by role and symbol, `outcomes` with no execution EA included: its chart is requested from the spawner and the request answered at once |
+| `not_served` | hub | no | a command the hub cannot execute now: the broker clock is not verified, or no execution EA serves — none connected, its chart failed, or its keepalive expired and the hub dropped it; the execution chart is still requested |
 | `invalid_window` | hub, EA | no | a history window starting after it ends or after the terminal's time: the hub judges the true-UTC window asked, the EA the broker bounds it is sent |
 | `overflow` | hub | no | the consumer has `MT5_HUB_PENDING_BOUND` requests pending, or the EA's outbound queue is full |
 | `ea_gone` | hub | no | the EA left — a close, or its pong overdue — with the request pending |
@@ -125,7 +125,7 @@ Every request is answered once, by a result or an error, and nothing comes after
 | `ea_error` | EA, hub | no | the EA could not perform the call, its MQL5 error the answer's `last_error`; or the spawner failed to open the chart the call needs, or the last relay a hub-answered call reads was refused |
 
 - The deferring kinds carry `MT5_HISTORY_RETRY_SECONDS` as `retry_after_ms` when the hub answers them; a session's `deferring` asks again after that delay until it is answered otherwise or its caller cancels.
-- A command is served now or refused now, never deferred. `not_served` guards a state normal trading does not reach: a strategy's price subscriptions open its publisher before it can trigger an order. A command deliberately issued without that chart is refused unsent at once; opening the chart never replays that command.
+- A command is served now or refused now, never deferred, held or handed to a busy EA. Every order, amend and cancel goes to the login's execution EA whatever the state of its symbol's publisher, whose chart is no prerequisite. `not_served` guards a state normal trading does not reach: the spawner opens the execution chart at its hello, and `/health` waits for it. A command refused is refused unsent at once; the execution EA connecting later never replays it. No order is refused for an earlier order's verdict outstanding, on any symbol.
 - A call's deadline is its row's `Deadline`, a protocol constant of `calls.py` that binds the hub and the session alike, counted from the moment the request is sent:
 
   | Deadline | Constant | Calls |
@@ -194,7 +194,7 @@ A running re-sync owns its months until it ends; months becoming due meanwhile s
 
 ### Streams, charts and relays
 
-- A publisher's ticks, bars and transactions of its own symbol, and the spawner's transactions that name no symbol, reach the consumers subscribed to them; a frame of another symbol is dropped with a warning. A transaction's symbol is its request's for a `TRADE_TRANSACTION_REQUEST`, its own otherwise.
+- A publisher's ticks and bars of its own symbol, and the execution EA's transactions of every symbol and of none, reach the consumers subscribed to them; a publisher's frame of another symbol is dropped with a warning. A transaction from any EA but the serving execution EA is a frame the hub cannot handle.
 - A consumer's frames wait in a queue of at most `MT5_HUB_CONSUMER_QUEUE_BOUND`; the frame that finds it full closes that consumer with code 4008, and the rest are served on. An EA's frames wait in one of at most `MT5_HUB_EA_QUEUE_BOUND`: a request that finds it full is answered `overflow`, any other frame closes the EA with code 4008.
 - The hub pings every connection every 10 s, one ping outstanding at a time. A pong 30 s overdue, or overdue past a later `busy` bound or the end of the EA's current hold, fails the connection, the ping's 30 s counting again from a frame that ends a hold: its requests are answered `ea_gone` at once and the hub drops it within its 10 s close timeout. A peer that stops reading while the hub has frames queued to it holds back the ping and the close frame.
 - **Charts.** A subscription to the ticks or bars of a symbol no publisher serves, a request for a role and symbol no EA serves, and an EA going away while its chart is in use each use that chart. Every use of a chart no EA serves sends the spawner `open_chart`, and the idle sweep sends it again for each such chart still in use; nothing is sent while no spawner is connected, and the spawner's hello requests only the account and execution charts, which are in use while a spawner is connected, so the idle sweep sends their opens again until their EAs say hello. The spawner answers `chart_opened` or `chart_failed`, and the chart's EA saying hello serves it. Reads meanwhile get the existing `no_publisher` deferral, and commands get the existing answer for a chart not yet open. A `chart_failed` is kept, with a warning, as the chart's last failure until the spawner's next answer for it or its EA's hello: while it stands, a read needing that chart is refused `ea_error` carrying the MQL5 failure and a command is refused `not_served`, each use still sending `open_chart`. These refusals end a consumer's deferral loop.
@@ -211,7 +211,7 @@ A running re-sync owns its months until it ends; months becoming due meanwhile s
 
 ### The EA
 
-The EA, `ticks.mq5`, is one program in four roles, the `Role` its chart's template sets, and every frame it sends and reads is binary. A history EA reads its symbol's history itself, in its own thread.
+The EA, `ticks.mq5`, is one program in five roles, the `Role` its chart's template sets, and every frame it sends and reads is binary. A history EA reads its symbol's history itself, in its own thread.
 
 - Its half of the protocol is `Include/hub_wire.mqh`, which the image's build writes from the installed wheel's wire inventory with `python -m mt5connector.server.mql5gen <path>`: the header's constants, the frame, error and call codes, the chart roles, the calls each role serves with their arguments, the history's busy bound, the correlation of a busy for the whole EA, the retry delay, the span margin, the bar series with the table of their timeframes and the timeframe the ticks' floor travels under, and a writer of every struct an EA sends — and a reader of the trade request — each member read by the MQL5 property `mirror.py` names for it, in the inventory's order.
 - A writer reads each property by the overload that answers whether the read succeeded; `AccountInfo*` and `TerminalInfo*` have none, so the error a read of theirs leaves decides. A read that fails writes nothing and the writer reads on, collecting every property that failed, the first `HUB_PROPERTY_FAILURES_MAX` (128) by name, and then fails.
@@ -219,13 +219,13 @@ The EA, `ticks.mq5`, is one program in four roles, the `Role` its chart's templa
 
 What it does inside the terminal:
 
-- **Every EA** discards queued and answering history and account requests at each new hello, since their ids belong to the connection that left. It says hello with its role and symbol, and marks its chart with its role in the chart's comment, `ticks publisher` for a publisher. It reads the hub on its timer, every `PollMilliseconds`, and on every tick, so the vendored library answers the hub's pings and acknowledges a close. While disconnected it reconnects every `ReconnectIntervalSec` on `TimeLocal()`, and a publisher publishes no ticks or bars until the reconnected hub wants them again.
+- **Every EA** discards queued and answering history, account and outcomes requests at each new hello, since their ids belong to the connection that left. It says hello with its role and symbol, and marks its chart with its role in the chart's comment, `ticks publisher` for a publisher. It reads the hub on its timer, every `PollMilliseconds`, and on every tick, so the vendored library answers the hub's pings and acknowledges a close. While disconnected it reconnects every `ReconnectIntervalSec` on `TimeLocal()`, and a publisher publishes no ticks or bars until the reconnected hub wants them again.
 - A newly wanted tick stream records its cursor without a cache read. Its first count runs in the push step after the drain has served every queued read and command; a cold count can synchronize for 45 s, under an EA-wide busy.
-- **Requests** are answered once each, under their correlation id: a result's records in parts as [Calls](#calls) lays them out, each part carrying the `GetLastError()` the call left; or `ea_error` with the error the call met. A publisher drains and serves every request at once before its pushes. The account EA queues requests, serves one request and sends one answer part per timer pass. A history request is answered once the symbol is measured and its reads settle, as below.
+- **Requests** are answered once each, under their correlation id: a result's records in parts as [Calls](#calls) lays them out, each part carrying the `GetLastError()` the call left; or `ea_error` with the error the call met. A publisher drains and serves every request at once before its pushes. The execution EA's drain reads every request in order and sends each `order_send` at once, waiting on no other verdict; it queues `outcomes` reads, as the account EA queues every request, and each serves one request and sends one answer part per timer pass, after the drain. A history request is answered once the symbol is measured and its reads settle, as below.
   - A call its role does not serve, and a `group` filter, are answered `ea_error` with `ERR_FUNCTION_NOT_ALLOWED` (4014); arguments out of the call's layout with `ERR_INVALID_PARAMETER` (4003).
   - A property of a record that cannot be read fails the call: `ea_error` naming the record — the symbol, or the position, order or deal by its ticket — and every property of it that failed, each with its MQL5 error, the first one's error the answer's `last_error`. `symbols_get` fails whole on one symbol whose definition it cannot read.
   - The account EA serves `account_info`, `terminal_info`, `symbols_get` and deal and order history. A publisher serves `positions_get`, `orders_get` and `symbol_margin_rate` when their arguments name its symbol; position and order reads without a symbol use the account EA. A `ticket` names the order or the deal itself; one the history does not hold answers no record, the selection's error its `last_error`.
-  - A publisher serves `symbol_info`, `symbol_info_tick`, `order_send` and `outcomes` of its own symbol; a history EA `ranges`, `copy_rates_range` and `copy_ticks_range` of its own, and nothing else. A `symbol_info` of a symbol `SymbolExist` denies is answered `ea_error` with `ERR_MARKET_UNKNOWN_SYMBOL` (4301).
+  - A publisher serves `symbol_info` and `symbol_info_tick` of its own symbol; the execution EA `order_send` and `outcomes` of every symbol; a history EA `ranges`, `copy_rates_range` and `copy_ticks_range` of its own, and nothing else. A `symbol_info` of a symbol `SymbolExist` denies is answered `ea_error` with `ERR_MARKET_UNKNOWN_SYMBOL` (4301).
 - **History.** A history EA serves its symbol's history in its own thread, and its reads wait; no read of a publisher's waits on a download:
   - The requests run from the EA's timer, oldest first, one at a time, an earlier one's answer sent before the next runs. While it builds rows between calls, the EA sends a 35-second busy for the whole EA — two 10-second renewals and the margin — before the first row after any other frame and again every 10 seconds, from inside the building loops; each one ends the hold before it.
   - Every busy an EA sends is for the whole EA. Immediately before every blocking MT5 call, in every role, the EA sends one with that call's bound, so requests it has not yet read and its keepalive are held as well: 180 seconds for `CopyTicks`, `CopyTicksRange`, `CopyRates`, `iTime`, `iBarShift` and the history selections; 60 seconds for `ChartGetString` and `ChartSymbol`, which wait on the chart's queued commands; 30 seconds for `ChartOpen`, `ChartClose` and `SymbolSelect`; 16 seconds for each history pacing sleep. `Bars`, `SeriesInfoInteger`, `ChartApplyTemplate` and the terminal's local reads do not wait and send none; between calls the hub's ping and the EA's pong prove it alive.
@@ -245,8 +245,8 @@ What it does inside the terminal:
   - A bar opened after the symbol's last quote as the window's reads begin may be forming, its ticks not yet read, and yields no tick; a read of trade ticks alone, `COPY_TICKS_TRADE`, is answered no synthesised tick.
   - `ranges` answers the terminal's `maxbars`, the first real tick's broker time and every floor the EA holds of a series with rows. The hub adds the claimable UTC-day edge and latest re-sync failure.
   - The rows go out in parts, more than one part's worth a part per timer pass.
-- **Commands.** A publisher sends an `order_send`'s `MqlTradeRequest` as it came through `OrderSendAsync` and answers the `MqlTradeResult` at once: retcode 10008 and a `request_id` mean sent, and a request the terminal refuses itself answers with the retcode, comment and error that say why. The venue's verdict is the `REQUEST` transaction carrying that `request_id`, which the publisher publishes and keeps in its outcome log of the last 1,000, connected or not.
-- **Transactions.** A publisher publishes one `trade_transaction` frame per `OnTradeTransaction` call whose symbol is its own, in the order the calls arrive, whatever the magic; the spawner each one that names no symbol, such as a pending order's delete or modify sent without one. Every EA receives the account's whole transaction stream, so the filter publishes each transaction once; a transaction of a symbol no chart publishes, naming one, reaches the hub zero times.
+- **Commands.** The execution EA sends an `order_send`'s `MqlTradeRequest` as it came through `OrderSendAsync` and answers the `MqlTradeResult` at once: retcode 10008 and a `request_id` mean sent, and a request the terminal refuses itself answers with the retcode, comment and error that say why. A terminal not connected to its trade server when the request is read sends nothing and answers `ea_error`. The venue's verdict is the `REQUEST` transaction carrying that `request_id`, which the execution EA publishes and keeps in its symbol's outcome ring of the last 1,000, connected or not. It makes no blocking call: no history selection, deal read or chart read runs on its thread.
+- **Transactions.** The execution EA publishes one `trade_transaction` frame per `OnTradeTransaction` call, in the order the calls arrive, whatever the symbol or magic, those naming no symbol included. Every EA receives the account's whole transaction stream; the execution EA alone publishes it, so each transaction reaches the hub once.
 - **Ticks and bars.** While the hub wants a publisher's ticks it publishes them from its tick database — `COPY_TICKS_INFO`, the ticks that change the bid or the ask — from the moment they are wanted, read at every tick and again on its timer, since the terminal queues no tick event while one is queued or handled; each read's new ticks travel in one `tick` frame. It publishes the bar that closed for each wanted timeframe, found on its timer and its ticks when the forming bar's open moves.
 - **Relays.** Every `RelaySeconds` each EA sends `server_time`, and a publisher also sends its symbol's commission schedule and trading sessions.
 - **Duplicates.** On `duplicate` an EA closes its own chart, which unloads it. The spawner instead keeps its chart and says hello again on each reconnect, since the EA served may be its own terminal's earlier connection, which the hub drops at most 50 s after its last pong while its writes to it drain; still refused `HubPingTimeoutSec` after its first refusal, it closes its chart like any other duplicate.
@@ -400,7 +400,7 @@ The terminal must know the trade server `MT5_SERVER` names before the login can 
 
 #### The EA and the startup script
 
-Each initialization of `ticks`, in its spawner, publisher or history role, logs `trading allowed: terminal=<true|false>, expert=<true|false>` from the terminal's and that EA instance's trading permissions.
+Each initialization of `ticks`, in any role, logs `trading allowed: terminal=<true|false>, expert=<true|false>` from the terminal's and that EA instance's trading permissions.
 
 The wheel carries their source; `python -c "import mt5connector.server, pathlib; print(pathlib.Path(mt5connector.server.__file__).parent / 'mql5')"` prints where it is installed. Each file goes into the terminal's `MQL5\` tree:
 
@@ -432,7 +432,7 @@ On each terminal start `ticks_setup` opens an M1 chart of the symbol it runs on 
 
 #### The chart template
 
-Four templates attach the EA: `ticks_spawner.tpl` with `Role=0`, `ticks.tpl` with `Role=1` for a publisher, `ticks_history.tpl` with `Role=2`, and `ticks_account.tpl` with `Role=3`. An enum input takes its value, which the build reads from `ENUM_CHART_ROLE` in the generated `hub_wire.mqh`. Each goes in `MQL5\Profiles\Templates\` and `Profiles\Templates\`, and must be in the form the terminal saves templates in:
+Five templates attach the EA: `ticks_spawner.tpl` with `Role=0`, `ticks.tpl` with `Role=1` for a publisher, `ticks_history.tpl` with `Role=2`, `ticks_account.tpl` with `Role=3`, and `ticks_execution.tpl` with `Role=4`. An enum input takes its value, which the build reads from `ENUM_CHART_ROLE` in the generated `hub_wire.mqh`. Each goes in `MQL5\Profiles\Templates\` and `Profiles\Templates\`, and must be in the form the terminal saves templates in:
 
 - UTF-16LE with a byte-order mark (`FF FE`), and CRLF line ends;
 - a root `<chart>` section — its symbol and period are ignored, the chart keeps its own;
@@ -458,7 +458,7 @@ HubPingTimeoutSec=50
 
 | EA input | Meaning |
 |---|---|
-| `Role` | the EA's role: `0` the spawner, `1` a publisher, `2` a history EA, `3` the account EA |
+| `Role` | the EA's role: `0` the spawner, `1` a publisher, `2` a history EA, `3` the account EA, `4` the execution EA |
 | `Server` | the hub's URL, `ws://127.0.0.1:<MT5_HUB_PORT>` |
 | `ReconnectIntervalSec` | the fewest seconds between two attempts to reach the hub while the EA is not connected |
 | `RelaySeconds` | the interval between each EA’s server-time frames and a publisher’s commission schedules and trading sessions. It must stay below `MT5_CLOCK_SAMPLE_MAX_AGE_SECONDS`, or the clock never verifies |
@@ -577,7 +577,7 @@ fixed_height=-1
 
 </details>
 
-The image's build writes the four templates from `image/ticks.tpl.in`, filling in the hub's port and `Role`.
+The image's build writes the five templates from `image/ticks.tpl.in`, filling in the hub's port and `Role`.
 
 #### The allowlist
 
@@ -608,7 +608,7 @@ podman build --format=docker --build-arg DEBUG=1 -t mt5-connector-server-debug .
 
 The build also:
 
-- **Compiles the EA** and **writes its four templates**, as [The EA and the startup script](#the-ea-and-the-startup-script) and [The chart template](#the-chart-template) state.
+- **Compiles the EA** and **writes its five templates**, as [The EA and the startup script](#the-ea-and-the-startup-script) and [The chart template](#the-chart-template) state.
 - **Empties the history store** (`Bases`) after the terminal's first start, so a fresh volume mounted on it starts with nothing from the image.
 - **Bakes the terminal's start state** into `/opt/mt5-baked`, owned by root, which every boot restores:
   - `terminal/`, the terminal directory once the EA is installed, with the chart profile `default` emptied in whichever of `Profiles\Charts\` and `MQL5\Profiles\Charts\` exists — the build log names each it empties — its `logs\` and `MQL5\logs\` empty, and without `Bases`;
