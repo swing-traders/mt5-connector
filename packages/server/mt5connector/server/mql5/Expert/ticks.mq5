@@ -2621,7 +2621,8 @@ long SignOf(const long value)
 
 void Push(long &values[], const long value)
 {
-    RenewEveryBusy(GetTickCount64());
+    if (g_buildBusyAt != 0)
+        RenewEveryBusy(GetTickCount64());
     const int n = ArraySize(values);
     ArrayResize(values, n + 1, 64);
     values[n] = value;
