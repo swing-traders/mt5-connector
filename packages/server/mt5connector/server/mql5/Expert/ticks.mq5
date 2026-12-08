@@ -235,7 +235,7 @@ void Send(BinaryWriter &frame)
     {
         Print("ticks: a frame holding a string too long for the protocol is not sent");
     }
-    else if (wss.isConnected())
+    else if (wss != NULL && wss.isConnected())
     {
         // The library waits on every send to a lost connection; the first lost send tells
         // isConnected.
