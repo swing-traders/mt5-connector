@@ -2,19 +2,21 @@
 true UTC, routes or answers every request, and has the spawner open and close the charts in use.
 
 State: the connections that said hello — each consumer's subscriptions, indexed by symbol and
-stream, and each EA's chart role and symbol — and each one's queue of frames not yet sent; the EA
-serving each role and symbol, and the wanted frame last told each publisher; the spawner; the MQL5
-error of the spawner's last failure to open each chart, standing until the spawner answers that
-chart opened or its EA says hello; when each chart was last in use, and when the spawner was last
-told to close each chart whose close is pending, which outlives the chart's EA; the closes the
-re-sync owns; the UTC open of the last bar fanned out of each series; the latest commission schedule
-and trading sessions relayed for each symbol; the floors learned from ranges answers; the pending
-requests and clock gate; with order timing on, the burst test's timing records of the orders in
-flight. The history re-sync record alone is persisted on the history volume.
+stream, and each EA's chart role and symbol and the hold its EA-wide busy announced — and
+each one's queue of frames not yet sent; the EA serving each role and symbol, and the wanted frame
+last told each publisher; the spawner; the MQL5 error of the spawner's last failure to open each
+chart, standing until the spawner answers that chart opened or its EA says hello; when each chart
+was last in use, and when the spawner was last told to close each chart whose close is pending,
+which outlives the chart's EA; the closes the re-sync owns; the UTC open of the last bar fanned out
+of each series; the latest commission schedule and trading sessions relayed for each symbol; the
+floors learned from ranges answers; the pending requests and clock gate; with order timing on, the
+burst test's timing records of the orders in flight. The history re-sync record alone is persisted
+on the history volume.
 Nothing is replayed to a consumer that reconnects."""
 
 import asyncio
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -61,7 +63,6 @@ from mt5connector.server.wire.push_wire import (
     HEALTH_PATH,
     PING_INTERVAL_S,
     PING_TIMEOUT_INTERVALS,
-    PUBLISHER_PONG_TIMEOUT_S,
     ChartRole,
     ChartState,
     Stream,
@@ -114,10 +115,22 @@ class _OrderTiming:
 
 
 @dataclass
+class _Hold:
+    """An EA-wide busy's hold: when its busy arrived, when it ends unless the EA is heard from
+    first, and the future its ending or replacement completes, which wakes the keepalive to read
+    the EA's hold again."""
+
+    since: float
+    until: float
+    ended: asyncio.Future
+
+
+@dataclass
 class _Ea:
     chart_role: ChartRole
     symbol: str
     outbound: _Outbound
+    hold: _Hold | None = None
 
     @property
     def key(self) -> tuple[ChartRole, str | None]:
@@ -417,6 +430,7 @@ class Hub:
         spawner = ea.chart_role is ChartRole.SPAWNER
         if isinstance(frame, binary.TradeTransaction) and self._settings.order_timing:
             self._transaction_received(ws, ea, frame, serving)
+        self._end_hold(ws, ea)
         if isinstance(frame, binary.EaHello):
             raise ValueError(f"a second hello from the {ea.chart_role} EA for {ea.symbol}")
         elif not serving:
@@ -759,6 +773,11 @@ class Hub:
                 )
             count, body = calls.encode_arguments(row, broker_arguments(row, arguments, self._clock))
             self._to_ea(ea, binary.Request(pending.hub_id, row.call, count, body))
+            hold = self._eas[ea].hold
+            now = time.monotonic()
+            if hold is not None and hold.until > now:
+                left_s = math.ceil(hold.until - now - calls.BUSY_MARGIN_S)
+                self._hold(pending, hold.until, max(left_s, 0))
         elif ea is not None:
             message = f"{self._settings.ea_queue_bound} frames queued for the EA"
             self._error(ws, client_id, 0, ErrorKind.OVERFLOW, message)
@@ -864,18 +883,60 @@ class Hub:
 
     def _busy(self, ws, ea: _Ea, busy: binary.Busy) -> None:
         """Moves a request's deadline and its EA's keepalive tolerance to the busy's bound, and
-        tells the consumer that asked."""
-        pending = self._requests.get(ws, busy.request_id)
-        if pending is None:
-            logger.warning(
-                "dropping a busy for request %d from the %s EA for %s: none is pending",
-                busy.request_id,
-                ea.chart_role,
-                ea.symbol,
+        tells the consumer that asked; an EA-wide busy holds every request pending on the EA, and
+        any sent to it, until its next frame or the bound with the margin passes."""
+        if busy.request_id == calls.EA_BUSY_ID:
+            now = time.monotonic()
+            ea.hold = _Hold(
+                now,
+                now + busy.bound_s + calls.BUSY_MARGIN_S,
+                asyncio.get_running_loop().create_future(),
             )
+            logger.info(
+                "the %s EA for %s is busy for up to %d s", ea.chart_role, ea.symbol, busy.bound_s
+            )
+            for pending in self._requests.of_ea(ws):
+                self._hold(pending, ea.hold.until, busy.bound_s)
         else:
-            self._requests.busy(pending, busy.bound_s)
-            self._to_consumer(pending.consumer, binary.Busy(pending.client_id, busy.bound_s))
+            pending = self._requests.get(ws, busy.request_id)
+            if pending is None:
+                logger.warning(
+                    "dropping a busy for request %d from the %s EA for %s: none is pending",
+                    busy.request_id,
+                    ea.chart_role,
+                    ea.symbol,
+                )
+            else:
+                self._requests.busy(pending, busy.bound_s)
+                self._to_consumer(pending.consumer, binary.Busy(pending.client_id, busy.bound_s))
+
+    def _end_hold(self, ws, ea: _Ea) -> None:
+        """Ends the EA's hold, if any: each request still pending on it waits its call's deadline
+        from now. An EA sends nothing and answers no ping while inside an MT5 call, so any frame or
+        pong from it shows the call returned."""
+        if ea.hold is not None:
+            ea.hold.ended.set_result(None)
+            ea.hold = None
+            for pending in self._requests.of_ea(ws):
+                self._requests.release(pending)
+
+    def _ponged(self, ws, pong: asyncio.Future, pinged: float) -> None:
+        """Ends the hold of an EA whose pong arrived after the hold's busy; the pong's callback can
+        run after a busy that followed it, so its arrival is reckoned from the ping and its
+        latency."""
+        ea = self._eas.get(ws)
+        if (
+            ea is not None
+            and ea.hold is not None
+            and not pong.cancelled()
+            and pong.exception() is None
+            and pinged + pong.result() > ea.hold.since
+        ):
+            self._end_hold(ws, ea)
+
+    def _hold(self, pending: Pending, until: float, bound_s: int) -> None:
+        self._requests.hold(pending, until)
+        self._to_consumer(pending.consumer, binary.Busy(pending.client_id, bound_s))
 
     def _expired(self, pending: Pending) -> None:
         if pending.first_download:
@@ -1079,25 +1140,38 @@ class Hub:
 
     async def _keepalive(self, ws) -> None:
         """Pings the connection every interval, one ping outstanding, and fails it once a pong is
-        overdue: past the ping timeout, or for an EA past its latest busy's bound when later."""
+        overdue: past the ping timeout, or for an EA past its latest busy's bound or the end of its
+        current hold when later. A hold's ending or replacement is read at once; a hold that ends
+        on the EA's frame restarts the ping timeout from that frame."""
         while True:
             await asyncio.sleep(PING_INTERVAL_S)
+            pinged = time.monotonic()
             try:
                 pong = await ws.ping()
             except ConnectionClosed:
                 return
-            sent = time.monotonic()
+            pong.add_done_callback(functools.partial(self._ponged, ws, pinged=pinged))
+            heard = time.monotonic()
             while not pong.done():
-                deadline = sent + PING_INTERVAL_S * PING_TIMEOUT_INTERVALS
+                deadline = heard + PING_INTERVAL_S * PING_TIMEOUT_INTERVALS
                 ea = self._eas.get(ws)
-                if ea is not None and ea.chart_role is ChartRole.PUBLISHER:
-                    deadline = max(deadline, sent + PUBLISHER_PONG_TIMEOUT_S)
+                hold = None
+                if ea is not None:
+                    hold = ea.hold
+                waits = {pong}
+                if hold is not None:
+                    deadline = max(deadline, hold.until)
+                    waits.add(hold.ended)
                 busy_until = self._requests.busy_until(ws)
                 if busy_until is not None:
                     deadline = max(deadline, busy_until)
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
-                    await asyncio.wait({pong}, timeout=remaining)
+                    await asyncio.wait(
+                        waits, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if hold is not None and hold.ended.done() and ea.hold is None:
+                        heard = time.monotonic()
                 else:
                     logger.warning("closing connection %s: its pong is overdue", ws.remote_address)
                     self._drop(ws)

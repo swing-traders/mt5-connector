@@ -13,8 +13,6 @@ from .history_wire import Series
 PING_INTERVAL_S = 10
 PING_TIMEOUT_INTERVALS = 3
 CLOSE_TIMEOUT_S = 10
-# A cold publisher's cursor read may synchronize for 45 s before it can answer a pong.
-PUBLISHER_PONG_TIMEOUT_S = 60
 
 # The hub's liveness route.
 HEALTH_PATH = "/health"

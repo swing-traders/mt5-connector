@@ -186,6 +186,8 @@ class Peer:
         self.stuck = stuck
         # Its pings are never answered.
         self.deaf = deaf
+        # Each ping not yet answered, with when it was sent.
+        self.pings = []
         self.remote_address = ("127.0.0.1", 0)
         # Set while the handler waits on an empty queue: every frame put so far is handled.
         self.waiting = asyncio.Event()
@@ -224,7 +226,15 @@ class Peer:
         pong = asyncio.get_running_loop().create_future()
         if not self.deaf:
             pong.set_result(0.0)
+        else:
+            self.pings.append((pong, time.monotonic()))
         return pong
+
+    def pong(self) -> None:
+        """Answers every ping not yet answered, each with its latency, as websockets reports it."""
+        for pong, sent in self.pings:
+            pong.set_result(time.monotonic() - sent)
+        self.pings = []
 
     async def close(self, code=1000, reason=""):
         self.closed = (code, reason)

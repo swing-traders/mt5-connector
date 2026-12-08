@@ -19,8 +19,9 @@ from mt5connector.wire.push_wire import PING_INTERVAL_S, PING_TIMEOUT_INTERVALS
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 
+# The EA-wide busies the history EA sends before a series call and before a polling or pacing
+# sleep.
 CALL_BUSY_S = 180
-QUEUE_BUSY_S = 15
 WAIT_BUSY_S = 16
 PAUSE_S = 120
 
@@ -98,10 +99,9 @@ async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, thr
     stopped = False
     try:
         busy = await observed.received.first(
-            lambda frame: isinstance(frame, binary.Busy) and frame.bound_s > QUEUE_BUSY_S,
+            lambda frame: isinstance(frame, binary.Busy) and frame.bound_s == CALL_BUSY_S,
             calls.HISTORY_BUSY_S,
         )
-        assert busy.bound_s == CALL_BUSY_S
         assert not pending.done(), "the fresh call returned before the pause could exercise it"
         busy_at = observed.received.when(lambda frame: frame is busy)
         await throwaway.run(
