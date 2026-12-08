@@ -154,6 +154,29 @@ class FakeEa:
     ws: object
     chart_role: ChartRole
     symbol: str
+    # Frames `received` passes over, once `ignore` has started draining the connection.
+    ignored: frozenset = frozenset()
+    _kept: asyncio.Queue | None = None
+    _pump: asyncio.Task | None = None
+
+    def ignore(self, frames: frozenset) -> None:
+        """Passes over `frames` from now on, reading every frame as it arrives so that frames
+        repeated while the test reads nothing never hold back the hub's sends."""
+        self.ignored = frames
+        self._kept = asyncio.Queue()
+
+        async def pump():
+            try:
+                async for raw in self.ws:
+                    frame = decode_to_ea(raw)
+                    if frame not in self.ignored:
+                        self._kept.put_nowait(frame)
+            except websockets.ConnectionClosed as closed:
+                self._kept.put_nowait(closed)
+            else:
+                self._kept.put_nowait(websockets.ConnectionClosedOK(None, None))
+
+        self._pump = asyncio.create_task(pump())
 
     @classmethod
     async def connect(cls, port: int, chart_role: ChartRole, symbol: str) -> "FakeEa":
@@ -165,7 +188,14 @@ class FakeEa:
         await self.ws.send(encode_ea(sent))
 
     async def received(self, timeout=1.0):
-        return decode_to_ea(await asyncio.wait_for(self.ws.recv(), timeout=timeout))
+        if self._kept is None:
+            return decode_to_ea(await asyncio.wait_for(self.ws.recv(), timeout=timeout))
+        else:
+            frame = await asyncio.wait_for(self._kept.get(), timeout=timeout)
+            if isinstance(frame, websockets.ConnectionClosed):
+                self._kept.put_nowait(frame)
+                raise frame
+            return frame
 
     async def request(self, timeout=1.0) -> binary.Request:
         """The next request the hub sends, skipping its wanted frames."""

@@ -27,6 +27,8 @@ async def test_spawner_hello_requests_execution_beside_account_without_an_order(
 async def test_health_waits_for_execution_hello_and_names_it_again_on_disconnect():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
+        # No idle sweep runs here: the one open after the disconnect is the EA's re-request.
+        spawner.ignored = frozenset()
         account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
         execution = None
         try:

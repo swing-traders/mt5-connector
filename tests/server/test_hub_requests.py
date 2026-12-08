@@ -18,7 +18,6 @@ from hub_doubles import (
     Consumer,
     Peer,
     eventually,
-    health,
     health_of,
     run_hub,
     sample,
@@ -293,7 +292,7 @@ async def test_an_ea_answering_not_served_is_refused_as_a_broken_frame():
     server.close()
 
 
-async def test_a_request_no_ea_of_its_role_serves_is_deferred_at_once_and_its_chart_asked_once():
+async def test_a_request_no_ea_serves_is_deferred_at_once_and_its_chart_asked_each_time():
     hub, server, port = await run_hub()
     loop = asyncio.get_running_loop()
     async with verified(port) as spawner:
@@ -305,15 +304,16 @@ async def test_a_request_no_ea_of_its_role_serves_is_deferred_at_once_and_its_ch
         answered_in = loop.time() - started
         await consumer.ask(2, Call.SYMBOL_INFO_TICK, symbol="XAUUSD")
         second = await consumer.received()
-        opened = await spawner.received()
+        opened = [await spawner.received(), await spawner.received()]
 
         assert answered_in < 0.010
         assert [(first.request_id, error_of(first)), (second.request_id, error_of(second))] == [
             (1, deferred(ErrorKind.NO_PUBLISHER)),
             (2, deferred(ErrorKind.NO_PUBLISHER)),
         ]
-        assert opened == binary.OpenChart(ChartRole.PUBLISHER, "XAUUSD")
-        await nothing(spawner.ws)
+        assert opened == [binary.OpenChart(ChartRole.PUBLISHER, "XAUUSD")] * 2
+        with pytest.raises(TimeoutError):
+            await spawner.received(timeout=0.3)
         await consumer.close()
         await spawner.close()
     server.close()
@@ -343,7 +343,7 @@ async def test_a_history_read_with_no_history_ea_asks_the_spawner_for_its_histor
     ],
     ids=["publisher", "history"],
 )
-async def test_a_chart_open_with_no_reply_defers_reads_and_reopens_on_the_next_use(
+async def test_an_unanswered_chart_open_defers_reads_and_is_sent_again_on_the_next_use(
     role, call, arguments
 ):
     hub, server, port = await run_hub()
@@ -354,11 +354,6 @@ async def test_a_chart_open_with_no_reply_defers_reads_and_reopens_on_the_next_u
             await consumer.ask(1, call, symbol="EURUSD", **arguments)
             assert error_of(await consumer.received()) == deferred(ErrorKind.NO_PUBLISHER)
             assert await spawner.received() == binary.OpenChart(role, "EURUSD")
-
-            await spawner.send(binary.ChartFailed(role, "EURUSD", 4102))
-            status = binary.ChartStatus(1, 100, 0)
-            await spawner.send(status)
-            await eventually(lambda: health(port)[1]["result"]["chart_count"] == status.count)
 
             await consumer.ask(2, call, symbol="EURUSD", **arguments)
             reply = await consumer.received()
