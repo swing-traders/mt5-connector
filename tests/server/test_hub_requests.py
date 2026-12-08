@@ -664,7 +664,7 @@ async def test_an_ea_wide_busy_holds_a_read_pending_on_its_ea_past_its_deadline(
 async def test_a_read_sent_to_an_ea_under_its_ea_wide_busy_is_held_past_its_deadline(
     caplog, monkeypatch
 ):
-    caplog.set_level(logging.INFO, logger="mt5connector.server.ws_server")
+    caplog.set_level(logging.DEBUG, logger="mt5connector.server.ws_server")
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
     hub, server, port = await run_hub()
@@ -686,7 +686,7 @@ async def test_a_read_sent_to_an_ea_under_its_ea_wide_busy_is_held_past_its_dead
 
         assert (answered.request_id, answered.error, answered.last) == (5, None, True)
         assert "the publisher EA for EURUSD is busy for up to 1 s" in [
-            record.getMessage() for record in caplog.records if record.levelno == logging.INFO
+            record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG
         ]
         await consumer.close()
         await eurusd.close()

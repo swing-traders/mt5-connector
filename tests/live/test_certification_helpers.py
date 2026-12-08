@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.error import URLError
 
+import conftest as live_fixtures
 import pytest
 import test_ea_scheduling as scheduling
 import test_first_tick as first_tick
@@ -52,6 +54,66 @@ def probe_control(monkeypatch, tmp_path):
     }.items():
         monkeypatch.setenv(key, value)
     return Throwaway()
+
+
+@pytest.mark.parametrize("log_failure", [None, "read-error", "timeout"])
+@pytest.mark.parametrize("flat_failure", [False, True])
+def test_session_teardown_confirms_flat_before_saving_logs(
+    monkeypatch, tmp_path, log_failure, flat_failure
+):
+    monkeypatch.setenv("MT5_IMAGE_TEST", "test-image")
+    monkeypatch.setenv("MT5_FUNCTIONAL_ENV_FILE", "unused-settings")
+    monkeypatch.setattr(live_fixtures, "load", lambda path: {"MT5_SERVER": "test-server"})
+    monkeypatch.setattr(live_fixtures, "write", lambda path, values: path.touch())
+    runtime = MagicMock()
+    runtime.boot.return_value = 9000
+    runtime.command.return_value = "probe rows\n"
+    runtime.redact.side_effect = lambda text: text
+    monkeypatch.setattr(live_fixtures, "Redactor", lambda values: runtime.redact)
+    monkeypatch.setattr(live_fixtures, "Runtime", lambda redactor: runtime)
+    monkeypatch.setattr(live_fixtures, "Throwaway", lambda: SimpleNamespace(probe_file="/probe"))
+    events = []
+
+    async def flat(owner, port):
+        assert owner is runtime and port == 9000
+        events.append("flat")
+        if flat_failure:
+            raise RuntimeError("account is not flat")
+
+    monkeypatch.setattr(live_fixtures, "confirm_flat", flat)
+    log_errors = {
+        "read-error": OSError("log read failed"),
+        "timeout": subprocess.TimeoutExpired("podman logs", 60),
+    }
+    log_bytes = b"terminal line\nhub line\n" * 1024
+
+    def save_logs(arguments, *, stdout, stderr, check):
+        assert events == ["flat"]
+        assert arguments == ["podman", "logs", runtime.boot.call_args.args[1]]
+        assert stderr is subprocess.STDOUT and check
+        stdout.buffer.write(log_bytes)
+        events.append("logs")
+        if log_failure is not None:
+            raise log_errors[log_failure]
+
+    monkeypatch.setattr(live_fixtures.subprocess, "run", save_logs)
+    factory = SimpleNamespace(mktemp=lambda name: tmp_path)
+    terminal = live_fixtures.spawner_terminal.__wrapped__(factory)
+    next(terminal)
+    if log_failure is not None:
+        with pytest.raises(type(log_errors[log_failure])):
+            next(terminal)
+    elif flat_failure:
+        with pytest.raises(RuntimeError, match="account is not flat"):
+            next(terminal)
+    else:
+        with pytest.raises(StopIteration):
+            next(terminal)
+    assert events == ["flat", "logs"]
+    assert (tmp_path / "terminal-hub.log").read_bytes() == log_bytes
+    assert (tmp_path / "probe.tsv").read_text() == "probe rows\n"
+    assert not (tmp_path / "private.env").exists()
+    runtime.cleanup.assert_called_once_with()
 
 
 async def test_the_terminal_host_pid_is_its_one_terminal64_process(probe_control, monkeypatch):

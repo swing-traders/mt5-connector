@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -131,8 +132,16 @@ def spawner_terminal(tmp_path_factory):
                         if probe:
                             (directory / "probe.tsv").write_text(probe)
                 finally:
-                    (directory / "terminal-hub.log").write_text(runtime.logs(name))
-                    asyncio.run(confirm_flat(runtime, port))
+                    try:
+                        asyncio.run(confirm_flat(runtime, port))
+                    finally:
+                        with (directory / "terminal-hub.log").open("w") as output:
+                            subprocess.run(
+                                ["podman", "logs", name],
+                                stdout=output,
+                                stderr=subprocess.STDOUT,
+                                check=True,
+                            )
         finally:
             try:
                 runtime.cleanup()
