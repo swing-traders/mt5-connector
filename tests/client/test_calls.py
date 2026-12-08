@@ -28,8 +28,8 @@ ACCOUNT_CALLS = {
 HISTORY_CALLS = {Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE, Call.RANGES}
 # A position's deals, which the history EA answers at once.
 HISTORY_DEALS_CALLS = {Call.HISTORY_DEALS_RECOVER}
-PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK, Call.OUTCOMES}
-EXECUTION_CALLS = {Call.ORDER_SEND}
+PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK}
+EXECUTION_CALLS = {Call.ORDER_SEND, Call.OUTCOMES}
 HUB_CALLS = {Call.COMMISSION_SCHEDULE, Call.TRADING_SESSIONS}
 
 
@@ -434,7 +434,7 @@ def test_struct_rows_in_parts_join_in_order():
 def outcome(
     request_id: int, retcode=mirror.TRADE_RETCODE_INVALID_EXPIRATION
 ) -> binary.TradeTransaction:
-    """A REQUEST transaction as a publisher's outcome log holds it."""
+    """A REQUEST transaction as the execution EA's outcome ring holds it."""
     return binary.TradeTransaction(
         zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
         zeroed(

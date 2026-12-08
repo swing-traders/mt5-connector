@@ -1,0 +1,370 @@
+"""The hub's order path: every order to the login's execution EA or refused not_served at once and
+never sent later, no publisher a prerequisite or a delay, and every order event from the execution
+EA alone."""
+
+import asyncio
+import logging
+
+import pytest
+from ea_wire import FakeEa, answer, arguments_of, decode_to_ea, zeroed
+from hub_doubles import (
+    MAX_AGE_S,
+    Consumer,
+    Peer,
+    eventually,
+    health,
+    run_hub,
+    sample,
+    settings,
+    settle,
+    verified,
+    verified_by,
+)
+from mirror_samples import CLOCK
+
+from mt5connector.server import ws_server
+from mt5connector.server.wire import binary, calls, mirror
+from mt5connector.server.wire.binary import ErrorKind
+from mt5connector.server.wire.history_wire import Series
+from mt5connector.server.wire.push_wire import (
+    ChartRole,
+    Stream,
+    Subscription,
+    TransactionType,
+)
+
+Call = calls.Call
+ACCOUNT_OPEN = binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
+EXECUTION_OPEN = binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
+SENT = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=41)
+
+
+def order(symbol="EURUSD"):
+    return calls.trade_request({"action": 1, "symbol": symbol, "volume": 0.01, "type": 0})
+
+
+def transaction(symbol="EURUSD", kind=TransactionType.DEAL_ADD, request_symbol=""):
+    return binary.TradeTransaction(
+        zeroed(binary.TRADE_TRANSACTION, deal=7001, order=9001, symbol=symbol, type=int(kind)),
+        zeroed(binary.TRADE_REQUEST, symbol=request_symbol),
+        zeroed(binary.TRADE_RESULT, request_id=41),
+    )
+
+
+def execution_served(port: int) -> bool:
+    return health(port)[1]["result"]["execution"]
+
+
+async def nothing(ea: FakeEa, timeout=0.3):
+    with pytest.raises(asyncio.TimeoutError):
+        await ea.received(timeout=timeout)
+
+
+def refused_now(reply: binary.Answer, request_id: int) -> None:
+    assert (reply.request_id, reply.last, reply.count) == (request_id, True, 0)
+    assert reply.error.kind is ErrorKind.NOT_SERVED
+    assert reply.error.retry_after_ms is None
+
+
+# ── Refused now, never sent later ─────────────────────────────────────────────
+
+
+async def test_an_order_with_no_execution_ea_is_refused_at_once_and_never_sent_once_it_connects():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        spawner.ignored = frozenset({ACCOUNT_OPEN})
+        consumer = await Consumer.connect(port)
+
+        await consumer.ask(1, Call.ORDER_SEND, request=order())
+        reply = await consumer.received(timeout=0.2)
+        requested = await spawner.received()
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        await eventually(lambda: execution_served(port))
+
+        refused_now(reply, 1)
+        assert reply.error.message == "no execution EA is connected; chart requested"
+        assert requested == EXECUTION_OPEN
+        await nothing(execution)
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_an_order_under_an_unverified_clock_is_refused_and_never_sent_once_it_verifies():
+    hub, server, port = await run_hub()
+    spawner = await FakeEa.connect(port, ChartRole.SPAWNER, "EURUSD")
+    spawner.ignore(frozenset({ACCOUNT_OPEN, EXECUTION_OPEN}))
+    execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+    consumer = await Consumer.connect(port)
+
+    await consumer.ask(1, Call.ORDER_SEND, request=order())
+    reply = await consumer.received()
+    async with verified_by(spawner):
+        await nothing(execution)
+
+    refused_now(reply, 1)
+    assert reply.error.message == "the broker clock is not verified"
+    await consumer.close()
+    await execution.close()
+    await spawner.close()
+    server.close()
+
+
+async def test_an_order_under_an_unverified_clock_with_no_execution_ea_requests_its_chart():
+    hub, server, port = await run_hub()
+    spawner = await FakeEa.connect(port, ChartRole.SPAWNER, "EURUSD")
+    assert await spawner.received() == ACCOUNT_OPEN
+    assert await spawner.received() == EXECUTION_OPEN
+    consumer = await Consumer.connect(port)
+
+    await consumer.ask(1, Call.ORDER_SEND, request=order())
+    reply = await consumer.received()
+    requested = await spawner.received()
+
+    refused_now(reply, 1)
+    assert reply.error.message == "the broker clock is not verified"
+    assert requested == EXECUTION_OPEN
+    await consumer.close()
+    await spawner.close()
+    server.close()
+
+
+async def test_an_order_while_the_execution_chart_failed_is_refused_at_once_and_never_sent_later(
+    caplog,
+):
+    caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        consumer = await Consumer.connect(port)
+        await spawner.send(binary.ChartFailed(ChartRole.EXECUTION, "EURUSD", 4301))
+        await eventually(
+            lambda: any("cannot open the execution chart" in m for m in caplog.messages)
+        )
+
+        await consumer.ask(1, Call.ORDER_SEND, request=order())
+        reply = await consumer.received()
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        await eventually(lambda: execution_served(port))
+
+        refused_now(reply, 1)
+        assert reply.last_error == 4301
+        assert reply.error.message == "the execution chart failed to open: MQL5 error 4301"
+        await nothing(execution)
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_an_order_after_the_execution_eas_keepalive_expired_is_refused_and_never_sent_later(
+    monkeypatch,
+):
+    monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
+    hub = ws_server.Hub(CLOCK, settings())
+    spawner, account, execution, consumer = Peer(), Peer(), Peer(deaf=True), Peer()
+    peers = [spawner, account, execution, consumer]
+    tasks = [asyncio.create_task(hub.handler(peer)) for peer in peers]
+    spawner.put_ea(binary.EaHello(ChartRole.SPAWNER, "EURUSD"))
+    account.put_ea(binary.EaHello(ChartRole.ACCOUNT, "EURUSD"))
+    execution.put_ea(binary.EaHello(ChartRole.EXECUTION, "EURUSD"))
+    consumer.put_frame(binary.AdapterHello())
+    for _ in range(8):
+        spawner.put_ea(sample("EURUSD"))
+        await asyncio.sleep(MAX_AGE_S / 4)
+    while execution.closed is None:
+        spawner.put_ea(sample("EURUSD"))
+        await asyncio.sleep(0.005)
+    await settle()
+    opens_before = len(spawner.sent)
+
+    count, body = calls.encode_arguments(calls.CALLS[Call.ORDER_SEND], {"request": order()})
+    consumer.put_frame(binary.Request(1, Call.ORDER_SEND, count, body))
+    await settle()
+    reply = binary.decode(consumer.sent[-1], binary.Sender.HUB)
+    returned = Peer()
+    tasks.append(asyncio.create_task(hub.handler(returned)))
+    returned.put_ea(binary.EaHello(ChartRole.EXECUTION, "EURUSD"))
+    await settle()
+
+    assert execution.closed[1] == "keepalive ping timeout"
+    refused_now(reply, 1)
+    assert [decode_to_ea(raw) for raw in spawner.sent[opens_before:]] == [EXECUTION_OPEN]
+    assert [raw for raw in returned.sent if raw[1] == binary.FrameKind.REQUEST] == []
+    for peer in [*peers, returned]:
+        await peer.close()
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+
+
+# ── No publisher needed, none a delay ─────────────────────────────────────────
+
+
+async def test_an_order_for_a_symbol_with_no_publisher_reaches_the_execution_ea_at_once():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        spawner.ignored = frozenset({ACCOUNT_OPEN, EXECUTION_OPEN})
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+
+        await consumer.ask(1, Call.ORDER_SEND, request=order("EURUSD"))
+        request = await execution.request()
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, SENT))
+        reply = await consumer.received()
+
+        assert arguments_of(request) == (Call.ORDER_SEND, {"request": order("EURUSD")})
+        assert (reply.request_id, reply.error) == (1, None)
+        assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == SENT
+        await nothing(spawner)
+        await nothing(execution)
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_an_order_passes_its_symbols_publisher_blocked_in_a_cold_count():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        eurusd = await FakeEa.connect(port, ChartRole.PUBLISHER, "EURUSD")
+        assert isinstance(await eurusd.received(), binary.Wanted)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        consumer = await Consumer.connect(port)
+        await consumer.subscribed(1, Subscription(Stream.TICKS, "EURUSD"))
+        assert await eurusd.received() == binary.Wanted("EURUSD", True, ())
+        await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 180))
+        await consumer.ask(2, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+        held = await consumer.received()
+        assert isinstance(held, binary.Busy) and held.request_id == 2
+        assert arguments_of(await eurusd.request())[0] is Call.SYMBOL_INFO_TICK
+
+        await consumer.ask(3, Call.ORDER_SEND, request=order("EURUSD"))
+        request = await execution.request()
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, SENT))
+        reply = await consumer.received()
+
+        assert (reply.request_id, reply.error) == (3, None)
+        await nothing(eurusd)
+        await consumer.close()
+        await execution.close()
+        await eurusd.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_a_nodes_order_is_not_delayed_by_another_node_adding_a_timeframe_on_its_symbol():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        eurusd = await FakeEa.connect(port, ChartRole.PUBLISHER, "EURUSD")
+        assert isinstance(await eurusd.received(), binary.Wanted)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        node_a = await Consumer.connect(port)
+        node_b = await Consumer.connect(port)
+
+        await node_a.subscribed(1, Subscription(Stream.BARS, "EURUSD", Series.H4))
+        told = await eurusd.received()
+        # The publisher blocks in the new timeframe's first bar read and sends nothing more.
+        await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 180))
+        await node_b.ask(1, Call.ORDER_SEND, request=order("EURUSD"))
+        request = await execution.request()
+        await execution.send(answer(request.request_id, Call.ORDER_SEND, SENT))
+        reply = await node_b.received()
+
+        assert told == binary.Wanted("EURUSD", False, (mirror.TIMEFRAME_H4,))
+        assert (reply.request_id, reply.error) == (1, None)
+        await nothing(eurusd)
+        await node_a.close()
+        await node_b.close()
+        await execution.close()
+        await eurusd.close()
+        await spawner.close()
+    server.close()
+
+
+# ── Order events ──────────────────────────────────────────────────────────────
+
+
+async def test_the_execution_eas_transactions_of_every_symbol_and_of_none_reach_subscribers():
+    hub, server, port = await run_hub()
+    execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+    consumer = await Consumer.connect(port)
+    await consumer.subscribed(1, Subscription(Stream.TRADE_TRANSACTIONS))
+    sent = [
+        transaction("GBPUSD"),
+        transaction("", TransactionType.REQUEST, request_symbol="XAUUSD"),
+        transaction(""),
+    ]
+
+    for frame in sent:
+        await execution.send(frame)
+
+    assert [await consumer.received() for _ in sent] == sent
+    await consumer.close()
+    await execution.close()
+    server.close()
+
+
+@pytest.mark.parametrize("chart_role", [ChartRole.PUBLISHER, ChartRole.SPAWNER])
+async def test_a_transaction_from_any_ea_but_the_execution_ea_is_refused(chart_role):
+    hub, server, port = await run_hub()
+    ea = await FakeEa.connect(port, chart_role, "EURUSD")
+    ea.ignore(frozenset({ACCOUNT_OPEN, EXECUTION_OPEN, binary.Wanted("EURUSD", False, ())}))
+    consumer = await Consumer.connect(port)
+    await consumer.subscribed(1, Subscription(Stream.TRADE_TRANSACTIONS))
+
+    await ea.send(transaction("EURUSD"))
+
+    refusal = await ea.received()
+    assert refusal == binary.Refusal(f"a TradeTransaction frame from a {chart_role} EA")
+    await asyncio.wait_for(ea.ws.wait_closed(), 1)
+    with pytest.raises(asyncio.TimeoutError):
+        await consumer.received(timeout=0.3)
+    await consumer.close()
+    server.close()
+
+
+# ── Outcome recovery ──────────────────────────────────────────────────────────
+
+
+async def test_outcomes_are_asked_of_the_execution_ea_whatever_the_symbols_publisher():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        eurusd = await FakeEa.connect(port, ChartRole.PUBLISHER, "EURUSD")
+        assert isinstance(await eurusd.received(), binary.Wanted)
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        held = transaction("", TransactionType.REQUEST, request_symbol="EURUSD")
+
+        await consumer.ask(3, Call.OUTCOMES, symbol="EURUSD", request_ids=(41, 42))
+        request = await execution.request()
+        await execution.send(answer(request.request_id, Call.OUTCOMES, [held]))
+        reply = await consumer.received()
+
+        assert arguments_of(request) == (
+            Call.OUTCOMES,
+            {"symbol": "EURUSD", "request_ids": (41, 42)},
+        )
+        assert calls.read_hub_result(calls.CALLS[Call.OUTCOMES], reply) == [held]
+        await nothing(eurusd)
+        await consumer.close()
+        await execution.close()
+        await eurusd.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_outcomes_asked_while_no_execution_ea_is_connected_are_deferred_and_its_chart_asked():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        spawner.ignored = frozenset({ACCOUNT_OPEN})
+        consumer = await Consumer.connect(port)
+
+        await consumer.ask(3, Call.OUTCOMES, symbol="EURUSD", request_ids=(41,))
+        reply = await consumer.received()
+        requested = await spawner.received()
+
+        assert (reply.error.kind, reply.error.retry_after_ms) == (ErrorKind.NO_PUBLISHER, 5_000)
+        assert reply.error.message == "no execution EA is connected; chart requested"
+        assert requested == EXECUTION_OPEN
+        await consumer.close()
+        await spawner.close()
+    server.close()

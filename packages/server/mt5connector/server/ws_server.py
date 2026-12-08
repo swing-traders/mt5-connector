@@ -428,6 +428,7 @@ class Hub:
         serving = self._served.get(ea.key) is ws
         publisher = ea.chart_role is ChartRole.PUBLISHER
         spawner = ea.chart_role is ChartRole.SPAWNER
+        execution = ea.chart_role is ChartRole.EXECUTION
         if isinstance(frame, binary.TradeTransaction) and self._settings.order_timing:
             self._transaction_received(ws, ea, frame, serving)
         self._end_hold(ws, ea)
@@ -441,7 +442,7 @@ class Hub:
             self._busy(ws, ea, frame)
         elif isinstance(frame, binary.Ticks | binary.RatesBar) and publisher:
             self._publish(ea, frame)
-        elif isinstance(frame, binary.TradeTransaction) and (publisher or spawner):
+        elif isinstance(frame, binary.TradeTransaction) and execution:
             self._publish(ea, frame)
         elif isinstance(frame, binary.ServerTime):
             self._server_time(ea, frame)
@@ -501,10 +502,10 @@ class Hub:
         self, ea: _Ea, frame: binary.Ticks | binary.RatesBar | binary.TradeTransaction
     ) -> None:
         """Fans a frame out to the consumers subscribed to it when the EA may send it: a publisher's
-        of its own symbol, or the spawner's transaction of no symbol."""
+        of its own symbol, or the execution EA's transaction of any symbol or none."""
         passed = published(frame, self._clock, self._repeated_hours)
         own = ea.chart_role is ChartRole.PUBLISHER and passed.symbol == ea.symbol
-        if not (own or (passed.symbol == "" and ea.chart_role is ChartRole.SPAWNER)):
+        if not (own or ea.chart_role is ChartRole.EXECUTION):
             logger.warning(
                 "dropping a %s frame for %r from the %s EA for %s",
                 type(frame).__name__,
@@ -698,6 +699,7 @@ class Hub:
         if self._gate.verification is None:
             message = "the broker clock is not verified"
             if row.wait is calls.Wait.COMMAND:
+                self.use_chart(_EXECUTION)
                 self._error(ws, frame.request_id, 0, ErrorKind.NOT_SERVED, message)
             else:
                 self._deferred(ws, frame.request_id, ErrorKind.NOT_READY, message)
@@ -748,8 +750,9 @@ class Hub:
         symbol: str | None,
         source: calls.Source = calls.Source.SERVER_SYNCED,
     ) -> None:
-        """Sends a request to the EA serving its role and symbol, every order to the execution EA;
-        with none, has the spawner open its chart and defers a read or refuses a command."""
+        """Sends a request to the EA serving its role and symbol, every order and outcome read to
+        the execution EA whatever the symbol's publisher; with none, has the spawner open its chart
+        and defers a read or refuses a command."""
         if row.role is ChartRole.ACCOUNT and symbol is not None:
             key = (ChartRole.PUBLISHER, symbol)
         elif row.role is ChartRole.EXECUTION:
@@ -785,9 +788,12 @@ class Hub:
             self._chart_failed(ws, client_id, key, row.wait)
         elif key[0] is ChartRole.ACCOUNT:
             self._deferred(ws, client_id, ErrorKind.NO_PUBLISHER, "no account EA is connected")
-        elif key[0] is ChartRole.EXECUTION:
+        elif key[0] is ChartRole.EXECUTION and row.wait is calls.Wait.COMMAND:
             message = "no execution EA is connected; chart requested"
             self._error(ws, client_id, 0, ErrorKind.NOT_SERVED, message)
+        elif key[0] is ChartRole.EXECUTION:
+            message = "no execution EA is connected; chart requested"
+            self._deferred(ws, client_id, ErrorKind.NO_PUBLISHER, message)
         else:
             message = f"no {key[0]} EA for {symbol}; chart requested"
             self._deferred(ws, client_id, ErrorKind.NO_PUBLISHER, message)
@@ -1064,8 +1070,8 @@ class Hub:
         """Refuses a request whose chart failed to open, carrying its MQL5 error."""
         chart_role, symbol = key
         mql5_error = self._failed[key]
-        if chart_role is ChartRole.ACCOUNT:
-            message = f"the account chart failed to open: MQL5 error {mql5_error}"
+        if chart_role in _TERMINAL_ROLES:
+            message = f"the {chart_role} chart failed to open: MQL5 error {mql5_error}"
         else:
             message = f"the {chart_role} chart of {symbol} failed to open: MQL5 error {mql5_error}"
         if wait is calls.Wait.COMMAND:

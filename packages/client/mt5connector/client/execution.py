@@ -17,7 +17,8 @@ venue:
   cleared on disconnect; a lost outcome forgets that slot's proof;
 - the verdicts of this trader's requests no command awaited when they came, held only for an
   unanswered command naming their order comment, order ticket or bracket position;
-- the handling of each pushed transaction still reading the venue;
+- the handling of each pushed transaction still reading the venue, and the orders whose accept is
+  in flight, so a verdict the terminal delivers again starts no second one;
 - whether an account report is owed, when the next one is due, and whether the last one went
   unanswered.
 
@@ -471,6 +472,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         self._proven: dict[tuple[int, Slot], Price | None] = {}
         self._held: dict[int, _Held] = {}
         self._handlers: set[asyncio.Task] = set()
+        self._accepting: set[ClientOrderId] = set()
         self._recovering: set[asyncio.Task] = set()
         self._account_owed = False
         self._account_due_ns = 0
@@ -757,12 +759,20 @@ class MT5LiveExecutionClient(LiveExecutionClient):
     def _link(self, request: dict, result: dict) -> None:
         """Indexes the ticket a completed request placed when the index lacks it and the request's
         comment is the digest of an in-flight NT order — the link a lost answer leaves undone — and
-        accepts that order while NT holds it submitted."""
+        accepts that order while NT holds it submitted and no accept of it is in flight."""
         if result["retcode"] in _DONE_RETCODES:
             self._index_by_comment(result["order"], request["comment"])
             order = self._indexed_order(result["order"])
-            if order is not None and order.status == OrderStatus.SUBMITTED:
-                self._handle(self._accept_placed(order, result["order"]))
+            if (
+                order is not None
+                and order.status == OrderStatus.SUBMITTED
+                and order.client_order_id not in self._accepting
+            ):
+                client_order_id = order.client_order_id
+                self._accepting.add(client_order_id)
+                accepting = self._handle(self._accept_placed(order, result["order"]))
+                # A callback, not a `finally`: a handling cancelled before it starts runs no code.
+                accepting.add_done_callback(lambda _: self._accepting.discard(client_order_id))
 
     async def _accept_placed(self, order: Order, ticket: int) -> None:
         """Accepts an order under the ticket the venue placed it as, when the venue set it up and NT

@@ -439,11 +439,10 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
         "RANGES",
         "HISTORY_DEALS_RECOVER",
     }
-    assert serves["ROLE_EXECUTION"] == {"ORDER_SEND"}
+    assert serves["ROLE_EXECUTION"] == {"ORDER_SEND", "OUTCOMES"}
     assert serves["ROLE_PUBLISHER"] == {
         "SYMBOL_INFO",
         "SYMBOL_INFO_TICK",
-        "OUTCOMES",
         "POSITIONS_GET",
         "ORDERS_GET",
         "SYMBOL_MARGIN_RATE",

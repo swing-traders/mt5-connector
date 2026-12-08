@@ -235,18 +235,18 @@ async def test_a_bar_reaches_the_consumers_of_its_series_by_its_name_with_its_cl
 
 async def test_trade_transactions_reach_their_subscribers_in_order_their_expiration_in_true_utc():
     hub, server, port = await run_hub()
-    eurusd = await publisher(port)
+    execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
     consumer = await Consumer.connect(port)
     await consumer.subscribed(1, Subscription(Stream.TRADE_TRANSACTIONS))
 
-    await eurusd.send(transaction(expiration=BROKER_EPOCH))
-    await eurusd.send(transaction("", TransactionType.REQUEST, request_symbol="EURUSD"))
+    await execution.send(transaction(expiration=BROKER_EPOCH))
+    await execution.send(transaction("", TransactionType.REQUEST, request_symbol="EURUSD"))
 
     first, second = await consumer.received(), await consumer.received()
     assert first.transaction["time_expiration"] == UTC_EPOCH
     assert first.request["expiration"] == UTC_EPOCH
     assert second == transaction("", TransactionType.REQUEST, request_symbol="EURUSD")
-    await close_all(server, consumer, eurusd)
+    await close_all(server, consumer, execution)
 
 
 async def test_a_frame_a_publisher_sends_for_another_symbol_is_dropped_with_a_warning(caplog):
@@ -259,33 +259,30 @@ async def test_a_frame_a_publisher_sends_for_another_symbol_is_dropped_with_a_wa
     await consumer.subscribed(2, Subscription(Stream.TRADE_TRANSACTIONS))
 
     await gbpusd.send(binary.Ticks("EURUSD", tick_rows(tick())))
-    await gbpusd.send(transaction("EURUSD"))
-    await gbpusd.send(transaction("", TransactionType.REQUEST, request_symbol="EURUSD"))
-    await gbpusd.send(transaction(""))
     await eurusd.send(binary.Ticks("EURUSD", tick_rows(tick())))
 
     assert isinstance(await consumer.received(), binary.Ticks)
     await nothing(consumer.ws)
     dropped = warnings(caplog)
-    assert len(dropped) == 4
+    assert len(dropped) == 1
     assert all(warning.endswith("from the publisher EA for GBPUSD") for warning in dropped)
     await close_all(server, consumer, eurusd, gbpusd)
 
 
-async def test_a_transaction_naming_no_symbol_passes_through_the_spawner_alone():
+async def test_a_transaction_naming_no_symbol_passes_through_the_execution_ea():
     hub, server, port = await run_hub()
-    spawner = await FakeEa.connect(port, SPAWNER, "EURUSD")
+    execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
     consumer = await Consumer.connect(port)
     await consumer.subscribed(1, Subscription(Stream.TRADE_TRANSACTIONS))
     # A balance operation's deal names no symbol either.
     unmarked = transaction("", TransactionType.REQUEST)
     balance = transaction("")
 
-    await spawner.send(unmarked)
-    await spawner.send(balance)
+    await execution.send(unmarked)
+    await execution.send(balance)
 
     assert [await consumer.received(), await consumer.received()] == [unmarked, balance]
-    await close_all(server, consumer, spawner)
+    await close_all(server, consumer, execution)
 
 
 # ── Wanted frames ─────────────────────────────────────────────────────────────

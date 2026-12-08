@@ -499,8 +499,8 @@ class HubSession:
             await self.ask_outstanding()
 
     async def ask_outstanding(self) -> None:
-        """Asks each symbol's publisher for the outcomes of the commands not yet settled, handing
-        the owner each transaction that settles one."""
+        """Asks the execution EA for the outcomes of the commands not yet settled, a request per
+        symbol, handing the owner each transaction that settles one."""
         symbols: dict[str, list[int]] = {}
         for request_id, symbol in self._outstanding.items():
             symbols.setdefault(symbol, []).append(request_id)
@@ -509,10 +509,10 @@ class HubSession:
         )
 
     async def _ask_outcomes(self, symbol: str, request_ids: tuple[int, ...]) -> None:
-        """Asks the publisher of a symbol for the REQUEST transactions of its unsettled commands and
+        """Asks the execution EA for the REQUEST transactions of a symbol's unsettled commands and
         hands the owner each one that settles a command still outstanding, as a live one arrives;
-        the commands the publisher holds no transaction of are dropped with one warning. A command
-        whose outcomes go unanswered stays outstanding for the next connect."""
+        the commands the symbol's outcome ring holds no transaction of are dropped with one warning.
+        A command whose outcomes go unanswered stays outstanding for the next connect."""
         try:
             answered = await self.deferring(
                 calls.Call.OUTCOMES, symbol=symbol, request_ids=request_ids
@@ -536,7 +536,7 @@ class HubSession:
             if dropped:
                 ids = ", ".join(str(request_id) for request_id in dropped)
                 self._log.warning(
-                    f"hub session: the publisher of {symbol} holds no outcome of requests {ids}; "
+                    f"hub session: the execution EA holds no outcome of {symbol} requests {ids}; "
                     "dropped"
                 )
 

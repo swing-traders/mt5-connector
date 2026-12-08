@@ -28,7 +28,7 @@ class Role(StrEnum):
 
 class ChartRole(StrEnum):
     """What an EA serves: chart control, account reads, a symbol's live data, its history, or every
-    symbol's orders."""
+    symbol's orders and order events."""
 
     SPAWNER = "spawner"
     PUBLISHER = "publisher"

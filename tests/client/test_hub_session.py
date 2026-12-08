@@ -1092,7 +1092,7 @@ def outcomes_asked(requests) -> dict[str, tuple[binary.Request, tuple]]:
     return asked_by_symbol
 
 
-async def test_a_reconnect_hands_each_outcome_the_publisher_holds_as_its_transaction(hub):
+async def test_a_reconnect_hands_each_outcome_the_execution_ea_holds_as_its_transaction(hub):
     owner = Owner()
     hub_session = session(hub, owner)
     await hub_session.connect()
@@ -1125,7 +1125,7 @@ async def test_a_reconnect_hands_each_outcome_the_publisher_holds_as_its_transac
     await hub_session.disconnect()
 
 
-async def test_an_outcome_the_publisher_no_longer_holds_is_dropped_with_one_warning(hub):
+async def test_an_outcome_the_execution_ea_no_longer_holds_is_dropped_with_one_warning(hub):
     owner = Owner()
     hub_session = session(hub, owner)
     await hub_session.connect()
@@ -1137,7 +1137,7 @@ async def test_an_outcome_the_publisher_no_longer_holds_is_dropped_with_one_warn
     await eventually(lambda: owner.log.warning.called)
 
     assert [call.args[0] for call in owner.log.warning.call_args_list] == [
-        "hub session: the publisher of EURUSD holds no outcome of requests 41, 44; dropped"
+        "hub session: the execution EA holds no outcome of EURUSD requests 41, 44; dropped"
     ]
     assert owner.frames == []
     await hub_session.disconnect()
