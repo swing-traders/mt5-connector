@@ -20,7 +20,7 @@ _VARIABLES = {
     "broker_tz": _Variable("MT5_BROKER_TZ", "America/New_York"),
     "broker_offset_hours": _Variable("MT5_BROKER_OFFSET_HOURS", "7"),
     "chart_idle_seconds": _Variable("MT5_CHART_IDLE_SECONDS", "900"),
-    "retry_after_s": _Variable("MT5_HISTORY_RETRY_SECONDS", "5"),
+    "retry_after_s": _Variable("MT5_HISTORY_RETRY_SECONDS", "1"),
     "clock_sample_max_age_seconds": _Variable("MT5_CLOCK_SAMPLE_MAX_AGE_SECONDS", "30"),
     "clock_bootstrap_seconds": _Variable("MT5_CLOCK_BOOTSTRAP_SECONDS", "120"),
     "clock_check_seconds": _Variable("MT5_CLOCK_CHECK_SECONDS", "300"),

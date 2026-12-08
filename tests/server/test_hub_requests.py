@@ -96,7 +96,7 @@ def warnings(caplog):
     return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
 
 
-def deferred(kind: ErrorKind, retry_after_ms=5_000):
+def deferred(kind: ErrorKind, retry_after_ms=1_000):
     return (kind, retry_after_ms)
 
 
@@ -1103,6 +1103,28 @@ async def test_an_eas_error_reaches_the_consumer_with_the_mql5_error_it_left():
         await eurusd.close()
         await spawner.close()
     server.close()
+
+
+async def test_an_eas_deferral_reaches_the_consumer_with_the_protocols_retry_delay():
+    hub, server, port = await run_hub()
+    async with verified(port):
+        eurusd = await publisher(port)
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(2, Call.SYMBOL_INFO, symbol="EURUSD")
+            request = await eurusd.request()
+            failure = binary.AnswerError(
+                ErrorKind.SYNCING, "still syncing", int(calls.RETRY_AFTER_S * 1000)
+            )
+            await eurusd.send(binary.Answer(request.request_id, 0, True, 0, error=failure))
+            reply = await consumer.received()
+
+            assert (reply.request_id, error_of(reply)) == (2, (ErrorKind.SYNCING, 1_000))
+        finally:
+            await consumer.close()
+            await eurusd.close()
+    server.close()
+    await server.wait_closed()
 
 
 async def test_an_ea_answering_a_kind_the_hub_alone_answers_is_refused_and_its_requests_gone():

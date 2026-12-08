@@ -187,7 +187,7 @@ config = MT5Config(
     reconnect_max_delay_s     = 60.0,  # at least 0.001
 
     # How long connect() waits for the hub to answer the account, its deferrals included
-    timeout_s = 10.0,
+    timeout_s = 60.0,
 )
 ```
 

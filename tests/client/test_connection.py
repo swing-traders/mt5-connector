@@ -5,7 +5,8 @@ import asyncio
 import logging
 import time
 from dataclasses import replace
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from mt5connector.client.errors import (
     InvalidWindow,
     MalformedAnswer,
     MT5ConnectionError,
+    NotReady,
     ResponseLost,
 )
 from mt5connector.client.factories import _connection_registry, _ensure_connection
@@ -187,6 +189,44 @@ class TestSuccessfulConnect:
 
 
 class TestReadiness:
+
+    @pytest.mark.parametrize("delay", [35, 59])
+    async def test_the_default_first_account_read_can_wait_up_to_sixty_seconds(
+        self, monkeypatch, delay
+    ):
+        config = MT5Config(account=12345678, server="Broker-Demo", ws_url="ws://localhost:9000")
+        conn = MT5Connection(config)
+        account = account_info()
+        session = SimpleNamespace(
+            account_info=AsyncMock(
+                side_effect=[NotReady("clock not verified", 0, delay), Answered(account, 0)]
+            )
+        )
+        loop = asyncio.get_running_loop()
+        monotonic = loop.time
+        elapsed = 0
+        timeouts = []
+        sleeps = []
+
+        async def sleep(seconds):
+            nonlocal elapsed
+            sleeps.append(seconds)
+            elapsed += seconds
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        async def wait_for(asked, timeout):
+            timeouts.append(timeout)
+            return await asyncio.wait_for(asked, timeout)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: monotonic() + elapsed)
+            clock.setattr(connection, "asyncio", SimpleNamespace(sleep=sleep, wait_for=wait_for))
+            assert await conn._account(session) is account
+
+        assert timeouts == [60.0]
+        assert sleeps == [delay]
+        assert session.account_info.await_count == 2
 
     async def test_a_hub_that_defers_the_account_within_the_timeout_connects(
         self, hub, ready, connect

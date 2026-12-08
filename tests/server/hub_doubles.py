@@ -35,7 +35,7 @@ def settings(**overrides) -> HubSettings:
         "broker_tz": ZoneInfo("America/New_York"),
         "broker_offset_hours": 7,
         "chart_idle_seconds": 900,
-        "retry_after_s": 5.0,
+        "retry_after_s": 1.0,
         "clock_sample_max_age_seconds": MAX_AGE_S,
         "clock_bootstrap_seconds": 120.0,
         "clock_check_seconds": 300.0,

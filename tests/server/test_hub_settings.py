@@ -36,6 +36,7 @@ def test_hub_settings_read_the_environment_with_defaults(tmp_path):
     assert settings.broker_tz == ZoneInfo("America/New_York")
     assert settings.broker_offset_hours == 7
     assert settings.chart_idle_seconds == 900
+    assert settings.retry_after_s == 1
     assert settings.order_timing is False
 
 

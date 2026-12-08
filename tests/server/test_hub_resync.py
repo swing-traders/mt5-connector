@@ -709,7 +709,7 @@ async def test_a_due_history_request_is_answered_syncing_and_reaches_no_ea(
             await consumer.ask(1, call, **arguments)
             response = await consumer.received()
             assert response.error.kind is binary.ErrorKind.SYNCING
-            assert response.error.retry_after_ms == 5000
+            assert response.error.retry_after_ms == 1000
             assert "EURUSD" in response.error.message
             assert "202611" in response.error.message
             with pytest.raises(TimeoutError):
@@ -1964,7 +1964,7 @@ async def test_a_first_download_deferral_holds_examination_for_the_reask(
                 await eventually(lambda: (tmp_path / ".mt5-connector/resync.json").exists())
                 assert stored(tmp_path)["months"] == {"202610": clock[0]}
             else:
-                clock[1] += 11
+                clock[1] += 3
             assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
                 ChartRole.HISTORY, "EURUSD"
             )
