@@ -892,7 +892,7 @@ class Hub:
                 now + busy.bound_s + calls.BUSY_MARGIN_S,
                 asyncio.get_running_loop().create_future(),
             )
-            logger.info(
+            logger.debug(
                 "the %s EA for %s is busy for up to %d s", ea.chart_role, ea.symbol, busy.bound_s
             )
             for pending in self._requests.of_ea(ws):
