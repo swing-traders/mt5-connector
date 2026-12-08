@@ -1,5 +1,4 @@
-"""The data client's streams over the hub session: a pushed tick and bar as NT data, and the bars a
-reconnect missed read back once."""
+"""The data client's live streams and reconnect notification over the hub session."""
 
 import asyncio
 import calendar
@@ -8,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
+from nautilus_trader.common import SocketState, SocketStateChanged
 from nautilus_trader.common.component import TestClock
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.config import InstrumentProviderConfig
@@ -31,10 +31,9 @@ from session_double import SessionDouble, connected_over
 from mt5connector.client.config import MT5Config
 from mt5connector.client.constants import MT5_VENUE
 from mt5connector.client.data import MT5DataClient
-from mt5connector.client.errors import EaError, MT5InstrumentError, ProtocolError, ResponseLost
+from mt5connector.client.errors import MT5InstrumentError
 from mt5connector.client.providers import MT5InstrumentProvider
 from mt5connector.wire import binary, mirror
-from mt5connector.wire.calls import Source
 from mt5connector.wire.history_wire import BAR_PERIOD_S, Series
 from mt5connector.wire.push_wire import Stream, Subscription
 
@@ -343,213 +342,71 @@ async def test_a_bar_of_a_series_not_subscribed_hands_nothing():
     assert c.bars() == []
 
 
-class History:
-    """The history's bars, each closing a period after its open: each read waits until a test
-    releases it, then answers the opens of `opens` its window holds."""
-
-    def __init__(self, *opens):
-        self.opens = opens
-        self.reads = []
-        self.gates = []
-
-    async def __call__(self, session, symbol, series, start, end, *, source=None):
-        gate = asyncio.Event()
-        self.reads.append((symbol, series, start, end))
-        self.gates.append(gate)
-        await asyncio.wait_for(gate.wait(), 5)
-        return closed_rows(
-            *((t, t + BAR_PERIOD_S[series]) for t in self.opens if start <= t <= end)
-        )
-
-
-# The broker's weekly bars either side of New York's 2025 autumn change: the first opened
-# 2025-11-01T21:00Z and closed 169 hours later, 2025-11-08T22:00Z, where the second opened.
+# The broker's weekly bar across New York's 2025 autumn change closes after 169 hours.
 AUTUMN_WEEK = calendar.timegm((2025, 11, 1, 21, 0, 0))
 AUTUMN_CLOSE = calendar.timegm((2025, 11, 8, 22, 0, 0))
-NEXT_CLOSE = calendar.timegm((2025, 11, 15, 22, 0, 0))
-
-
-def closed_rows(*opens_and_closes):
-    return np.array(
-        [(t, 1.085, 1.0852, 1.0849, 1.0851, 42, 12, 0, closed) for t, closed in opens_and_closes],
-        dtype=BARS,
-    )
-
-
-class ClosedHistory(History):
-    """The history's bars, each with its close, answered as History answers."""
-
-    async def __call__(self, session, symbol, series, start, end, *, source=None):
-        gate = asyncio.Event()
-        self.reads.append((symbol, series, start, end))
-        self.gates.append(gate)
-        await asyncio.wait_for(gate.wait(), 5)
-        return closed_rows(*((t, closed) for t, closed in self.opens if start <= t <= end))
-
-
-async def until(condition):
-    for _ in range(300):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("the condition never held")
 
 
 def opens(c) -> list[int]:
     return [item.ts_event // SECOND_NS - 60 for item in c.bars()]
 
 
-async def test_after_a_reconnect_the_first_pushed_bar_bounds_one_read_of_the_bars_missed():
+async def test_after_a_reconnect_only_new_live_bars_are_delivered():
     c = Client(NINE + 30)
     await c.client._subscribe_bars(bars(M1_BID))
-    c.at(NINE + 65)
+    c.at(NINE + 60)
     c.push.deliver(bar(NINE))
-    history = History(NINE + 60, NINE + 120, NINE + 180, NINE + 240, NINE + 300)
+    missed = np.array(
+        [tuple(bar(NINE + 60 * minute).bar.values()) for minute in range(1, 5)],
+        dtype=BARS,
+    )
 
-    with patch("mt5connector.client.history.bars", new=history):
+    with patch(
+        "mt5connector.client.history.bars", new=AsyncMock(return_value=missed)
+    ) as history_bars:
         c.at(NINE + 310)
         c.push.reconnect()
         c.at(NINE + 360)
         c.push.deliver(bar(NINE + 300))
-        await until(lambda: history.reads)
+        await settle()
+        assert opens(c) == [NINE, NINE + 300]
+        c.at(NINE + 420)
         c.push.deliver(bar(NINE + 360))
-        held = opens(c)
-        history.gates[0].set()
-        await until(lambda: len(c.bars()) == 7)
+        await settle()
 
-    assert history.reads == [("EURUSD", Series.M1, NINE - 59, NINE + 299)]
-    assert held == [NINE]
-    assert opens(c) == [NINE + 60 * minute for minute in range(7)]
+    assert opens(c) == [NINE, NINE + 300, NINE + 360]
+    history_bars.assert_not_awaited()
 
 
-async def test_a_bar_that_closed_before_the_hub_restored_the_subscription_is_read_back():
-    c = Client(NINE + 30)
+async def test_reconnect_publishes_once_before_new_bars_and_ticks_and_never_on_initial_connect():
+    c = Client(NINE + 30, attached=False)
+    handed = []
+    c.client._msgbus.subscribe(topic="events.system.SocketStateChanged.*", handler=handed.append)
+    await c.client._connect()
+    assert handed == []
     await c.client._subscribe_bars(bars(M1_BID))
-    c.at(NINE + 60)
-    c.push.deliver(bar(NINE))
-    history = History(NINE + 60, NINE + 120)
+    c.client._handle_data.side_effect = handed.append
 
-    with patch("mt5connector.client.history.bars", new=history):
-        c.at(NINE + 119)
+    for minute in (5, 10):
+        c.at(NINE + minute * 60)
         c.push.reconnect()
-        c.at(NINE + 180)
-        c.push.deliver(bar(NINE + 120))
-        await until(lambda: history.reads)
-        history.gates[0].set()
-        await until(lambda: len(c.bars()) == 3)
+        c.push.deliver(bar(NINE + (minute - 1) * 60))
+        c.push.deliver(tick(1.085, 1.0852, time_msc=(NINE + minute * 60) * 1000))
 
-    assert opens(c) == [NINE, NINE + 60, NINE + 120]
-
-
-async def test_a_second_reconnect_during_a_read_back_leaves_the_last_read_to_hand_every_bar():
-    c = Client(NINE + 30)
-    await c.client._subscribe_bars(bars(M1_BID))
-    c.at(NINE + 60)
-    c.push.deliver(bar(NINE))
-    history = History(NINE + 60, NINE + 120, NINE + 180, NINE + 240)
-
-    with patch("mt5connector.client.history.bars", new=history):
-        c.at(NINE + 130)
-        c.push.reconnect()
-        c.at(NINE + 180)
-        c.push.deliver(bar(NINE + 120))
-        await until(lambda: len(history.reads) == 1)
-        c.at(NINE + 250)
-        c.push.reconnect()
-        c.at(NINE + 300)
-        c.push.deliver(bar(NINE + 240))
-        await until(lambda: len(history.reads) == 2)
-        history.gates[0].set()
-        await asyncio.sleep(0.1)
-        after_the_first = opens(c)
-        history.gates[1].set()
-        await until(lambda: len(c.bars()) == 5)
-
-    assert history.reads == [
-        ("EURUSD", Series.M1, NINE - 59, NINE + 119),
-        ("EURUSD", Series.M1, NINE - 59, NINE + 239),
-    ]
-    assert after_the_first == [NINE]
-    assert opens(c) == [NINE, NINE + 60, NINE + 120, NINE + 180, NINE + 240]
-
-
-async def test_a_reconnect_with_no_bar_missed_reads_nothing_and_hands_no_bar_twice():
-    c = Client(NINE + 30)
-    await c.client._subscribe_bars(bars(M1_BID))
-    c.at(NINE + 60)
-    c.push.deliver(bar(NINE))
-    history = History(NINE, NINE + 60)
-
-    with patch("mt5connector.client.history.bars", new=history):
-        c.push.reconnect()
-        c.at(NINE + 120)
-        c.push.deliver(bar(NINE + 60))
-        await until(lambda: len(c.bars()) == 2)
-
-    assert history.reads == []
-    assert opens(c) == [NINE, NINE + 60]
-
-
-@pytest.mark.parametrize(
-    "failed",
-    [
-        EaError("copy_rates_range: the terminal's read failed", 4401),
-        ProtocolError("hub session: part 1 of request 7, not 0"),
-    ],
-    ids=lambda failed: type(failed).__name__,
-)
-async def test_a_failed_read_back_is_an_error_and_the_held_bars_go_on(failed):
-    c = Client(NINE + 30)
-    await c.client._subscribe_bars(bars(M1_BID))
-
-    with patch("mt5connector.client.history.bars", side_effect=failed) as history_bars:
-        c.at(NINE + 190)
-        c.push.reconnect()
-        c.at(NINE + 240)
-        c.push.deliver(bar(NINE + 180))
-        await until(lambda: c.bars())
-
-    history_bars.assert_awaited_once_with(
-        c.push, "EURUSD", Series.M1, NINE - 89, NINE + 179, source=Source.TERMINAL
-    )
-    assert opens(c) == [NINE + 180]
-    (error,) = c.client._log.error.call_args_list
-    assert error.args[0].endswith(f"not read back: {failed}")
-
-
-async def test_a_read_back_whose_answer_is_lost_is_an_error_and_the_held_bars_go_on():
-    c = Client(NINE + 30)
-    await c.client._subscribe_bars(bars(M1_BID))
-
-    lost = ResponseLost("hub session: copy_rates_range: unanswered: the hub connection was lost")
-    with patch("mt5connector.client.history.bars", side_effect=lost):
-        c.at(NINE + 190)
-        c.push.reconnect()
-        c.at(NINE + 240)
-        c.push.deliver(bar(NINE + 180))
-        await until(lambda: c.bars())
-        c.at(NINE + 300)
-        c.push.deliver(bar(NINE + 240))
-
-    assert opens(c) == [NINE + 180, NINE + 240]
-    assert len(c.client._log.error.call_args_list) == 1
-
-
-async def test_the_read_back_takes_every_bar_closing_by_the_first_pushed_ones_open_across_dst():
-    c = Client(WEEK_BEFORE + 3_600)
-    await c.client._subscribe_bars(bars(W1_BID))
-    history = ClosedHistory((WEEK_BEFORE, WEEK_AFTER), (WEEK_AFTER, WEEK_AFTER + 604_800))
-
-    with patch("mt5connector.client.history.bars", new=history):
-        c.at(WEEK_AFTER + 60)
-        c.push.reconnect()
-        c.at(WEEK_AFTER + 604_800)
-        c.push.deliver(bar(WEEK_AFTER, "W1"))
-        await until(lambda: history.reads)
-        history.gates[0].set()
-        await until(lambda: len(c.bars()) == 2)
-
-    assert [item.ts_event // SECOND_NS for item in c.bars()] == [WEEK_AFTER, WEEK_AFTER + 604_800]
+    assert [type(item) for item in handed] == [
+        SocketStateChanged,
+        Bar,
+        QuoteTick,
+        MarkPriceUpdate,
+    ] * 2
+    events = [item for item in handed if isinstance(item, SocketStateChanged)]
+    assert len({str(event.event_id) for event in events}) == 2
+    for event, minute in zip(events, (5, 10), strict=True):
+        assert event.state == SocketState.CONNECTED
+        assert event.endpoint == "ws://127.0.0.1:9000"
+        assert str(event.client_id) == str(event.venue) == "MT5"
+        assert event.ts_event == event.ts_init == (NINE + minute * 60) * SECOND_NS
+    await c.client._disconnect()
 
 
 async def test_a_pushed_bar_is_stamped_at_the_close_its_frame_carries():
@@ -571,20 +428,3 @@ async def test_a_bar_closing_after_the_subscription_is_handed_however_long_it_ra
     c.push.deliver(bar(AUTUMN_WEEK, "W1", time_close=AUTUMN_CLOSE))
 
     assert [item.ts_event for item in c.bars()] == [AUTUMN_CLOSE * SECOND_NS]
-
-
-async def test_the_read_back_takes_the_bar_forming_at_the_subscription_across_the_autumn_change():
-    c = Client(AUTUMN_CLOSE - 1_800)
-    await c.client._subscribe_bars(bars(W1_BID))
-    history = ClosedHistory((AUTUMN_WEEK, AUTUMN_CLOSE), (AUTUMN_CLOSE, NEXT_CLOSE))
-
-    with patch("mt5connector.client.history.bars", new=history):
-        c.at(AUTUMN_CLOSE + 60)
-        c.push.reconnect()
-        c.at(NEXT_CLOSE + 60)
-        c.push.deliver(bar(AUTUMN_CLOSE, "W1", time_close=NEXT_CLOSE))
-        await until(lambda: history.reads)
-        history.gates[0].set()
-        await until(lambda: len(c.bars()) == 2)
-
-    assert [item.ts_event // SECOND_NS for item in c.bars()] == [AUTUMN_CLOSE, NEXT_CLOSE]
