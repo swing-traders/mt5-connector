@@ -71,7 +71,7 @@ async def throwaway():
     if not os.environ.get("MT5_CERT_CONTAINER"):
         pytest.skip("throwaway certification controls are not selected")
     control = Throwaway()
-    await control.observations()
+    await control.begin_scenario()
     try:
         yield control
     finally:

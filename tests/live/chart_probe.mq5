@@ -49,6 +49,13 @@ int ChartAt(const ChartState &rows[], const long id)
     return -1;
 }
 
+long NewChartOf(const string symbol, const ChartState &before[])
+{
+    for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
+        if (ChartAt(before, chart) == -1 && ChartSymbol(chart) == symbol) return chart;
+    return 0;
+}
+
 int WatchAt(const WatchState &rows[], const string symbol)
 {
     for (int i = 0; i < ArraySize(rows); i++)
@@ -341,12 +348,30 @@ void Commands()
     int commandChartCount = 0;
     if (operation == OPEN_STRAY || operation == OPEN_PUBLISHER)
     {
+        ChartState before[];
+        for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
+        {
+            const int index = ArraySize(before);
+            ArrayResize(before, index + 1);
+            before[index].id = chart;
+        }
         ResetLastError();
         if (SymbolSelect(symbol, true))
             opened = ChartOpen(symbol, PERIOD_M2);
         commandError = GetLastError();
         for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
             commandChartCount++;
+        // A 4102 is an open still in progress: the stray exists once MT5 lists it.
+        if (operation == OPEN_STRAY && opened == 0 && commandError == ERR_CHART_NO_REPLY)
+        {
+            const ulong started = GetMicrosecondCount();
+            while (opened == 0 && !IsStopped()
+                   && GetMicrosecondCount() - started < argument * 1000000)
+            {
+                opened = NewChartOf(symbol, before);
+                if (opened == 0) Sleep(SampleMilliseconds);
+            }
+        }
         ok = opened != 0;
         if (ok && operation == OPEN_PUBLISHER)
         {
@@ -469,14 +494,11 @@ void Commands()
         PrintFormat("chart probe: log boundary %s", token);
     else
         ok = false;
+    // A refused command fails the case that sent it; the probe keeps sampling for the next case.
     if (ok) Record(ACK, symbol, opened, false, false, 0, 0, token,
                    0, commandError, commandChartCount);
-    else
-    {
-        Record(FAILED, symbol, 0, false, false, 0, 0, token,
-               0, commandError, commandChartCount);
-        failed = true;
-    }
+    else Record(FAILED, symbol, 0, false, false, 0, 0, token,
+                0, commandError, commandChartCount);
     if (operation == RELOAD_SPAWNER) FileFlush(output);
 }
 

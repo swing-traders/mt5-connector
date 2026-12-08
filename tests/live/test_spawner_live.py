@@ -94,6 +94,7 @@ async def scenario(spawner_terminal, monkeypatch):
 
 @asynccontextmanager
 async def observed_scenario(control, url):
+    await control.begin_scenario()
     await until(
         control.observations,
         lambda rows: len(listed_charts(rows)) == 3,

@@ -22,6 +22,7 @@ import test_spawner_live as spawner_live
 from certification import (
     COLD_READ_SYMBOL,
     HISTORY_SYMBOLS,
+    SAFETY_TIMEOUT_S,
     ProbeCommand,
     ProbeEvent,
     Throwaway,
@@ -605,6 +606,58 @@ async def test_a_failed_stray_reports_its_native_error_and_chart_count(probe_con
     )
     with pytest.raises(AssertionError, match="last_error=4101, chart_count=99"):
         await control.observations()
+
+
+async def test_a_probe_failure_fails_only_the_scenario_it_was_written_in(probe_control):
+    opening = (
+        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
+        "\tvalue\tlast_error\tchart_count\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
+        "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+    )
+    failed = "1\tFAILED\tTEST\t0\t0\t0\t0\t0\t42\t0\t4105\t99\t0\t0\t0\t0\t0\t0\n"
+    sample = "2\tCHART_SAMPLE\t\t0\t0\t0\t0\t0\t\t0\t0\t3\t0\t0\t0\t0\t0\t0\n"
+
+    def appended(written, rows):
+        return f"{len((written + rows).encode())}\n{json.dumps(opening)}\n{rows}"
+
+    probe_control.run = AsyncMock(return_value=probe_reply(opening + failed))
+    with pytest.raises(AssertionError, match="terminal probe failed"):
+        await probe_control.observations()
+    probe_control.run.return_value = appended(opening + failed, "")
+    await probe_control.begin_scenario()
+    probe_control.run.return_value = appended(opening + failed, sample)
+    rows = await probe_control.observations()
+    assert [row.event for row in rows] == [
+        ProbeEvent.START,
+        ProbeEvent.FAILED,
+        ProbeEvent.CHART_SAMPLE,
+    ]
+    probe_control.run.return_value = appended(opening + failed + sample, failed)
+    with pytest.raises(AssertionError, match="terminal probe failed"):
+        await probe_control.observations()
+
+
+async def test_a_stray_open_sends_the_probe_its_wait_for_a_4102_chart(probe_control):
+    rows = (
+        "microseconds\tevent\tsymbol\tchart\tselected\tvisible\tpositions\torders\ttoken"
+        "\tvalue\tlast_error\tchart_count\twalk_us\tsymbol_us\tcopied\tfrom_msc\tto_msc\telapsed_us\n"
+        "0\tSTART\t\t0\t0\t0\t0\t0\t\t0\t0\t0\t0\t0\t0\t0\t0\t0\n"
+    )
+    submitted = []
+
+    async def container(*arguments, input_text=None, combine_output=False):
+        nonlocal rows
+        if input_text is not None:
+            token, operation, symbol, argument = input_text.rstrip("\n").split("\t")
+            submitted.append((ProbeCommand(int(operation)), symbol, int(argument)))
+            rows += f"1\tACK\t{symbol}\t7\t0\t0\t0\t0\t{token}\t0\t4102\t99\t0\t0\t0\t0\t0\t0\n"
+            return ""
+        return probe_reply(rows)
+
+    probe_control.run = container
+    acknowledged = await probe_control.command(ProbeCommand.OPEN_STRAY, "TEST")
+    assert submitted == [(ProbeCommand.OPEN_STRAY, "TEST", SAFETY_TIMEOUT_S)]
+    assert acknowledged.chart == 7
 
 
 async def test_same_symbol_backlog_is_held_until_the_fresh_open_is_acknowledged(monkeypatch):
