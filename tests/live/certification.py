@@ -277,6 +277,7 @@ class Throwaway:
         self._probe_offset = 0
         self._probe_fields = None
         self._observations = []
+        self._scenario_start = 0
 
     async def run(self, *arguments, input_text=None, combine_output=False):
         process = await asyncio.create_subprocess_exec(
@@ -328,7 +329,18 @@ class Throwaway:
                     process.kill()
                     await process.wait()
 
+    async def begin_scenario(self):
+        """Judges only probe rows written from now on, so an earlier case's failed command fails
+        that case alone."""
+        self._scenario_start = len(await self._probe_rows())
+
     async def observations(self):
+        rows = await self._probe_rows()
+        failures = [row for row in rows[self._scenario_start :] if row.event is ProbeEvent.FAILED]
+        assert not failures, f"terminal probe failed: {failures}"
+        return rows
+
+    async def _probe_rows(self):
         async with self._observation_lock:
             offset_text, start_text, contents = (
                 await self.run(
@@ -384,8 +396,9 @@ class Throwaway:
                     await asyncio.sleep(0)
             result = added if reset else self._observations + added
             assert result and result[0].event is ProbeEvent.START, "terminal probe is not running"
-            failures = [row for row in added if row.event is ProbeEvent.FAILED]
-            assert not failures, f"terminal probe failed: {failures}"
+            if reset:
+                # A restarted probe's new file is written wholly after the scenario's boundary.
+                self._scenario_start = 0
             self._probe_start = start
             self._probe_offset = offset
             self._probe_fields = rows.fieldnames
@@ -394,6 +407,9 @@ class Throwaway:
 
     async def command(self, operation, symbol, *, argument=0, pause_terminal=False):
         token = str(time.monotonic_ns())
+        if operation is ProbeCommand.OPEN_STRAY:
+            # The probe's wait, in seconds, for MT5 to list a stray whose open answered 4102.
+            argument = SAFETY_TIMEOUT_S
         write_command = (
             "import pathlib,sys; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.next'); "
             "t.write_text(sys.stdin.read(),encoding='utf-8'); t.replace(p)"
