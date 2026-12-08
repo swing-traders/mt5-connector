@@ -327,7 +327,8 @@ class ServerTime:
 
 @dataclass(frozen=True)
 class ChartStatus:
-    """The spawner's chart count, capacity and latched native refusal count."""
+    """The spawner's chart count, capacity, and the count at the terminal's last 4105 refusal, 0
+    once cleared."""
 
     count: int
     capacity: int

@@ -444,30 +444,36 @@ async def test_a_subscription_to_a_symbol_no_publisher_serves_has_the_spawner_op
     await close_all(server, consumer, spawner, gbpusd, usdjpy)
 
 
-async def test_a_chart_requested_while_no_spawner_is_connected_is_sent_on_its_hello():
+async def test_a_chart_requested_while_no_spawner_is_connected_is_sent_by_the_next_idle_sweep():
     hub, server, port = await run_hub()
     consumer = await Consumer.connect(port)
     await consumer.subscribed(1, ticks_of("USDJPY"))
 
     spawner = await connected_spawner(port)
+    await nothing(spawner.ws)
+    hub.close_idle_charts()
 
-    assert await spawner.received() == binary.OpenChart(PUBLISHER, "USDJPY")
+    assert [await spawner.received() for _ in range(3)] == [
+        ACCOUNT_OPEN,
+        EXECUTION_OPEN,
+        binary.OpenChart(PUBLISHER, "USDJPY"),
+    ]
     await close_all(server, consumer, spawner)
 
 
-async def test_a_chart_is_requested_once_per_spawner_connection_until_its_ea_says_hello():
+async def test_a_chart_is_requested_on_every_use_until_its_ea_says_hello():
     hub, server, port = await run_hub()
     spawner = await connected_spawner(port)
     await asyncio.sleep(0.05)
 
     states = [hub.use_chart((PUBLISHER, "USDJPY")), hub.use_chart((PUBLISHER, "USDJPY"))]
-    opened = await spawner.received()
-    await nothing(spawner.ws)
+    opened = [await spawner.received(), await spawner.received()]
     usdjpy = await publisher(port, "USDJPY")
     served = hub.use_chart((PUBLISHER, "USDJPY"))
+    await nothing(spawner.ws)
 
     assert states == [ChartState.REQUESTED, ChartState.REQUESTED]
-    assert opened == binary.OpenChart(PUBLISHER, "USDJPY")
+    assert opened == [binary.OpenChart(PUBLISHER, "USDJPY")] * 2
     assert served == ChartState.PUBLISHED
     await close_all(server, spawner, usdjpy)
 
@@ -577,16 +583,14 @@ async def test_a_chart_the_spawner_failed_to_open_is_answered_failed_until_it_op
     )
     assert (
         sent_to_ea(spawner)
-        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 2
+        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 4
     )
     (warning,) = warnings(caplog)
     assert "4301" in warning
     await _closed(tasks, spawner)
 
 
-async def test_a_chart_the_spawner_failed_to_open_is_answered_failed_for_twice_the_retry_delay(
-    clock, caplog
-):
+async def test_a_chart_the_spawner_failed_to_open_stays_failed_until_its_next_answer(clock, caplog):
     caplog.set_level(logging.INFO, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings())
     queued = queued_to_eas(hub)
@@ -596,62 +600,50 @@ async def test_a_chart_the_spawner_failed_to_open_is_answered_failed_for_twice_t
     spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4105))
     await handled(spawner)
 
-    clock[0] = 1_009.9
-    within = hub.use_chart((PUBLISHER, "XYZ"))
     clock[0] = 1_010.0
-    past = hub.use_chart((PUBLISHER, "XYZ"))
+    past_any_hold = hub.use_chart((PUBLISHER, "XYZ"))
+    spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4301))
+    await handled(spawner)
+    failed_again = hub.use_chart((PUBLISHER, "XYZ"))
+    spawner.put_ea(binary.ChartOpened(PUBLISHER, "XYZ"))
+    await handled(spawner)
+    opened = hub.use_chart((PUBLISHER, "XYZ"))
     await delivered(queued, spawner)
 
-    assert (requested, within, past) == (
+    assert (requested, past_any_hold, failed_again, opened) == (
         ChartState.REQUESTED,
+        ChartState.FAILED,
         ChartState.FAILED,
         ChartState.REQUESTED,
     )
     assert (
         sent_to_ea(spawner)
-        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 2
+        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 4
     )
-    assert (PUBLISHER, "XYZ") not in hub._failed
-    (warning,) = warnings(caplog)
-    assert "4105" in warning
-    (asking,) = [
-        record.getMessage()
-        for record in caplog.records
-        if "asking the spawner again" in record.getMessage()
-    ]
-    assert "4105" in asking
+    assert ["4105" in warning for warning in warnings(caplog)] == [True, False]
     await _closed(tasks.values(), spawner)
 
 
-async def test_a_subscription_to_a_failed_chart_asks_again_only_past_the_hold(clock):
+async def test_a_subscription_to_a_failed_chart_asks_again_at_once(clock):
     hub = Hub(CLOCK, settings())
     queued = queued_to_eas(hub)
-    spawner, early, late = Peer(), Peer(), Peer()
+    spawner, consumer = Peer(), Peer()
     tasks = list((await _greeted(hub, (spawner, SPAWNER, "EURUSD"))).values())
     hub.use_chart((PUBLISHER, "XYZ"))
     spawner.put_ea(binary.ChartFailed(PUBLISHER, "XYZ", 4105))
     await handled(spawner)
 
-    clock[0] = 1_005.0
-    tasks.append(asyncio.create_task(hub.handler(early)))
-    early.put_frame(binary.AdapterHello())
-    early.put_frame(binary.Subscribe(1, ticks_of("XYZ")))
-    await handled(early)
-    await delivered(queued, spawner)
-    within = sent_to_ea(spawner)
-    clock[0] = 1_010.0
-    tasks.append(asyncio.create_task(hub.handler(late)))
-    late.put_frame(binary.AdapterHello())
-    late.put_frame(binary.Subscribe(1, ticks_of("XYZ")))
-    await handled(late)
+    tasks.append(asyncio.create_task(hub.handler(consumer)))
+    consumer.put_frame(binary.AdapterHello())
+    consumer.put_frame(binary.Subscribe(1, ticks_of("XYZ")))
+    await handled(consumer)
     await delivered(queued, spawner)
 
-    assert within == [ACCOUNT_OPEN, EXECUTION_OPEN, binary.OpenChart(PUBLISHER, "XYZ")]
     assert (
         sent_to_ea(spawner)
         == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 2
     )
-    await _closed(tasks, spawner, early, late)
+    await _closed(tasks, spawner, consumer)
 
 
 async def _spawner_failed_then_left(hub):
@@ -664,31 +656,7 @@ async def _spawner_failed_then_left(hub):
     await _left(tasks, spawner)
 
 
-async def test_a_spawner_reconnecting_within_the_hold_does_not_replay_the_failed_chart(clock):
-    hub = Hub(CLOCK, settings())
-    queued = queued_to_eas(hub)
-    await _spawner_failed_then_left(hub)
-
-    clock[0] = 1_005.0
-    reconnected = Peer()
-    tasks = await _greeted(hub, (reconnected, SPAWNER, "EURUSD"))
-    await delivered(queued, reconnected)
-    within = sent_to_ea(reconnected)
-    clock[0] = 1_010.0
-    past = hub.use_chart((PUBLISHER, "XYZ"))
-    await delivered(queued, reconnected)
-
-    assert within == [ACCOUNT_OPEN, EXECUTION_OPEN]
-    assert past == ChartState.REQUESTED
-    assert sent_to_ea(reconnected) == [
-        ACCOUNT_OPEN,
-        EXECUTION_OPEN,
-        binary.OpenChart(PUBLISHER, "XYZ"),
-    ]
-    await _closed(tasks.values(), reconnected)
-
-
-async def test_a_spawner_reconnecting_past_the_hold_replays_the_failed_chart(clock):
+async def test_a_spawner_reconnecting_replays_no_chart_and_the_next_use_asks_again(clock):
     hub = Hub(CLOCK, settings())
     queued = queued_to_eas(hub)
     await _spawner_failed_then_left(hub)
@@ -697,7 +665,12 @@ async def test_a_spawner_reconnecting_past_the_hold_replays_the_failed_chart(clo
     reconnected = Peer()
     tasks = await _greeted(hub, (reconnected, SPAWNER, "EURUSD"))
     await delivered(queued, reconnected)
+    at_hello = sent_to_ea(reconnected)
+    used = hub.use_chart((PUBLISHER, "XYZ"))
+    await delivered(queued, reconnected)
 
+    assert at_hello == [ACCOUNT_OPEN, EXECUTION_OPEN]
+    assert used == ChartState.FAILED
     assert sent_to_ea(reconnected) == [
         ACCOUNT_OPEN,
         EXECUTION_OPEN,
@@ -723,6 +696,7 @@ async def test_a_failed_chart_clears_on_its_eas_hello_and_a_use_after_the_ea_lef
     await xyz.close()
     await settle()
     again = hub.use_chart((PUBLISHER, "XYZ"))
+    await settle()
 
     assert (failed, served, again) == (
         ChartState.FAILED,
@@ -731,7 +705,7 @@ async def test_a_failed_chart_clears_on_its_eas_hello_and_a_use_after_the_ea_lef
     )
     assert (
         sent_to_ea(spawner)
-        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 2
+        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "XYZ")] * 4
     )
     await _closed(tasks, spawner)
 
@@ -762,10 +736,13 @@ def clock(monkeypatch):
 
 async def test_the_spawner_is_told_to_close_each_chart_out_of_use_for_the_idle_period(clock):
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy, gbpusd, xauusd, consumer = Peer(), Peer(), Peer(), Peer(), Peer()
+    spawner, account, execution = Peer(), Peer(), Peer()
+    usdjpy, gbpusd, xauusd, consumer = Peer(), Peer(), Peer(), Peer()
     tasks = await _spawning(
         hub,
         (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
         (usdjpy, PUBLISHER, "USDJPY"),
         (gbpusd, PUBLISHER, "GBPUSD"),
         (xauusd, PUBLISHER, "XAUUSD"),
@@ -793,13 +770,19 @@ async def test_the_spawner_is_told_to_close_each_chart_out_of_use_for_the_idle_p
         ],
         key=str,
     )
-    await _closed(tasks, spawner, usdjpy, gbpusd, xauusd, consumer)
+    await _closed(tasks, spawner, account, execution, usdjpy, gbpusd, xauusd, consumer)
 
 
 async def test_a_touch_moves_a_charts_idle_deadline(clock):
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy = Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy = Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
 
     clock[0] = 1_800.0
     touched = hub.use_chart((PUBLISHER, "USDJPY"))
@@ -819,13 +802,19 @@ async def test_a_touch_moves_a_charts_idle_deadline(clock):
         EXECUTION_OPEN,
         binary.CloseChart(PUBLISHER, "USDJPY"),
     ]
-    await _closed(tasks, spawner, usdjpy)
+    await _closed(tasks, spawner, account, execution, usdjpy)
 
 
 async def test_a_chart_the_spawner_keeps_open_is_closed_only_after_a_further_idle_period(clock):
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy = Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy = Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     clock[0] = 1_000.0 + IDLE_S
     hub.close_idle_charts()
 
@@ -843,7 +832,7 @@ async def test_a_chart_the_spawner_keeps_open_is_closed_only_after_a_further_idl
     assert kept == [ACCOUNT_OPEN, EXECUTION_OPEN, close]
     assert sent_to_ea(spawner) == [ACCOUNT_OPEN, EXECUTION_OPEN, close, close]
     assert sent_to_ea(usdjpy) == [binary.Wanted("USDJPY", False, ())]
-    await _closed(tasks, spawner, usdjpy)
+    await _closed(tasks, spawner, account, execution, usdjpy)
 
 
 async def test_close_logs_keep_each_role_and_symbol_pending_until_its_own_answer(clock, caplog):
@@ -881,8 +870,14 @@ async def test_close_logs_keep_each_role_and_symbol_pending_until_its_own_answer
 async def test_after_a_chart_kept_the_next_close_is_sent_a_full_idle_period_later(clock, caplog):
     caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings(chart_idle_seconds=10))
-    spawner, usdjpy = Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy = Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     clock[0] = 1_010.0
     hub.close_idle_charts()
     spawner.put_ea(binary.ChartKept(PUBLISHER, "USDJPY", 1, 0))
@@ -900,14 +895,20 @@ async def test_after_a_chart_kept_the_next_close_is_sent_a_full_idle_period_late
     assert kept == [ACCOUNT_OPEN, EXECUTION_OPEN, close]
     assert sent_to_ea(spawner) == [ACCOUNT_OPEN, EXECUTION_OPEN, close, close]
     assert warnings(caplog) == []
-    await _closed(tasks, spawner, usdjpy)
+    await _closed(tasks, spawner, account, execution, usdjpy)
 
 
 async def test_a_publisher_saying_hello_while_its_close_is_pending_is_not_revived(clock, caplog):
     caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy, again = Peer(), Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy, again = Peer(), Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     clock[0] = 1_000.0 + IDLE_S
     hub.close_idle_charts()
     await settle()
@@ -930,13 +931,19 @@ async def test_a_publisher_saying_hello_while_its_close_is_pending_is_not_revive
     ]
     assert sent_to_ea(again) == [binary.Wanted("USDJPY", False, ())]
     assert warnings(caplog) == []
-    await _closed(tasks, spawner)
+    await _closed(tasks, spawner, account, execution)
 
 
 async def test_a_hello_once_its_chart_has_closed_starts_its_idle_period(clock):
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy, reopened = Peer(), Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy, reopened = Peer(), Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     clock[0] = 1_000.0 + IDLE_S
     hub.close_idle_charts()
     await usdjpy.close()
@@ -960,7 +967,7 @@ async def test_a_hello_once_its_chart_has_closed_starts_its_idle_period(clock):
     close = binary.CloseChart(PUBLISHER, "USDJPY")
     assert early == [ACCOUNT_OPEN, EXECUTION_OPEN, close]
     assert sent_to_ea(spawner) == [ACCOUNT_OPEN, EXECUTION_OPEN, close, close]
-    await _closed(tasks, spawner, reopened)
+    await _closed(tasks, spawner, account, execution, reopened)
 
 
 async def test_a_close_neither_ended_nor_kept_within_its_bound_is_sent_again_once_per_bound(
@@ -968,8 +975,14 @@ async def test_a_close_neither_ended_nor_kept_within_its_bound_is_sent_again_onc
 ):
     caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy = Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy = Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     sent = 1_000.0 + IDLE_S
     clock[0] = sent
     hub.close_idle_charts()
@@ -995,14 +1008,20 @@ async def test_a_close_neither_ended_nor_kept_within_its_bound_is_sent_again_onc
     resent = warnings(caplog)
     assert len(resent) == 2
     assert all("publisher" in warning and "USDJPY" in warning for warning in resent)
-    await _closed(tasks, spawner, usdjpy)
+    await _closed(tasks, spawner, account, execution, usdjpy)
 
 
 async def test_a_pending_close_of_a_chart_in_use_again_ends_at_its_bound_unsent(clock, caplog):
     caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy = Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy = Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     sent = 1_000.0 + IDLE_S
     clock[0] = sent
     hub.close_idle_charts()
@@ -1024,15 +1043,16 @@ async def test_a_pending_close_of_a_chart_in_use_again_ends_at_its_bound_unsent(
     assert in_use == [ACCOUNT_OPEN, EXECUTION_OPEN, close]
     assert sent_to_ea(spawner) == [ACCOUNT_OPEN, EXECUTION_OPEN, close, close]
     assert warnings(caplog) == []
-    await _closed(tasks, spawner, usdjpy)
+    await _closed(tasks, spawner, account, execution, usdjpy)
 
 
 async def test_a_close_that_overflows_the_spawners_queue_leaves_no_close_pending(clock):
     hub = Hub(CLOCK, settings(ea_queue_bound=1))
-    execution = Peer()
+    account, execution = Peer(), Peer()
     stuck, gbpusd, usdjpy, xauusd = Peer(stuck=True), Peer(), Peer(), Peer()
     tasks = await _spawning(
         hub,
+        (account, ChartRole.ACCOUNT, "EURUSD"),
         (execution, ChartRole.EXECUTION, "EURUSD"),
         (stuck, SPAWNER, "EURUSD"),
         (gbpusd, PUBLISHER, "GBPUSD"),
@@ -1061,9 +1081,9 @@ async def test_a_close_that_overflows_the_spawners_queue_leaves_no_close_pending
     await settle()
 
     assert stuck.closed == (ws_server.OVERFLOW, "queue overflow")
-    assert early == [ACCOUNT_OPEN]
-    assert sent_to_ea(spawner) == [ACCOUNT_OPEN, binary.CloseChart(PUBLISHER, "XAUUSD")]
-    await _closed(tasks, spawner, gbpusd, usdjpy, again, execution)
+    assert early == []
+    assert sent_to_ea(spawner) == [binary.CloseChart(PUBLISHER, "XAUUSD")]
+    await _closed(tasks, spawner, gbpusd, usdjpy, again, account, execution)
 
 
 async def test_a_chart_asked_for_and_never_served_is_closed_and_withdrawn_once_out_of_use(
@@ -1072,8 +1092,13 @@ async def test_a_chart_asked_for_and_never_served_is_closed_and_withdrawn_once_o
     caplog.set_level(logging.INFO, logger="mt5connector.server.ws_server")
     hub = Hub(CLOCK, settings())
     queued = queued_to_eas(hub)
-    spawner = Peer()
-    tasks = await _greeted(hub, (spawner, SPAWNER, "EURUSD"))
+    spawner, account, execution = Peer(), Peer(), Peer()
+    tasks = await _greeted(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+    )
     key = (PUBLISHER, "USDJPY")
     requested = hub.use_chart(key)
 
@@ -1083,29 +1108,39 @@ async def test_a_chart_asked_for_and_never_served_is_closed_and_withdrawn_once_o
     in_use = sent_to_ea(spawner)
     clock[0] = 1_900.0
     hub.close_idle_charts()
-    withdrawn = key not in hub._requested and key not in hub._sent
+    clock[0] = 1_931.0
+    hub.close_idle_charts()
     again = hub.use_chart(key)
     await delivered(queued, spawner)
 
     assert (requested, again) == (ChartState.REQUESTED, ChartState.REQUESTED)
-    assert in_use == [ACCOUNT_OPEN, EXECUTION_OPEN, binary.OpenChart(*key)]
-    assert withdrawn
+    assert in_use == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(*key)] * 2
     assert sent_to_ea(spawner) == [
         ACCOUNT_OPEN,
         EXECUTION_OPEN,
+        binary.OpenChart(*key),
         binary.OpenChart(*key),
         binary.CloseChart(*key),
         binary.OpenChart(*key),
     ]
     assert len([r for r in caplog.records if "never served" in r.getMessage()]) == 1
-    await _closed(tasks.values(), spawner)
+    await _closed(tasks.values(), spawner, account, execution)
 
 
 async def test_a_chart_asked_for_and_never_served_stays_while_a_consumer_subscribes(clock):
     hub = Hub(CLOCK, settings())
     queued = queued_to_eas(hub)
-    spawner, consumer = Peer(), Peer()
-    tasks = list((await _greeted(hub, (spawner, SPAWNER, "EURUSD"))).values())
+    spawner, account, execution, consumer = Peer(), Peer(), Peer(), Peer()
+    tasks = list(
+        (
+            await _greeted(
+                hub,
+                (spawner, SPAWNER, "EURUSD"),
+                (account, ChartRole.ACCOUNT, "EURUSD"),
+                (execution, ChartRole.EXECUTION, "EURUSD"),
+            )
+        ).values()
+    )
     hub.use_chart((PUBLISHER, "USDJPY"))
     tasks.append(asyncio.create_task(hub.handler(consumer)))
     consumer.put_frame(binary.AdapterHello())
@@ -1116,12 +1151,11 @@ async def test_a_chart_asked_for_and_never_served_stays_while_a_consumer_subscri
     hub.close_idle_charts()
     await delivered(queued, spawner)
 
-    assert sent_to_ea(spawner) == [
-        ACCOUNT_OPEN,
-        EXECUTION_OPEN,
-        binary.OpenChart(PUBLISHER, "USDJPY"),
-    ]
-    await _closed(tasks, spawner, consumer)
+    assert (
+        sent_to_ea(spawner)
+        == [ACCOUNT_OPEN, EXECUTION_OPEN] + [binary.OpenChart(PUBLISHER, "USDJPY")] * 3
+    )
+    await _closed(tasks, spawner, account, execution, consumer)
 
 
 async def test_an_ea_leaving_a_chart_out_of_use_has_the_spawner_close_it(clock, caplog):
@@ -1165,8 +1199,14 @@ async def test_an_ea_leaving_a_chart_used_within_the_idle_period_has_it_requeste
 async def test_an_ea_leaving_while_its_close_is_pending_is_not_closed_again(clock):
     hub = Hub(CLOCK, settings())
     queued = queued_to_eas(hub)
-    spawner, usdjpy = Peer(), Peer()
-    tasks = await _greeted(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy = Peer(), Peer(), Peer(), Peer()
+    tasks = await _greeted(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
 
     clock[0] = 1_900.0
     hub.close_idle_charts()
@@ -1179,13 +1219,19 @@ async def test_an_ea_leaving_while_its_close_is_pending_is_not_closed_again(cloc
         EXECUTION_OPEN,
         binary.CloseChart(PUBLISHER, "USDJPY"),
     ]
-    await _closed(tasks.values(), spawner)
+    await _closed(tasks.values(), spawner, account, execution)
 
 
 async def test_a_subscription_arriving_while_its_publishers_close_is_pending(clock):
     hub = Hub(CLOCK, settings())
-    spawner, usdjpy, consumer = Peer(), Peer(), Peer()
-    tasks = await _spawning(hub, (spawner, SPAWNER, "EURUSD"), (usdjpy, PUBLISHER, "USDJPY"))
+    spawner, account, execution, usdjpy, consumer = Peer(), Peer(), Peer(), Peer(), Peer()
+    tasks = await _spawning(
+        hub,
+        (spawner, SPAWNER, "EURUSD"),
+        (account, ChartRole.ACCOUNT, "EURUSD"),
+        (execution, ChartRole.EXECUTION, "EURUSD"),
+        (usdjpy, PUBLISHER, "USDJPY"),
+    )
     try:
         clock[0] = 1_000.0 + IDLE_S
         hub.close_idle_charts()
@@ -1205,14 +1251,17 @@ async def test_a_subscription_arriving_while_its_publishers_close_is_pending(clo
             clock[0] = 1_000.0 + IDLE_S + step
             hub.close_idle_charts()
         await settle()
-        assert sent_to_ea(spawner) == [
-            ACCOUNT_OPEN,
-            EXECUTION_OPEN,
-            binary.CloseChart(PUBLISHER, "USDJPY"),
-            binary.OpenChart(PUBLISHER, "USDJPY"),
-        ]
+        assert (
+            sent_to_ea(spawner)
+            == [
+                ACCOUNT_OPEN,
+                EXECUTION_OPEN,
+                binary.CloseChart(PUBLISHER, "USDJPY"),
+            ]
+            + [binary.OpenChart(PUBLISHER, "USDJPY")] * 3
+        )
     finally:
-        await _closed(tasks, spawner, usdjpy, consumer)
+        await _closed(tasks, spawner, account, execution, usdjpy, consumer)
 
 
 # ── The broker's repeated and skipped hours ───────────────────────────────────

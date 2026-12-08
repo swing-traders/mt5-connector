@@ -162,9 +162,25 @@ async def test_the_account_chart_is_kept_past_the_idle_period(account_hub, monke
         ws_server, "time", SimpleNamespace(monotonic=lambda: future, time=time.time)
     )
     hub.close_idle_charts()
+    assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
     with pytest.raises(TimeoutError):
         await spawner.received(timeout=0.05)
     assert (await health_of(port))[1]["result"]["account"] is True
+
+
+async def test_the_idle_sweep_sends_the_startup_opens_again_until_their_eas_say_hello(
+    account_hub,
+):
+    hub, port, spawner, consumer, peers = account_hub
+    hub.close_idle_charts()
+    assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
+    assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
+    await connect_account(port, peers)
+    await eventually(lambda: health(port)[1]["result"]["account"])
+    hub.close_idle_charts()
+    assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
+    with pytest.raises(TimeoutError):
+        await spawner.received(timeout=0.05)
 
 
 async def test_account_disconnect_fails_its_read_and_requests_the_chart_again(account_hub):

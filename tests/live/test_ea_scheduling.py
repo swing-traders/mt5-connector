@@ -8,7 +8,7 @@ from http import HTTPStatus
 from statistics import median
 
 import pytest
-from certification import ProbeCommand, container_log_time, health, listed_charts, until
+from certification import SAFETY_TIMEOUT_S, ProbeCommand, health, listed_charts, until
 from test_hub_certification import live as live
 from test_hub_certification import subscribe, symbols_for, unsubscribe
 from test_hub_certification import throwaway as throwaway
@@ -26,7 +26,6 @@ from test_hub_live import (
 
 from mt5connector.client.errors import EaError, NotServed
 from mt5connector.client.hub import HubSession
-from mt5connector.server.ws_server import _CLOSE_BOUND_S, _FAILED_HOLD_RETRIES, _IDLE_SWEEP_S
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import Stream, Subscription
 
@@ -116,16 +115,6 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
     async with loaded_charts(session, throwaway, 96) as (old, candidates):
         last_slot, fresh = candidates[:2]
         since = time.time()
-        retry_s = float(
-            await throwaway.run(
-                "exec",
-                throwaway.container,
-                "python3",
-                "-c",
-                "import os; from mt5connector.server.settings import read_hub_settings; "
-                "print(read_hub_settings(os.environ).retry_after_s)",
-            )
-        )
         try:
             await session.subscribe(Subscription(Stream.TICKS, last_slot))
             await until(
@@ -141,19 +130,12 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             await session.subscribe(Subscription(Stream.TICKS, fresh))
             log = await until(
                 lambda: throwaway.logs(since),
-                lambda text: f"cannot open '{fresh}': the terminal refused a chart at 99" in text
+                lambda text: f"cannot open '{fresh}': ChartOpen failed: 4105" in text
                 and f"cannot open the publisher chart of {fresh}" in text,
-                POLL_S + calls.READ_DEADLINE_S,
+                SAFETY_TIMEOUT_S,
                 "the terminal's capacity refusal and the hub's warning",
             )
             assert "spawner" in log
-            failed_at = next(
-                container_log_time(line)
-                for line in log.splitlines()
-                if f"cannot open the publisher chart of {fresh}" in line
-            )
-            hold_s = _FAILED_HOLD_RETRIES * retry_s
-            assert time.time() < failed_at + hold_s, "the fixture missed the failure hold"
             with pytest.raises(EaError) as refused:
                 await session.request(calls.Call.SYMBOL_INFO_TICK, symbol=fresh)
             assert refused.value.last_error != 0
@@ -167,33 +149,38 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
                         "price": 0.00001,
                     }
                 )
+            # The refused last slot is withdrawn first, so the one freed slot meets one wanted
+            # symbol.
+            await unsubscribe(session, [last_slot])
+            await until(
+                lambda: throwaway.logs(since),
+                lambda text: f"the publisher chart of {last_slot}, asked for and never served, out "
+                "of use for" in text,
+                SAFETY_TIMEOUT_S,
+                "the refused last slot's open withdrawn",
+            )
             released = old[-1]
             await unsubscribe(session, [released])
-            # Retained close bookkeeping + idle grace + the next sweep.
-            close_s = _CLOSE_BOUND_S + throwaway.idle_seconds + _IDLE_SWEEP_S
             await until(
                 lambda: health(HUB_URL),
                 lambda result: result[1]["result"]["chart_count"] < 99,
-                close_s,
+                SAFETY_TIMEOUT_S,
                 "a released chart's capacity",
             )
-            await asyncio.sleep(max(0, failed_at + hold_s - time.time()))
             freed_at = time.time()
-            recovery = asyncio.create_task(
-                session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=fresh)
+            # The failure stands until the spawner's next answer: the idle sweep sends the
+            # subscribed chart's open again, and its opening clears the failure.
+            await until(
+                lambda: throwaway.logs(freed_at),
+                lambda text: f"the spawner opened the publisher chart of {fresh}" in text
+                or f"publisher EA for {fresh} connected:" in text,
+                SAFETY_TIMEOUT_S,
+                "the failed publisher's open after capacity is released",
             )
-            try:
-                await until(
-                    lambda: throwaway.logs(freed_at),
-                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text
-                    or f"publisher EA for {fresh} connected:" in text,
-                    hold_s,
-                    "the held publisher's open after capacity is released",
-                )
-                await asyncio.wait_for(recovery, retry_s + calls.READ_DEADLINE_S)
-            finally:
-                recovery.cancel()
-                await asyncio.gather(recovery, return_exceptions=True)
+            await asyncio.wait_for(
+                session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=fresh),
+                SAFETY_TIMEOUT_S,
+            )
             status, body = await health(HUB_URL)
             assert status is HTTPStatus.OK and body["result"]["spawner"], body
             assert "pong is overdue" not in await throwaway.logs(since)

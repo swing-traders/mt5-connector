@@ -24,6 +24,9 @@ from mt5connector.server.ws_server import Hub, serve_hub
 MAX_AGE_S = 0.2
 SAMPLE_EVERY_S = 0.04
 
+# Readiness waits guard against a hang, independently of sample freshness.
+SAFETY_TIMEOUT_S = 60
+
 
 def settings(**overrides) -> HubSettings:
     """The hub's default settings but for a short sample max age, and what a test overrides."""
@@ -97,10 +100,19 @@ def sample(symbol: str, *, connected=True, skew_s=0) -> binary.ServerTime:
 @contextlib.asynccontextmanager
 async def verified(port: int, symbol="EURUSD"):
     """A spawner relaying a live sample every SAMPLE_EVERY_S, held until the hub's clock is
-    verified; yields the spawner."""
+    verified; yields the spawner, which passes over the account and execution opens the hub
+    sends again while no EA serves those charts."""
     spawner = await FakeEa.connect(port, ChartRole.SPAWNER, symbol)
     assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, symbol)
     assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, symbol)
+    spawner.ignore(
+        frozenset(
+            {
+                binary.OpenChart(ChartRole.ACCOUNT, symbol),
+                binary.OpenChart(ChartRole.EXECUTION, symbol),
+            }
+        )
+    )
 
     async def relay():
         with contextlib.suppress(websockets.ConnectionClosed):
@@ -111,7 +123,7 @@ async def verified(port: int, symbol="EURUSD"):
     task = asyncio.create_task(relay())
     try:
         await eventually(
-            lambda: health(port)[1]["result"]["clock"] is not None, timeout=MAX_AGE_S * 10
+            lambda: health(port)[1]["result"]["clock"] is not None, timeout=SAFETY_TIMEOUT_S
         )
         yield spawner
     finally:
@@ -121,7 +133,7 @@ async def verified(port: int, symbol="EURUSD"):
 def health(port: int) -> tuple[int, dict]:
     request = urllib.request.Request(f"http://127.0.0.1:{port}/health")
     try:
-        with urllib.request.urlopen(request, timeout=1) as response:
+        with urllib.request.urlopen(request, timeout=SAFETY_TIMEOUT_S) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as refused:
         return refused.code, json.loads(refused.read())
@@ -141,7 +153,7 @@ async def verified_by(ea: FakeEa):
     task = asyncio.create_task(relay())
     try:
         await eventually(
-            lambda: health(port)[1]["result"]["clock"] is not None, timeout=MAX_AGE_S * 10
+            lambda: health(port)[1]["result"]["clock"] is not None, timeout=SAFETY_TIMEOUT_S
         )
         yield ea
     finally:

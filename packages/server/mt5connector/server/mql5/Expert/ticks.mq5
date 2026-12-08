@@ -153,12 +153,15 @@ datetime g_barOpens[];
 long g_openedCharts[];
 ENUM_CHART_ROLE g_openedRoles[];
 string g_openedSymbols[];
+// The chart count at the terminal's last 4105 refusal, 0 once cleared; reported, it gates no open.
 uint g_limitRefusedAt = 0;
 
 // Chart teardown and template loading finish after the call returns.
 ENUM_HUB_FRAME g_chartFrameKinds[];
 ENUM_CHART_ROLE g_chartFrameRoles[];
 string g_chartFrameSymbols[];
+// Zero is fresh, positive counts chart rounds to wait, and -1 permits a held open's retry.
+int g_chartFrameRounds[];
 
 // The charts the spawner closed that the terminal may still list, each with its symbol and when it
 // was closed, by GetTickCount64. A synchronous chart call on a chart being torn down blocks the
@@ -4021,6 +4024,13 @@ void Sweep()
         }
         if (g_cleanupChart == -1)
         {
+            for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+            {
+                if (g_chartFrameRounds[i] > 1)
+                    g_chartFrameRounds[i]--;
+                else if (g_chartFrameRounds[i] == 1)
+                    g_chartFrameRounds[i] = -1;
+            }
             ArraySwap(g_unallocatedSeen, g_unallocatedThisRound);
             ArrayResize(g_unallocatedThisRound, 0);
             ArrayResize(g_unreadCharts, 0);
@@ -4125,7 +4135,7 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long una
     }
 }
 
-void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
+bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
 {
     int opened = OpenedIndex(role, symbol);
     if (opened >= 0 && !Listed(g_openedCharts[opened]))
@@ -4134,19 +4144,18 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
         opened = -1;
     }
     const uint count = ChartCount();
-    if (count < g_limitRefusedAt)
-        g_limitRefusedAt = 0;
     ENUM_CHART_OPEN_CALL failing = OPEN_CALL_NONE;
     int error = 0;
     long unallocated = -1;
     if (opened < 0)
         unallocated = UnallocatedChart(symbol);
+    if (rounds > 0 && opened < 0 && unallocated < 0)
+        return false;
     if (opened >= 0)
     {
         PrintFormat("ticks: the %s chart of '%s' is loading its EA", ChartRoleName(role), symbol);
     }
-    else if (unallocated < 0
-             && (count >= CHARTS_MAX || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt)))
+    else if (unallocated < 0 && count >= CHARTS_MAX)
     {
         failing = OPEN_CALL_LIMIT;
         error = ERR_CHART_CANNOT_OPEN;
@@ -4173,6 +4182,9 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
             }
             else
             {
+                if (rounds == -1 && unallocated < 0)
+                    PrintFormat("ticks: retrying the %s chart open of '%s' after a cursor round",
+                                ChartRoleName(role), symbol);
                 CreateChart(role, symbol, unallocated, failing, error);
                 if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_CANNOT_OPEN)
                     g_limitRefusedAt = count;
@@ -4183,18 +4195,20 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
     {
         SendChartOpened(role, symbol);
     }
+    else if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_NO_REPLY)
+    {
+        // A round already in progress cannot establish that this open made no chart.
+        rounds = g_cleanupPhase == CLEANUP_CHARTS && g_cleanupStarted ? 2 : 1;
+        PrintFormat("ticks: holding the %s chart open of '%s' after ChartOpen error %d",
+                    ChartRoleName(role), symbol, error);
+        SendChartStatus();
+        return false;
+    }
     else
     {
         if (failing == OPEN_CALL_LIMIT)
-        {
-            if (g_limitRefusedAt > 0)
-                PrintFormat("ticks: cannot open '%s': the terminal refused a chart at %u listed "
-                            "(chart capacity %u, limit %d)", symbol, g_limitRefusedAt, count,
-                            CHARTS_MAX);
-            else
-                PrintFormat("ticks: cannot open '%s': chart capacity is %u "
-                            "(the terminal's chart limit is %d)", symbol, count, CHARTS_MAX);
-        }
+            PrintFormat("ticks: cannot open '%s': chart capacity is %u "
+                        "(the terminal's chart limit is %d)", symbol, count, CHARTS_MAX);
         else if (failing == OPEN_CALL_CHART_OPEN)
             PrintFormat("ticks: cannot open '%s': ChartOpen failed: %d "
                         "(the terminal's chart limit is %d)", symbol, error, CHARTS_MAX);
@@ -4213,6 +4227,7 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
         SendChartFailed(role, symbol, error);
     }
     SendChartStatus();
+    return true;
 }
 
 // Close the chart of the role and symbol; while the account holds positions or pending orders on
@@ -4331,15 +4346,30 @@ void OnChartFrame(const ENUM_HUB_FRAME kind, BinaryReader &reader)
         QueueChartFrame(kind, role, symbol);
 }
 
+// One open is queued per role and symbol: a repeat joins it, keeping a held open's wait, and a
+// close removes it.
 void QueueChartFrame(const ENUM_HUB_FRAME kind, const ENUM_CHART_ROLE role, const string symbol)
 {
+    for (int i = ArraySize(g_chartFrameKinds) - 1; i >= 0; i--)
+    {
+        if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && g_chartFrameRoles[i] == role
+            && g_chartFrameSymbols[i] == symbol)
+        {
+            if (kind == HUB_FRAME_OPEN_CHART)
+                return;
+            else
+                ForgetChartFrame(i);
+        }
+    }
     const int n = ArraySize(g_chartFrameKinds);
     ArrayResize(g_chartFrameKinds, n + 1);
     ArrayResize(g_chartFrameRoles, n + 1);
     ArrayResize(g_chartFrameSymbols, n + 1);
+    ArrayResize(g_chartFrameRounds, n + 1);
     g_chartFrameKinds[n] = kind;
     g_chartFrameRoles[n] = role;
     g_chartFrameSymbols[n] = symbol;
+    g_chartFrameRounds[n] = 0;
 }
 
 void ForgetChartFrame(const int i)
@@ -4347,12 +4377,16 @@ void ForgetChartFrame(const int i)
     ArrayRemove(g_chartFrameKinds, i, 1);
     ArrayRemove(g_chartFrameRoles, i, 1);
     ArrayRemove(g_chartFrameSymbols, i, 1);
+    ArrayRemove(g_chartFrameRounds, i, 1);
 }
 
 // A fresh open waits only on its own symbol's teardown.
-bool PrepareOpen(const string symbol)
+bool PrepareOpen(const int i)
 {
-    return !HasClosingChart(symbol);
+    return !HasClosingChart(g_chartFrameSymbols[i])
+           && (g_chartFrameRounds[i] <= 0
+               || OpenedIndex(g_chartFrameRoles[i], g_chartFrameSymbols[i]) >= 0
+               || UnallocatedChart(g_chartFrameSymbols[i]) >= 0);
 }
 
 void ServeChartFrame()
@@ -4372,7 +4406,7 @@ void ServeChartFrame()
             priorClose = g_chartFrameKinds[j] == HUB_FRAME_CLOSE_CHART
                          && g_chartFrameSymbols[j] == g_chartFrameSymbols[i];
         if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && !priorClose
-            && PrepareOpen(g_chartFrameSymbols[i]))
+            && PrepareOpen(i))
         {
             if (nextOpen < 0)
                 nextOpen = i;
@@ -4390,15 +4424,14 @@ void ServeChartFrame()
         && OpenedIndex(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]) < 0
         && UnallocatedChart(g_chartFrameSymbols[nextOpen]) < 0)
     {
-        const uint count = ChartCount();
-        closingAtLimit = count >= CHARTS_MAX
-                         || (g_limitRefusedAt > 0 && count >= g_limitRefusedAt);
+        closingAtLimit = ChartCount() >= CHARTS_MAX;
     }
     ObserveStep(PASS_OPEN, openedAt);
     if (nextOpen >= 0 && !closingAtLimit)
     {
-        OpenChart(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]);
-        ForgetChartFrame(nextOpen);
+        if (OpenChart(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen],
+                      g_chartFrameRounds[nextOpen]))
+            ForgetChartFrame(nextOpen);
     }
     const ulong closedAt = GetTickCount64();
     if (!g_chartCloseUsed)

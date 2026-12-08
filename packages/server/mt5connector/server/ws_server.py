@@ -3,10 +3,9 @@ true UTC, routes or answers every request, and has the spawner open and close th
 
 State: the connections that said hello — each consumer's subscriptions, indexed by symbol and
 stream, and each EA's chart role and symbol — and each one's queue of frames not yet sent; the EA
-serving each role and symbol, and the wanted frame last told each publisher; the spawner; the chart
-requests held for a role and symbol no EA serves, and those the spawner was sent; the MQL5 error the
-spawner met on each chart it failed to open, and when, standing for the failure hold or until that
-chart opens or its EA says hello; when each chart was last in use, and when the spawner was last
+serving each role and symbol, and the wanted frame last told each publisher; the spawner; the MQL5
+error of the spawner's last failure to open each chart, standing until the spawner answers that
+chart opened or its EA says hello; when each chart was last in use, and when the spawner was last
 told to close each chart whose close is pending, which outlives the chart's EA; the closes the
 re-sync owns; the UTC open of the last bar fanned out of each series; the latest commission schedule
 and trading sessions relayed for each symbol; the floors learned from ranges answers; the pending
@@ -72,10 +71,6 @@ from mt5connector.server.wire.push_wire import (
 OVERFLOW = 4008
 _IDLE_SWEEP_S = 5
 _CLOSE_BOUND_S = 30
-# How long the spawner's failure to open a chart stands, in the consumers' retry delays: every
-# consumer deferred on the chart asks again within one and is answered the failure.
-_FAILED_HOLD_RETRIES = 2
-_ERR_CHART_NO_REPLY = 4102
 _HOUR_S = 3_600
 # The roles one EA serves for the whole terminal, whatever its chart's symbol.
 _TERMINAL_ROLES = (ChartRole.SPAWNER, ChartRole.ACCOUNT, ChartRole.EXECUTION)
@@ -155,9 +150,7 @@ class Hub:
         self._told: dict[str, binary.Wanted] = {}
         self._spawner: object | None = None
         self._chart_status: binary.ChartStatus | None = None
-        self._requested: set[ChartKey] = set()
-        self._sent: set[ChartKey] = set()
-        self._failed: dict[ChartKey, tuple[int, float]] = {}
+        self._failed: dict[ChartKey, int] = {}
         self._used: dict[ChartKey, float] = {}
         self._close_sent: dict[ChartKey, float] = {}
         self._resync_closing: set[ChartKey] = set()
@@ -197,25 +190,26 @@ class Hub:
                 self._resync_closing.add(key)
                 self._close_chart(key, now)
             return False
-        if key in self._failed:
-            self._requested.discard(key)
-        if key in self._requested:
-            self._request_chart(key)
+        elif key not in self._failed and (
+            key in self._used or self._in_use(key, now, include_resync=False)
+        ):
+            # A recorded use outlives the idle grace until the chart is closed, so a long spawner
+            # outage cannot release the re-sync while its open is unanswered.
+            self.use_chart(key)
             return False
-        return True
+        else:
+            return True
 
     def _resync_request(self, call: calls.Call, arguments: dict) -> bool:
-        """Sends the pass's read once its history EA serves the requested chart."""
+        """Uses the pass's history chart, sending the pass's read once its EA serves it; a failure
+        to open it fails the attempt when the spawner answers it, not at the read."""
         key = (ChartRole.HISTORY, arguments["symbol"])
-        if self._failure_stands(key, time.monotonic()):
-            return False
         if key in self._close_sent:
             if key in self._served:
                 return False
             self._close_sent.pop(key, None)
             self._resync_closing.discard(key)
-        state = self.use_chart(key)
-        if key in self._served or state is ChartState.FAILED:
+        if self.use_chart(key) is ChartState.PUBLISHED:
             self._send(
                 _PassRead(arguments["symbol"]),
                 -1,
@@ -224,7 +218,8 @@ class Hub:
                 arguments["symbol"],
             )
             return True
-        return False
+        else:
+            return False
 
     def start(self) -> None:
         """Arms the clock gate's bootstrap window."""
@@ -271,21 +266,24 @@ class Hub:
             return None
 
     def use_chart(self, key: ChartKey) -> ChartState:
-        """Records a use of the chart of a role and symbol, and requests it while no EA serves it
-        and the spawner's failure to open it does not stand."""
-        now = time.monotonic()
-        self._used[key] = now
+        """Records a use of the chart of a role and symbol, and while no EA serves it sends the
+        spawner its open; failed while the spawner's last answer for it is a failure."""
+        self._used[key] = time.monotonic()
         if key in self._served:
             return ChartState.PUBLISHED
-        elif self._failure_stands(key, now):
-            return ChartState.FAILED
         else:
             self._request_chart(key)
-            return ChartState.REQUESTED
+            if key in self._failed:
+                return ChartState.FAILED
+            else:
+                return ChartState.REQUESTED
 
     def close_idle_charts(self) -> None:
-        """Closes idle symbol charts, withdraws their unused opens, and renews pending closes past
-        their bound; the spawner, account and execution charts stay open."""
+        """Sends again the open of each chart in use that no EA serves, closes idle symbol charts
+        and withdraws their unused opens, and renews pending closes past their bound; the spawner,
+        account and execution charts stay open, and the account and execution charts are in use
+        while a spawner is connected. A running re-sync's history chart opens only through the
+        re-sync's own uses."""
         self._finish_resync_closes()
         now = time.monotonic()
         # The spawner is read per key: a close that overflows its queue drops it mid-sweep.
@@ -307,14 +305,19 @@ class Hub:
                         _CLOSE_BOUND_S,
                     )
                     self._close_chart(key, now)
-        for key in sorted(self._served.keys() | (self._requested - self._failed.keys()), key=str):
+        for key in sorted(
+            self._served.keys() | self._used.keys() | {(ChartRole.ACCOUNT, None), _EXECUTION},
+            key=str,
+        ):
             chart_role, symbol = key
-            if (
-                self._spawner is not None
-                and chart_role not in _TERMINAL_ROLES
-                and key not in self._close_sent
-                and not self._in_use(key, now)
-            ):
+            if self._spawner is None or key in self._close_sent:
+                pass
+            elif chart_role in (ChartRole.ACCOUNT, ChartRole.EXECUTION) or self._in_use(key, now):
+                if key not in self._served and not (
+                    chart_role is ChartRole.HISTORY and self._resync.running(symbol)
+                ):
+                    self._request_chart(key)
+            elif chart_role not in _TERMINAL_ROLES:
                 if key in self._served:
                     logger.info(
                         "the %s chart of %s out of use for %d s: closing it",
@@ -330,8 +333,6 @@ class Hub:
                         symbol,
                         self._settings.chart_idle_seconds,
                     )
-                    self._requested.discard(key)
-                    self._sent.discard(key)
                 self._close_chart(key, now)
 
     # ── Frames ────────────────────────────────────────────────────────────────
@@ -388,19 +389,13 @@ class Hub:
             self._served[ea.key] = ws
             if ea.chart_role is ChartRole.SPAWNER:
                 self._spawner = ws
-                self._sent.clear()
                 for key in list(self._close_sent):
                     if key not in self._resync_closing:
                         del self._close_sent[key]
-                if (ChartRole.ACCOUNT, None) not in self._served:
-                    self._requested.add((ChartRole.ACCOUNT, None))
-                if _EXECUTION not in self._served:
-                    self._requested.add(_EXECUTION)
-                for key in sorted(self._requested):
-                    self._request_chart(key)
+                for key in ((ChartRole.ACCOUNT, None), _EXECUTION):
+                    if key not in self._served:
+                        self._request_chart(key)
             else:
-                self._requested.discard(ea.key)
-                self._sent.discard(ea.key)
                 self._failed.pop(ea.key, None)
                 # The terminal drops a closing chart's EA's socket before it unloads the EA, which
                 # says hello again in between: that hello is no use.
@@ -598,25 +593,19 @@ class Hub:
             logger.info("the spawner opened the %s chart of %s", frame.chart_role, frame.symbol)
             self._failed.pop(key, None)
         elif isinstance(frame, binary.ChartFailed):
-            self._sent.discard(key)
-            # A no-reply open can still create a chart; its next use asks the spawner again.
-            if frame.error != _ERR_CHART_NO_REPLY:
-                logger.warning(
-                    "the spawner cannot open the %s chart of %s: MQL5 error %d (chart status %s)",
-                    frame.chart_role,
-                    frame.symbol,
-                    frame.error,
-                    self._chart_status,
-                )
-                self._failed[key] = (frame.error, time.monotonic())
-                if frame.chart_role is ChartRole.HISTORY:
-                    for pending in self._requests.all():
-                        if (
-                            isinstance(pending.consumer, _PassRead)
-                            and pending.symbol == frame.symbol
-                        ):
-                            self._requests.remove(pending)
-                    self._resync.chart_failed(frame.symbol, frame.error, int(time.time()))
+            logger.warning(
+                "the spawner cannot open the %s chart of %s: MQL5 error %d (chart status %s)",
+                frame.chart_role,
+                frame.symbol,
+                frame.error,
+                self._chart_status,
+            )
+            self._failed[key] = frame.error
+            if frame.chart_role is ChartRole.HISTORY:
+                for pending in self._requests.all():
+                    if isinstance(pending.consumer, _PassRead) and pending.symbol == frame.symbol:
+                        self._requests.remove(pending)
+                self._resync.chart_failed(frame.symbol, frame.error, int(time.time()))
         else:
             logger.info(
                 "the spawner keeps the %s chart of %s open: %d positions, %d pending orders",
@@ -634,39 +623,20 @@ class Hub:
     def _close_chart(self, key: ChartKey, now: float) -> None:
         # Recorded first: a send that overflows the spawner's queue drops it, clearing every close.
         self._close_sent[key] = now
+        # A closed chart's earlier uses leave the idle sweep nothing to send or withdraw.
+        self._used.pop(key, None)
         logger.info("chart close pending: %s %s", *key)
         self._to_ea(self._spawner, binary.CloseChart(*key))
 
     def _request_chart(self, key: ChartKey) -> None:
-        """Holds a chart request until its EA says hello, sending it to the spawner once per spawner
-        connection and not while its failure to open the chart stands; a failure past its hold is
-        dropped first."""
-        now = time.monotonic()
-        self._requested.add(key)
-        if key in self._failed and not self._failure_stands(key, now):
-            chart_role, symbol = key
-            mql5_error, failed_at = self._failed.pop(key)
-            logger.info(
-                "the %s chart of %s failed to open %d s ago with MQL5 error %d: asking the spawner "
-                "again",
-                chart_role,
-                symbol,
-                now - failed_at,
-                mql5_error,
-            )
-        if self._spawner is not None and key not in self._sent and key not in self._failed:
-            self._sent.add(key)
+        """Sends the spawner the chart's open while a spawner is connected; the spawner merges a
+        repeat with the open it has queued."""
+        if self._spawner is not None:
             chart_role, symbol = key
             if chart_role in _TERMINAL_ROLES:
                 symbol = self._eas[self._spawner].symbol
             logger.info("chart open sent: %s %s", chart_role, symbol)
             self._to_ea(self._spawner, binary.OpenChart(chart_role, symbol))
-
-    def _failure_stands(self, key: ChartKey, now: float) -> bool:
-        """Whether the spawner's failure to open the chart is within its hold."""
-        failed = self._failed.get(key)
-        hold_s = _FAILED_HOLD_RETRIES * self._settings.retry_after_s
-        return failed is not None and now - failed[1] < hold_s
 
     def _finish_resync_closes(self) -> None:
         for key in list(self._resync_closing):
@@ -1032,7 +1002,7 @@ class Hub:
     def _chart_failed(self, ws, client_id: int, key: ChartKey, wait: calls.Wait) -> None:
         """Refuses a request whose chart failed to open, carrying its MQL5 error."""
         chart_role, symbol = key
-        mql5_error, _failed_at = self._failed[key]
+        mql5_error = self._failed[key]
         if chart_role is ChartRole.ACCOUNT:
             message = f"the account chart failed to open: MQL5 error {mql5_error}"
         else:
@@ -1192,7 +1162,6 @@ class Hub:
                 if ea.chart_role is ChartRole.SPAWNER:
                     self._spawner = None
                     self._chart_status = None
-                    self._sent.clear()
                     for key in list(self._close_sent):
                         if key not in self._resync_closing:
                             del self._close_sent[key]
@@ -1205,7 +1174,7 @@ class Hub:
                     if ea.key in self._resync_closing:
                         pass
                     elif self._in_use(ea.key, now, include_resync=ea.key not in self._close_sent):
-                        self._request_chart(ea.key)
+                        self.use_chart(ea.key)
                     elif self._spawner is not None and ea.key not in self._close_sent:
                         logger.info(
                             "%s EA for %s left its chart out of use: closing it",

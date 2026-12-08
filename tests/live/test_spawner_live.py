@@ -132,7 +132,7 @@ async def publishers(session, control, count):
     held = names[:count]
     deadline = time.monotonic() + 1200
     try:
-        # Each publisher's reads re-send an open that got 4102.
+        # A 4102 sends no chart_failed; the spawner holds the open until adoption or a cursor retry.
         await asyncio.wait_for(
             certification_cases.subscribe(session, held), max(0, deadline - time.monotonic())
         )
@@ -342,7 +342,7 @@ async def test_duplicate_publisher_closes_its_stray(scenario):
         await certification_cases.unsubscribe(session, [symbol])
 
 
-async def test_publisher_capacity_latches_and_clears(scenario):
+async def test_publisher_capacity_refuses_at_the_limit_and_opens_once_released(scenario):
     session, _, control, url = scenario
     names = await certification_cases.symbols_for(session, 100, control)
     unused = iter(names)
@@ -350,8 +350,8 @@ async def test_publisher_capacity_latches_and_clears(scenario):
     wanted = []
     since = time.time()
     try:
-        latched = False
-        while not latched:
+        at_limit = False
+        while not at_limit:
             for symbol in unused:
                 wanted.append(symbol)
                 await session.subscribe(Subscription(Stream.TICKS, symbol))
@@ -367,7 +367,8 @@ async def test_publisher_capacity_latches_and_clears(scenario):
                 await publisher_ready(session, symbol)
             else:
                 raise AssertionError("the terminal refused no chart before the symbols ran out")
-            # A 4102 open's bare chart counts toward the refusal until the spawner closes it.
+            # A 4102 open's bare chart counts toward the refusal until its held open adopts it or,
+            # with no open holding it, the spawner closes it.
             await until(
                 control.observations,
                 lambda rows: Counter(
@@ -378,8 +379,8 @@ async def test_publisher_capacity_latches_and_clears(scenario):
                 "the unallocated charts' cleanup",
             )
             _, body = await health(url)
-            latched = body["result"]["chart_limit"]
-            if not latched:
+            at_limit = body["result"]["chart_limit"]
+            if not at_limit:
                 await certification_cases.unsubscribe(session, [wanted.pop()])
         status, body = await health(url)
         assert status is HTTPStatus.OK, body
@@ -391,13 +392,24 @@ async def test_publisher_capacity_latches_and_clears(scenario):
         refused = next(unused)
         wanted.append(refused)
         await session.subscribe(Subscription(Stream.TICKS, refused))
-        log = await until(
+        await until(
             lambda: control.logs(since),
-            lambda text: f"cannot open '{refused}': the terminal refused a chart at 99" in text,
+            lambda text: f"cannot open '{refused}': ChartOpen failed: 4105" in text
+            or f"cannot open '{refused}': chart capacity is" in text,
             SAFETY_TIMEOUT_S,
-            "the latched refusal",
+            "the next open's refusal at the limit",
         )
-        assert "PASS_CHART_OPEN" not in log, log
+        # The fill's refused subscription is withdrawn first, so the one freed slot meets one
+        # wanted symbol.
+        withdrawn = wanted.pop(-2)
+        await session.unsubscribe(Subscription(Stream.TICKS, withdrawn))
+        await until(
+            lambda: control.logs(since),
+            lambda text: f"the publisher chart of {withdrawn}, asked for and never served, out of "
+            "use for" in text,
+            SAFETY_TIMEOUT_S,
+            "the fill's refused open withdrawn",
+        )
         released = wanted[0]
         before = (await control.observations())[-1].microseconds
         await session.unsubscribe(Subscription(Stream.TICKS, released))
@@ -416,19 +428,15 @@ async def test_publisher_capacity_latches_and_clears(scenario):
             lambda: health(url),
             lambda result: not result[1]["result"]["chart_limit"],
             SAFETY_TIMEOUT_S,
-            "the cleared chart-limit latch",
+            "the cleared chart-limit refusal",
         )
-        following = next(unused)
-        wanted.append(following)
-        await session.subscribe(Subscription(Stream.TICKS, following))
+        # The refused subscription's open is sent again by the hub's idle sweep.
         log = await until(
             lambda: control.logs(since),
-            lambda text: f"ticks: opened the publisher chart of '{following}'" in text
-            or f"cannot open '{following}'" in text,
+            lambda text: f"ticks: opened the publisher chart of '{refused}'" in text,
             SAFETY_TIMEOUT_S,
-            "the next open's result",
+            "the refused publisher's open once capacity is released",
         )
-        assert f"cannot open '{following}'" not in log, log
         lines = log.splitlines()
         closed = next(
             index
@@ -438,7 +446,7 @@ async def test_publisher_capacity_latches_and_clears(scenario):
         opened = next(
             index
             for index, line in enumerate(lines)
-            if f"ticks: opened the publisher chart of '{following}'" in line
+            if f"ticks: opened the publisher chart of '{refused}'" in line
         )
         assert closed < opened, log
     finally:
