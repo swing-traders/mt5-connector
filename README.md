@@ -385,7 +385,7 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 
 ## Releases
 
-### 0.21.0+st
+### 0.30.0+st
 
 - Carried from 0.20.3+st: malformed account figures and unknown account modes raise `MalformedAnswer`, a subclass of `MT5ConnectionError`.
 - The client requires `nautilus_trader==1.231.0+st.39`.
