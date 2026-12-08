@@ -771,7 +771,7 @@ Compile `tests/live/chart_probe.mq5` with the image's `MetaEditor64.exe`, from a
 | `MT5_CERT_RESYNC_SYMBOL` | an actively quoted symbol with no tick store or re-sync record on this throwaway |
 | `MT5_CERT_CEILING` | `1` selects the once-per-certification ceiling case |
 
-The re-sync case completes the watched symbol's first terminal-source history download, then records its actual `*/ticks/<symbol>/*.tkc` files and the full `resync.json` record before waiting for dispatch. A historical first tick alone does not establish a due live month. The case reads the resulting history close from the terminal log and fails if the chart is no longer listed when it requests the other symbol.
+The re-sync case completes the watched symbol's first history download, observes its re-sync and history-close request, then subscribes another symbol and waits for its publisher's chart-open acknowledgement and EA hello under the shared safety timeout. It records the actual `*/ticks/<symbol>/*.tkc` files and the full `resync.json` record. The hub tests prove the other symbol's open is sent while the re-sync's history close is unanswered; the fifteen-close live case proves a fresh open waits behind at most one queued close.
 
 The ceiling case runs once on the demo login, with at least 96 unused fully tradable symbols. It opens 86 publisher charts, retires 15 of them and subscribes 10 fresh symbols, so the terminal lists at most 99 charts even before any close finishes; it reads no history, and its setup runs under one 1200-second bound.
 

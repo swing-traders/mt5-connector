@@ -1372,6 +1372,41 @@ async def test_resync_close_defers_history_without_sending_or_reopening(
             await other.close()
 
 
+async def test_a_resyncs_pending_history_close_does_not_hold_another_symbols_open(
+    tmp_path, clock, run_server, caplog
+):
+    caplog.set_level(logging.INFO)
+    month_file(tmp_path)
+    record(tmp_path, {"202611": clock[0]})
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
+            request = await ea.request(timeout=SWEEP_BOUND_S)
+            await ea.send(answer(request.request_id, calls.Call.RANGES, (100_000, [], 0)))
+            assert (await consumer.received(timeout=SWEEP_BOUND_S)).error is None
+
+            clock[0] = epoch("2026-11-10T23:00:00")
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            assert "re-sync of EURUSD: due 202611" in caplog.text
+            assert "chart close pending: history EURUSD" in caplog.messages
+
+            await consumer.ask(2, calls.Call.SYMBOL_INFO_TICK, symbol="AUDCAD")
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+                ChartRole.PUBLISHER, "AUDCAD"
+            )
+            response = await consumer.received(timeout=SWEEP_BOUND_S)
+            assert response.request_id == 2
+            assert response.error.kind is binary.ErrorKind.NO_PUBLISHER
+            assert "chart close answered: history EURUSD" not in caplog.messages
+        finally:
+            await consumer.close()
+            await ea.close()
+
+
 async def test_a_terminal_request_is_routed_until_its_months_are_deleted_and_syncing_until_measured(
     tmp_path, clock, run_server
 ):

@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import re
-import signal
 import time
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -26,7 +25,6 @@ from certification import (
     journal_event_time,
     listed_charts,
     observed_pending,
-    pending_chart_close,
     publisher_ready,
     retained_publisher_closes,
     selected_symbols,
@@ -391,9 +389,8 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
 
 
 @asynccontextmanager
-async def resync_teardown_overlap(session, throwaway):
-    """Asserts that an unrelated publisher opens while the re-sync symbol's history close, after
-    the first download the body reads, is still pending."""
+async def resync_then_fresh_publisher(session, throwaway):
+    """Checks that a fresh publisher opens and says hello after the body's first history read."""
     assert_history_symbol(throwaway.resync_symbol)
     fresh = (await symbols_for(session, 1, throwaway))[0]
     since = time.time()
@@ -415,66 +412,32 @@ async def resync_teardown_overlap(session, throwaway):
         assert (
             not prepared["files"] and not prepared["recorded"]
         ), "the re-sync setup requires a symbol with no tick store or first-download record"
-        terminal = await throwaway.terminal_host_pid()
-        async with throwaway.follow_logs(since) as stream:
-
-            async def follow_until(ending, description):
-                while True:
-                    raw = await stream.readline()
-                    assert raw, f"hub log follower ended before {description}"
-                    if raw.decode().rstrip().endswith(ending):
-                        return
-
-            async def open_while_pending():
-                await follow_until(
-                    f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}",
-                    "the re-sync close",
-                )
-                await session.subscribe(Subscription(Stream.TICKS, fresh))
-                await follow_until(
-                    f"chart open sent: {ChartRole.PUBLISHER} {fresh}",
-                    "the unrelated publisher's open",
-                )
-                os.kill(terminal, signal.SIGCONT)
-                log = await until(
-                    lambda: throwaway.logs(since),
-                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text,
-                    SAFETY_TIMEOUT_S,
-                    "the unrelated publisher's chart-open acknowledgement",
-                )
-                lines = log.splitlines()
-                opened = next(
-                    index
-                    for index, line in enumerate(lines)
-                    if line.endswith(f"chart open sent: {ChartRole.PUBLISHER} {fresh}")
-                )
-                before_open = "\n".join(lines[:opened])
-                assert f"re-sync of {throwaway.resync_symbol}:" in before_open
-                assert pending_chart_close(
-                    before_open, ChartRole.HISTORY, throwaway.resync_symbol
-                ), "the re-sync close was answered before the unrelated open"
-
-            opening = asyncio.create_task(open_while_pending())
-            try:
-                yield
-                # The terminal answers the close faster than the follower and a subscription reach
-                # the hub; stopped before the next sweep sends it, it holds the close pending.
-                os.kill(terminal, signal.SIGSTOP)
-                await asyncio.wait_for(opening, SAFETY_TIMEOUT_S)
-                snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
-                print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
-            finally:
-                os.kill(terminal, signal.SIGCONT)
-                if not opening.done():
-                    opening.cancel()
-                await asyncio.gather(opening, return_exceptions=True)
+        yield
+        async with asyncio.timeout(SAFETY_TIMEOUT_S):
+            await until(
+                lambda: throwaway.logs(since),
+                lambda text: f"re-sync of {throwaway.resync_symbol}:" in text
+                and f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}" in text,
+                SAFETY_TIMEOUT_S,
+                "the re-sync's history close",
+            )
+            await session.subscribe(Subscription(Stream.TICKS, fresh))
+            await until(
+                lambda: throwaway.logs(since),
+                lambda text: f"the spawner opened the publisher chart of {fresh}" in text
+                and f"publisher EA for {fresh} connected:" in text,
+                SAFETY_TIMEOUT_S,
+                "the unrelated publisher's chart-open acknowledgement and hello",
+            )
+            snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
+            print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
     finally:
         await unsubscribe(session, [fresh])
 
 
-async def test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(live, throwaway):
+async def test_a_fresh_publisher_opens_and_says_hello_after_history_read(live, throwaway):
     session, _ = live
-    async with resync_teardown_overlap(session, throwaway):
+    async with resync_then_fresh_publisher(session, throwaway):
         ranges = await session.deferring(
             Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
         )

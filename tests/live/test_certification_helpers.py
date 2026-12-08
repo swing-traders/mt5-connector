@@ -2,10 +2,7 @@
 
 import asyncio
 import json
-import os
-import signal
 import sys
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
@@ -30,7 +27,6 @@ from certification import (
     journal_after,
     journal_event_time,
     listed_charts,
-    pending_chart_close,
     publisher_ready,
     retained_publisher_closes,
     until,
@@ -328,75 +324,50 @@ async def test_fresh_publisher_selection_excludes_the_history_symbols(monkeypatc
     assert await hub_certification.symbols_for(object(), 1, control) == ["OTHER"]
 
 
-async def test_overlap_is_verified_while_the_canonical_history_read_is_deferred(monkeypatch):
-    resumed = asyncio.Event()
-    subscribed = asyncio.Event()
-    reader = asyncio.StreamReader()
-    reader.feed_data(f"INFO chart close pending: history {COLD_READ_SYMBOL}\n".encode())
+@pytest.mark.parametrize("missing", ["acknowledgement", "hello"])
+async def test_a_fresh_publisher_waits_for_its_open_and_hello_after_history(monkeypatch, missing):
+    observed = asyncio.Event()
+    acknowledgement = "INFO the spawner opened the publisher chart of OTHER"
+    hello = "INFO publisher EA for OTHER connected: test-peer"
     log = "\n".join(
         [
             f"INFO re-sync of {COLD_READ_SYMBOL}: due",
             f"INFO chart close pending: history {COLD_READ_SYMBOL}",
-            "INFO chart open sent: publisher OTHER",
-            "INFO the spawner opened the publisher chart of OTHER",
             f"INFO chart close answered: history {COLD_READ_SYMBOL}",
+            hello if missing == "acknowledgement" else acknowledgement,
         ]
     )
 
-    @asynccontextmanager
-    async def follow_logs(since):
-        yield reader
+    async def logs(since):
+        observed.set()
+        return log
 
-    async def history(*args, **kwargs):
-        await resumed.wait()
-        return SimpleNamespace(result=SimpleNamespace(first_tick=1))
-
-    async def subscribe(*args):
-        reader.feed_data(b"INFO chart open sent: publisher OTHER\n")
-        subscribed.set()
-
-    signals = []
-    monkeypatch.setattr(os, "kill", lambda pid, sent: signals.append((pid, sent)))
-    session = SimpleNamespace(deferring=history, subscribe=subscribe, unsubscribe=AsyncMock())
+    session = SimpleNamespace(
+        deferring=AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(first_tick=1))),
+        subscribe=AsyncMock(),
+    )
     control = SimpleNamespace(
         resync_symbol=COLD_READ_SYMBOL,
         container="owned-test",
-        terminal_host_pid=AsyncMock(return_value=4242),
         run=AsyncMock(return_value='{"files": [], "recorded": false}'),
-        follow_logs=follow_logs,
-        logs=AsyncMock(return_value=log),
+        logs=logs,
         history_snapshot=AsyncMock(return_value={}),
     )
     monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=["OTHER"]))
+    monkeypatch.setattr(hub_certification, "unsubscribe", AsyncMock())
     pending = asyncio.create_task(
-        hub_certification.test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(
+        hub_certification.test_a_fresh_publisher_opens_and_says_hello_after_history_read(
             (session, object()), control
         )
     )
     try:
-        await asyncio.wait_for(subscribed.wait(), 1)
-        control.logs.assert_awaited_once()
+        await asyncio.wait_for(observed.wait(), SAFETY_TIMEOUT_S)
+        assert not pending.done()
+        log += "\n" + (acknowledgement if missing == "acknowledgement" else hello)
+        assert await asyncio.wait_for(pending, SAFETY_TIMEOUT_S) is None
     finally:
-        resumed.set()
-        await pending
-    assert signals[-1] == (4242, signal.SIGCONT), "the stopped terminal was left stopped"
-
-
-def test_pending_close_log_is_keyed_by_role_and_symbol_and_reopens_after_a_new_send():
-    log = "\n".join(
-        [
-            "INFO chart close pending: history EURUSD",
-            "INFO chart close pending: publisher EURUSD",
-            "INFO chart close answered: publisher EURUSD",
-            "INFO chart close answered: history EURUSD.a",
-        ]
-    )
-    assert pending_chart_close(log, ChartRole.HISTORY, "EURUSD")
-    assert not pending_chart_close(log, ChartRole.PUBLISHER, "EURUSD")
-    log += "\nINFO chart close answered: history EURUSD"
-    assert not pending_chart_close(log, ChartRole.HISTORY, "EURUSD")
-    log += "\nINFO chart close pending: history EURUSD"
-    assert pending_chart_close(log, ChartRole.HISTORY, "EURUSD")
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 async def test_log_follower_is_closed_with_its_fixture(monkeypatch):
@@ -723,7 +694,7 @@ async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypa
     if case == "cold-read":
         reading = history_busy.cold_symbol(session, control, "USDJPY.a")
     elif case == "re-sync":
-        reading = hub_certification.test_a_resyncs_own_teardown_does_not_hold_another_symbols_open(
+        reading = hub_certification.test_a_fresh_publisher_opens_and_says_hello_after_history_read(
             (session, object()), control
         )
     else:
