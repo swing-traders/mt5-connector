@@ -362,7 +362,7 @@ async def test_outcomes_asked_while_no_execution_ea_is_connected_are_deferred_an
         reply = await consumer.received()
         requested = await spawner.received()
 
-        assert (reply.error.kind, reply.error.retry_after_ms) == (ErrorKind.NO_PUBLISHER, 5_000)
+        assert (reply.error.kind, reply.error.retry_after_ms) == (ErrorKind.NO_PUBLISHER, 1_000)
         assert reply.error.message == "no execution EA is connected; chart requested"
         assert requested == EXECUTION_OPEN
         await consumer.close()

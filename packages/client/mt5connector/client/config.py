@@ -47,7 +47,7 @@ class MT5Config:
     update_instruments_interval_mins: PositiveInt | None = 60
     reconnect_initial_delay_s: float = RECONNECT_INITIAL_DELAY_S
     reconnect_max_delay_s: float = RECONNECT_MAX_DELAY_S
-    timeout_s: float = 10.0
+    timeout_s: float = 60.0
 
     # Required: defaulted only so that a config without one is refused as an MT5ConfigError.
     ws_url: str | None = None

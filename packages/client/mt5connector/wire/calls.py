@@ -26,7 +26,7 @@ EA_BUSY_ID = 0
 # that can take minutes, so a request waits behind those queued before it.
 HISTORY_BUSY_S = 900
 # How long a deferred request waits before it is asked again, by default.
-RETRY_AFTER_S = 5.0
+RETRY_AFTER_S = 1.0
 # The most result bytes an EA's answer part carries, which keeps its frame within the hub's 1 MiB
 # message limit.
 PART_BYTES = 1_000_000

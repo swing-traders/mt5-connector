@@ -76,7 +76,7 @@ async def test_account_reads_defer_until_its_hello_and_health_names_the_missing_
     await consumer.ask(1, calls.Call.ACCOUNT_INFO)
     refused = await consumer.received()
     assert refused.error.kind is ErrorKind.NO_PUBLISHER
-    assert refused.error.retry_after_ms == 5_000
+    assert refused.error.retry_after_ms == 1_000
 
     ea = await connect_account(port, peers)
     await consumer.ask(2, calls.Call.ACCOUNT_INFO)

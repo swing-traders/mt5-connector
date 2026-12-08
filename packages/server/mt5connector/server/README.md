@@ -124,7 +124,7 @@ Every request is answered once, by a result or an error, and nothing comes after
 | `timeout` | hub | no | the EA answered nothing by the call's deadline; logged as an error, and a later answer dropped with a warning |
 | `ea_error` | EA, hub | no | the EA could not perform the call, its MQL5 error the answer's `last_error`; or the spawner failed to open the chart the call needs, or the last relay a hub-answered call reads was refused |
 
-- The deferring kinds carry `MT5_HISTORY_RETRY_SECONDS` as `retry_after_ms` when the hub answers them; a session's `deferring` asks again after that delay until it is answered otherwise or its caller cancels.
+- The deferring kinds carry `MT5_HISTORY_RETRY_SECONDS` as `retry_after_ms` when the hub answers them, 1000 ms by default; the EA's deferrals also carry 1000 ms. A session's `deferring` asks again after that delay until it is answered otherwise or its caller cancels.
 - A command is served now or refused now, never deferred, held or handed to a busy EA. Every order, amend and cancel goes to the login's execution EA whatever the state of its symbol's publisher, whose chart is no prerequisite. `not_served` guards a state normal trading does not reach: the spawner opens the execution chart at its hello, and `/health` waits for it. A command refused is refused unsent at once; the execution EA connecting later never replays it. No order is refused for an earlier order's verdict outstanding, on any symbol.
 - A call's deadline is its row's `Deadline`, a protocol constant of `calls.py` that binds the hub and the session alike, counted from the moment the request is sent:
 
@@ -321,7 +321,7 @@ The entrypoint reads `MT5_MAX_BARS` and the hub the rest from the environment on
 | `MT5_CLOCK_SAMPLE_MAX_AGE_SECONDS` | how long a server-time sample stays fresh, and how long the terminal must stay connected before one verifies the clock | `30` |
 | `MT5_CLOCK_BOOTSTRAP_SECONDS` | how long after start a verification is due before the hub logs its absence | `120` |
 | `MT5_CLOCK_CHECK_SECONDS` | interval between re-verifications of the broker's clock | `300` |
-| `MT5_HISTORY_RETRY_SECONDS` | the delay a deferring answer gives, and how long a chart-open failure stands: twice it | `5` |
+| `MT5_HISTORY_RETRY_SECONDS` | the delay a hub deferring answer gives | `1` |
 | `MT5_HUB_CONSUMER_QUEUE_BOUND` | the most frames queued for a consumer; one more closes it | `10000` |
 | `MT5_HUB_EA_QUEUE_BOUND` | the most frames queued for an EA; a request past it is answered `overflow`, any other frame closes it | `10000` |
 | `MT5_HUB_PENDING_BOUND` | the most requests of one consumer pending at once; one more is answered `overflow` | `1000` |
