@@ -45,7 +45,7 @@ class Requests:
         self._expire = expire
         self._pending: dict[int, Pending] = {}
         self._asked_by: dict[object, int] = {}
-        self._next_id = 1
+        self._next_id = calls.EA_BUSY_ID + 1
 
     def add(
         self,
@@ -80,6 +80,18 @@ class Requests:
         EA's keepalive tolerance to it."""
         pending.busy_until = time.monotonic() + bound_s + calls.BUSY_MARGIN_S
         pending.deadline = pending.busy_until
+        self._arm(pending)
+
+    def hold(self, pending: Pending, until: float) -> None:
+        """Moves a request's deadline to the end of its EA's hold."""
+        pending.deadline = until
+        self._arm(pending)
+
+    def release(self, pending: Pending) -> None:
+        """Gives a request its served call's deadline counted from now; a busy it was given before
+        no longer holds it."""
+        pending.busy_until = None
+        pending.deadline = time.monotonic() + _deadline_s(pending.served.wait)
         self._arm(pending)
 
     def remove(self, pending: Pending) -> None:

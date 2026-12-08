@@ -19,9 +19,11 @@ from .push_wire import ChartRole
 READ_DEADLINE_S = 5.0
 COMMAND_DEADLINE_S = 1.0
 BUSY_MARGIN_S = 10.0
-# A history request's deadline from the moment it is sent, and the bound of the busy its history EA
-# renews while it is pending: the EA serves one request at a time, each blocking in the terminal's
-# calls, and a request queued behind another's call hears no busy until that call returns.
+# The request id of a busy for the whole EA, which no request carries: the hub numbers its requests
+# from 1.
+EA_BUSY_ID = 0
+# A history request's deadline: its EA serves one request at a time, each a measurement and reads
+# that can take minutes, so a request waits behind those queued before it.
 HISTORY_BUSY_S = 900
 # How long a deferred request waits before it is asked again, by default.
 RETRY_AFTER_S = 5.0

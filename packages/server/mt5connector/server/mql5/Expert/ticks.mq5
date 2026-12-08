@@ -39,8 +39,14 @@ input bool TimeOrders = false;
 #define BUSY_PAUSE_S (1 + BUSY_MARGIN_S)
 // Service bound beyond the documented wait: https://www.mql5.com/en/docs/series/copyticks.
 #define BUSY_COPY_TICKS_S 180
-// Service bound beyond the documented wait: https://www.mql5.com/en/docs/series/timeseries_access.
+// Service bound beyond the documented wait of a timeseries read (CopyRates, iTime, iBarShift):
+// https://www.mql5.com/en/docs/series/timeseries_access.
 #define BUSY_COPY_RATES_S 180
+// A chart property read (ChartGetString, ChartSymbol) waits on the chart's queued commands:
+// https://www.mql5.com/en/docs/chart_operations/chartgetstring.
+#define BUSY_CHART_READ_S 60
+// ChartOpen, ChartClose and SymbolSelect, which no MT5 page bounds: well past the slowest seen.
+#define BUSY_TERMINAL_CALL_S 30
 // Service bound; no wait is specified: https://www.mql5.com/en/docs/trading/historyselect.
 #define BUSY_HISTORY_SELECT_S 180
 // Row construction between calls, which no MT5 page bounds: a work-clock bound renewed while the
@@ -216,10 +222,15 @@ int g_outcomeNext = 0;
 
 // ── Frames to the hub ────────────────────────────────────────────────────────────────────────────
 
+// When the last build busy went out, on the EA's tick clock; 0 once any other frame has, since that
+// frame ended the build busy's hold at the hub.
+ulong g_buildBusyAt = 0;
+
 // Sends a frame while connected; a frame holding a string too long for its length prefix is not
 // sent.
 void Send(BinaryWriter &frame)
 {
+    g_buildBusyAt = 0;
     if (frame.failed)
     {
         Print("ticks: a frame holding a string too long for the protocol is not sent");
@@ -466,11 +477,12 @@ void SendChartKept(const ENUM_CHART_ROLE role, const string symbol, const int po
     Send(frame);
 }
 
-// Tells the hub this EA is about to wait on a request for at most `boundSeconds`
-void SendBusy(const ulong requestId, const uint boundSeconds)
+// Tells the hub this EA is about to block for at most `boundSeconds`, which holds every request
+// waiting on it, read or not, until the EA's next frame.
+void SendBusy(const uint boundSeconds)
 {
     BinaryWriter frame;
-    frame.Begin(HUB_FRAME_BUSY, 0, requestId);
+    frame.Begin(HUB_FRAME_BUSY, 0, HUB_EA_BUSY_ID);
     frame.U32(boundSeconds);
     frame.Seal(0);
     Send(frame);
@@ -785,14 +797,14 @@ void AnswerHistoryOrders(RequestArguments &arguments, Answer &answer)
     {
         // A ticket the history does not hold answers no record, its error the answer's.
         const ulong ticket = (ulong)arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_TICKET);
-        BusyAccountCall(BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         ResetLastError();
         if (HistoryOrderSelect(ticket))
             AnswerHistoryOrder(answer, ticket);
     }
     else if (arguments.Has(HUB_ARG_HISTORY_ORDERS_GET_POSITION))
     {
-        BusyAccountCall(BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         ResetLastError();
         if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_POSITION)))
             AnswerSelectedOrders(answer);
@@ -801,7 +813,7 @@ void AnswerHistoryOrders(RequestArguments &arguments, Answer &answer)
     }
     else
     {
-        BusyAccountCall(BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         ResetLastError();
         if (HistorySelect((datetime)arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_DATE_FROM),
                           (datetime)arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_DATE_TO)))
@@ -843,14 +855,14 @@ void AnswerHistoryDeals(RequestArguments &arguments, Answer &answer)
     {
         // A ticket the history does not hold answers no record, its error the answer's.
         const ulong ticket = (ulong)arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_TICKET);
-        BusyAccountCall(BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         ResetLastError();
         if (HistoryDealSelect(ticket))
             AnswerDeal(answer, ticket);
     }
     else if (arguments.Has(HUB_ARG_HISTORY_DEALS_GET_POSITION))
     {
-        BusyAccountCall(BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         ResetLastError();
         if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_POSITION)))
             AnswerSelectedDeals(answer);
@@ -859,7 +871,7 @@ void AnswerHistoryDeals(RequestArguments &arguments, Answer &answer)
     }
     else
     {
-        BusyAccountCall(BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         ResetLastError();
         if (HistorySelect((datetime)arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_DATE_FROM),
                           (datetime)arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_DATE_TO)))
@@ -953,13 +965,6 @@ public:
 };
 AccountRequest *g_account[];
 
-// A synchronous selection blocks every request waiting on this EA.
-void BusyAccountCall(const uint bound)
-{
-    for (int i = 0; i < ArraySize(g_account); i++)
-        SendBusy(g_account[i].id, bound);
-}
-
 void DropAllAccount()
 {
     for (int i = 0; i < ArraySize(g_account); i++)
@@ -982,7 +987,6 @@ void StartAccount(const ulong requestId, const ENUM_HUB_CALL call, const uint co
         const int n = ArraySize(g_account);
         ArrayResize(g_account, n + 1);
         g_account[n] = r;
-        SendBusy(r.id, BUSY_MARGIN_S);
     }
 }
 
@@ -1184,7 +1188,7 @@ void AnswerPositionDeals(const ulong requestId, RequestArguments &arguments, Ans
                     ERR_INVALID_PARAMETER);
     else
     {
-        SendBusy(requestId, BUSY_HISTORY_SELECT_S);
+        SendBusy(BUSY_HISTORY_SELECT_S);
         if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_DEALS_RECOVER_POSITION)))
             AnswerSelectedDeals(answer);
         else
@@ -1360,22 +1364,13 @@ public:
 
 HistoryRequest *g_history[];
 
-// A series call blocks the turns of the whole history queue.
-void BusyHistoryCall(const uint bound)
-{
-    for (int i = 0; i < ArraySize(g_history); i++)
-        SendBusy(g_history[i].id, bound);
-}
-
-// When the last build busy went out, on the EA's tick clock.
-ulong g_buildBusyAt = 0;
-
-// Tells the hub again that the whole history queue is busy once the last build busy falls due.
+// Tells the hub this EA is building rows, before the first row and again once the last build busy
+// falls due.
 void RenewEveryBusy(const ulong now)
 {
     if (now - g_buildBusyAt >= (ulong)BUSY_BUILD_RENEWAL_S * 1000)
     {
-        BusyHistoryCall(BUSY_BUILD_S);
+        SendBusy(BUSY_BUILD_S);
         g_buildBusyAt = now;
     }
 }
@@ -1560,6 +1555,7 @@ void KeepTicksWithin(MqlTick &rows[], const long fromMsc, const long toMsc)
 
 bool SelectSymbol(const HistoryRequest *r, HistoryRun &run)
 {
+    SendBusy(BUSY_TERMINAL_CALL_S);
     if (!SymbolSelect(r.symbol, true))
         run.Stop(RUN_FAILED, StringFormat("SymbolSelect '%s' failed", r.symbol), GetLastError());
     return run.Going();
@@ -1699,9 +1695,9 @@ int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int ti
 {
     int copied = -1;
     if (IsBarRead(read))
-        BusyHistoryCall(BUSY_COPY_RATES_S);
+        SendBusy(BUSY_COPY_RATES_S);
     else
-        BusyHistoryCall(BUSY_COPY_TICKS_S);
+        SendBusy(BUSY_COPY_TICKS_S);
     ResetLastError();
     switch (read)
     {
@@ -1819,7 +1815,10 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
                     const long left = HISTORY_CALL_SPACING_MS
                                       - (long)((GetMicrosecondCount() - started) / 1000);
                     if (left > 0)
+                    {
+                        SendBusy(BUSY_PAUSE_S);
                         Sleep((int)left);
+                    }
                 }
             }
             else if (loading)
@@ -1828,7 +1827,10 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
                 const long left = HISTORY_CALL_SPACING_MS
                                   - (long)((GetMicrosecondCount() - started) / 1000);
                 if (left > 0)
+                {
+                    SendBusy(BUSY_PAUSE_S);
                     Sleep((int)left);
+                }
             }
             else if (bars && run.lastError == 0 && copied >= 0 && !agreed)
             {
@@ -1890,7 +1892,7 @@ bool KeepWaiting(const HistoryRequest *r, HistoryRun &run, const string late)
 // A second's sleep, then the hub's frames read.
 void Pause()
 {
-    BusyHistoryCall(BUSY_PAUSE_S);
+    SendBusy(BUSY_PAUSE_S);
     Sleep(1000);
     ReadHub();
 }
@@ -1915,7 +1917,7 @@ void DeepRead(const HistoryRequest *r)
 {
     MqlRates rows[];
     const ulong started = GetMicrosecondCount();
-    BusyHistoryCall(BUSY_COPY_RATES_S);
+    SendBusy(BUSY_COPY_RATES_S);
     ResetLastError();
     const int copied = CopyRates(r.symbol, PERIOD_M1, (datetime)BEFORE_HISTORY_SECONDS,
                                  (datetime)(BEFORE_HISTORY_SECONDS + MINUTE_SECONDS), rows);
@@ -2031,7 +2033,7 @@ bool FrameBuilt(const int bars, const long maxbars, const bool known, const long
 void BuildRead(const HistoryRequest *r, const int timeframe, const int period, const string name)
 {
     MqlRates rows[];
-    BusyHistoryCall(BUSY_COPY_RATES_S);
+    SendBusy(BUSY_COPY_RATES_S);
     ResetLastError();
     const int copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe,
                                  (datetime)BEFORE_HISTORY_SECONDS,
@@ -2153,7 +2155,7 @@ bool FirstRow(const HistoryRequest *r, HistoryRun &run, const int timeframe, con
     if (bars > maxbars)
     {
         MqlRates rows[];
-        BusyHistoryCall(BUSY_COPY_RATES_S);
+        SendBusy(BUSY_COPY_RATES_S);
         ResetLastError();
         const int copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (int)(maxbars - 1), 1,
                                      rows);
@@ -2222,6 +2224,7 @@ ENUM_WALK_END WalkForward(const HistoryRequest *r, HistoryRun &run, const int ti
     int reshifts = 0;
     while (walking && run.Going())
     {
+        SendBusy(BUSY_COPY_RATES_S);
         ResetLastError();
         const int i = iBarShift(r.symbol, (ENUM_TIMEFRAMES)timeframe, (datetime)walk.anchor, true);
         walk.error = GetLastError();
@@ -3478,9 +3481,7 @@ void StartHistory(const ulong requestId, const ENUM_HUB_CALL call, RequestArgume
         const int n = ArraySize(g_history);
         ArrayResize(g_history, n + 1);
         g_history[n] = r;
-        SendBusy(r.id, BUSY_MARGIN_S);
-        PrintFormat("ticks: request %I64u, %s: busy for %d s", r.id, Described(r),
-                    BUSY_MARGIN_S);
+        PrintFormat("ticks: request %I64u, %s: queued", r.id, Described(r));
     }
 }
 
@@ -3552,6 +3553,7 @@ void ClearWanted()
 ENUM_TICK_CURSOR_STATE CountCursor(const long cursorMsc, int &cursorCount)
 {
     MqlTick ticks[];
+    SendBusy(BUSY_COPY_TICKS_S);
     ResetLastError();
     const int copied = CopyTicksRange(_Symbol, ticks, COPY_TICKS_INFO, (ulong)cursorMsc,
                                       (ulong)cursorMsc);
@@ -3599,9 +3601,14 @@ void ApplyWanted(const bool wantTicks, const ENUM_TIMEFRAMES &timeframes[])
         ArrayResize(barOpens, n + 1);
         barTimeframes[n] = timeframes[i];
         if (known >= 0)
+        {
             barOpens[n] = g_barOpens[known];
+        }
         else
+        {
+            SendBusy(BUSY_COPY_RATES_S);
             barOpens[n] = iTime(_Symbol, timeframes[i], 0);
+        }
     }
     ArraySwap(g_barTimeframes, barTimeframes);
     ArraySwap(g_barOpens, barOpens);
@@ -3820,6 +3827,7 @@ long UnallocatedChart(const string symbol)
 bool IdentifyChart(const long chart, const string symbol)
 {
     string marker;
+    SendBusy(BUSY_CHART_READ_S);
     ResetLastError();
     if (!ChartGetString(chart, CHART_COMMENT, marker))
         return false;
@@ -3897,6 +3905,7 @@ void CloseUnallocated(const long chart, const string symbol)
     g_chartCloseUsed = true;
     Push(g_sweptCharts, chart);
     PrintFormat("ticks: closing the unallocated chart of '%s' (chart %I64d)", symbol, chart);
+    SendBusy(BUSY_TERMINAL_CALL_S);
     if (ChartClose(chart))
     {
         RememberClosing(chart, symbol);
@@ -3948,6 +3957,7 @@ void CleanupSymbol(const string symbol)
     {
         g_deselectUsed = true;
         ForgetReported(g_heldReported, symbol);
+        SendBusy(BUSY_TERMINAL_CALL_S);
         if (SymbolSelect(symbol, false))
         {
             ForgetReported(g_refusedReported, symbol);
@@ -3978,6 +3988,7 @@ int CursorTemplateRetry()
             && g_openedRoles[i] != ROLE_SPAWNER
             && g_openedTemplateRounds[i] + 1 < g_cleanupRound)
         {
+            SendBusy(BUSY_CHART_READ_S);
             ResetLastError();
             const string expert = ChartGetString(g_cleanupChart, CHART_EXPERT_NAME);
             const int error = GetLastError();
@@ -4012,6 +4023,7 @@ bool InspectChart(const long chart)
     {
         if (known < 0)
         {
+            SendBusy(BUSY_CHART_READ_S);
             ResetLastError();
             const string symbol = ChartSymbol(chart);
             if (symbol != "")
@@ -4164,6 +4176,7 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long una
     long chart = unallocated;
     if (chart < 0)
     {
+        SendBusy(BUSY_TERMINAL_CALL_S);
         ResetLastError();
         const ulong openedAt = GetTickCount64();
         chart = ChartOpen(symbol, PERIOD_M1);
@@ -4229,6 +4242,7 @@ bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
         }
         else
         {
+            SendBusy(BUSY_TERMINAL_CALL_S);
             ResetLastError();
             const ulong selectedAt = GetTickCount64();
             const bool selected = SymbolSelect(symbol, true);
@@ -4315,6 +4329,7 @@ void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
     {
         PrintFormat("ticks: closing the %s chart of '%s' (chart %I64d)", ChartRoleName(role),
                     symbol, chart);
+        SendBusy(BUSY_TERMINAL_CALL_S);
         if (!ChartClose(chart))
         {
             PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d", ChartRoleName(role),
@@ -4335,6 +4350,7 @@ void CloseOwnChart()
 {
     PrintFormat("ticks: another EA serves the %s of '%s'; closing this chart", ChartRoleName(Role),
                 _Symbol);
+    SendBusy(BUSY_TERMINAL_CALL_S);
     if (ChartClose(0))
         g_closing = true;
     else
@@ -4626,6 +4642,7 @@ void PublishCursorTicks()
     // The read starts at the cursor's millisecond, so it takes the ticks of it already consumed on
     // top of a batch of new ones.
     MqlTick ticks[];
+    SendBusy(BUSY_COPY_TICKS_S);
     const int copied = CopyTicks(_Symbol, ticks, COPY_TICKS_INFO, (ulong)g_tickCursorMsc,
                                  (uint)(g_tickCursorCount + TICK_BATCH));
     if (copied < 0)
@@ -4683,6 +4700,7 @@ void PublishBars()
 {
     for (int b = 0; b < ArraySize(g_barTimeframes); b++)
     {
+        SendBusy(BUSY_COPY_RATES_S);
         const datetime open = iTime(_Symbol, g_barTimeframes[b], 0);
         if (open != 0 && open != g_barOpens[b])
         {
@@ -4693,6 +4711,7 @@ void PublishBars()
             else
             {
                 MqlRates rates[];
+                SendBusy(BUSY_COPY_RATES_S);
                 if (CopyRates(_Symbol, g_barTimeframes[b], 1, 1, rates) == 1)
                 {
                     SendBar(g_barTimeframes[b], rates[0]);

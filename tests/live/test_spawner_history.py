@@ -45,16 +45,9 @@ async def test_cold_production_first_tick_matches_native_oracle(scenario, monkey
         bounds = {
             frame.bound_s for frame in observed.received.frames if isinstance(frame, binary.Busy)
         }
-        assert (
-            {history_busy.QUEUE_BUSY_S, history_busy.CALL_BUSY_S}
-            <= bounds
-            <= {
-                history_busy.QUEUE_BUSY_S,
-                history_busy.CALL_BUSY_S,
-                history_busy.WAIT_BUSY_S,
-                35,
-            }
-        ), bounds
+        # A read routed while its EA is held is told only the time left on that hold.
+        assert history_busy.CALL_BUSY_S in bounds, bounds
+        assert max(bounds) <= history_busy.CALL_BUSY_S, bounds
         monkeypatch.setenv("MT5_CERT_FIRST_TICK_SYMBOL", symbol)
         monkeypatch.setenv("MT5_CERT_FIRST_TICK_FROM_MSC", "1")
         await native_first_tick_case((observed, observed.received), control)
