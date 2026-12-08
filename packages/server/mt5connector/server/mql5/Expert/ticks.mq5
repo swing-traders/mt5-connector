@@ -149,10 +149,12 @@ ENUM_TICK_CURSOR_STATE g_tickCursorState = CURSOR_COUNT_PENDING;
 ENUM_TIMEFRAMES g_barTimeframes[];
 datetime g_barOpens[];
 
-// The charts the spawner opened, each with the role and symbol it was opened for.
+// The charts the spawner opened, each with its role, symbol and last template apply's cursor
+// round; a cursor-identified chart starts at zero.
 long g_openedCharts[];
 ENUM_CHART_ROLE g_openedRoles[];
 string g_openedSymbols[];
+ulong g_openedTemplateRounds[];
 // The chart count at the terminal's last 4105 refusal, 0 once cleared; reported, it gates no open.
 uint g_limitRefusedAt = 0;
 
@@ -193,6 +195,7 @@ enum ENUM_CLEANUP_PHASE
 };
 ENUM_CLEANUP_PHASE g_cleanupPhase = CLEANUP_CHARTS;
 bool g_cleanupStarted = false;
+ulong g_cleanupRound = 0;
 bool g_cleanupReportRound = false;
 int g_cleanupListed = 0;
 long g_cleanupChart = -1;
@@ -3666,18 +3669,29 @@ void ForgetKnownChart(const long chart)
     }
 }
 
-void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string symbol)
+void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string symbol,
+                    const ulong templateRound = 0)
 {
     RememberKnownChart(chart, symbol);
     if (g_cleanupPhase == CLEANUP_CHARTS)
         Push(g_listedThisRound, chart);
+    for (int i = 0; i < ArraySize(g_openedCharts); i++)
+    {
+        if (g_openedCharts[i] == chart)
+        {
+            g_openedTemplateRounds[i] = templateRound;
+            return;
+        }
+    }
     const int n = ArraySize(g_openedCharts);
     ArrayResize(g_openedCharts, n + 1);
     ArrayResize(g_openedRoles, n + 1);
     ArrayResize(g_openedSymbols, n + 1);
+    ArrayResize(g_openedTemplateRounds, n + 1);
     g_openedCharts[n] = chart;
     g_openedRoles[n] = role;
     g_openedSymbols[n] = symbol;
+    g_openedTemplateRounds[n] = templateRound;
 }
 
 void ForgetOpened(const long chart)
@@ -3689,6 +3703,7 @@ void ForgetOpened(const long chart)
             ArrayRemove(g_openedCharts, i, 1);
             ArrayRemove(g_openedRoles, i, 1);
             ArrayRemove(g_openedSymbols, i, 1);
+            ArrayRemove(g_openedTemplateRounds, i, 1);
         }
     }
 }
@@ -3951,6 +3966,35 @@ void CleanupSymbol(const string symbol)
     }
 }
 
+// Finds an owned chart with no EA after a full cursor round has elapsed since its template apply.
+int CursorTemplateRetry()
+{
+    if (g_cleanupPhase != CLEANUP_CHARTS || !g_cleanupStarted || g_cleanupChart == -1
+        || IsClosing(g_cleanupChart) || Swept(g_cleanupChart))
+        return -1;
+    for (int i = 0; i < ArraySize(g_openedCharts); i++)
+    {
+        if (g_openedCharts[i] == g_cleanupChart
+            && g_openedRoles[i] != ROLE_SPAWNER
+            && g_openedTemplateRounds[i] + 1 < g_cleanupRound)
+        {
+            ResetLastError();
+            const string expert = ChartGetString(g_cleanupChart, CHART_EXPERT_NAME);
+            const int error = GetLastError();
+            if (error != 0)
+            {
+                Push(g_unreadCharts, g_cleanupChart);
+                g_cleanupReportRound = true;
+                PrintFormat("ticks: leaving chart %I64d unread after an expert name read failed: %d",
+                            g_cleanupChart, error);
+            }
+            else if (expert == "")
+                return i;
+        }
+    }
+    return -1;
+}
+
 bool InspectChart(const long chart)
 {
     if (IsClosing(chart) || Swept(chart) || Allocated(chart))
@@ -4016,6 +4060,7 @@ void Sweep()
     {
         if (!g_cleanupStarted)
         {
+            g_cleanupRound++;
             g_cleanupChart = ChartFirst();
             g_cleanupStarted = true;
             g_cleanupListed = 0;
@@ -4085,6 +4130,34 @@ string TemplateOf(const ENUM_CHART_ROLE role)
         return ChartTemplate;
 }
 
+bool ApplyChartTemplate(const long chart, const ENUM_CHART_ROLE role, const string symbol,
+                        int &error)
+{
+    ResetLastError();
+    const ulong templateAt = GetTickCount64();
+    const bool applied = ChartApplyTemplate(chart, TemplateOf(role));
+    error = GetLastError();
+    ObserveStep(PASS_TEMPLATE_APPLY, templateAt);
+    if (!applied)
+    {
+        ForgetOpened(chart);
+        Push(g_templateFailedCharts, chart);
+        Push(g_templateFailedSymbols, symbol);
+        RememberKnownChart(chart, symbol);
+        if (!KnownStray(chart))
+            Push(g_strayCharts, chart);
+        g_cleanupReportRound = true;
+    }
+    else
+    {
+        RememberOpened(chart, role, symbol, g_cleanupRound);
+        for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
+            if (g_strayCharts[i] == chart)
+                ArrayRemove(g_strayCharts, i, 1);
+    }
+    return applied;
+}
+
 void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long unallocated,
                  ENUM_CHART_OPEN_CALL &failing, int &error)
 {
@@ -4105,27 +4178,12 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long una
     {
         if (unallocated < 0)
             g_limitRefusedAt = 0;
-        ResetLastError();
-        const ulong templateAt = GetTickCount64();
-        const bool applied = ChartApplyTemplate(chart, TemplateOf(role));
-        error = GetLastError();
-        ObserveStep(PASS_TEMPLATE_APPLY, templateAt);
-        if (!applied)
+        if (!ApplyChartTemplate(chart, role, symbol, error))
         {
             failing = OPEN_CALL_TEMPLATE;
-            Push(g_templateFailedCharts, chart);
-            Push(g_templateFailedSymbols, symbol);
-            RememberKnownChart(chart, symbol);
-            if (!KnownStray(chart))
-                Push(g_strayCharts, chart);
-            g_cleanupReportRound = true;
         }
         else
         {
-            RememberOpened(chart, role, symbol);
-            for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
-                if (g_strayCharts[i] == chart)
-                    ArrayRemove(g_strayCharts, i, 1);
             if (unallocated >= 0)
                 PrintFormat("ticks: adopted chart %I64d as the %s chart of '%s'", chart,
                             ChartRoleName(role), symbol);
@@ -4396,6 +4454,9 @@ void ServeChartFrame()
     g_chartCloseUsed = false;
     g_deselectUsed = false;
     ForgetGoneClosing();
+    const ulong inspectedAt = GetTickCount64();
+    const int retry = CursorTemplateRetry();
+    ObserveStep(PASS_CURSOR, inspectedAt);
     const ulong openedAt = GetTickCount64();
     int nextOpen = -1;
     // Only a history open yields its place to the first eligible publisher open.
@@ -4427,7 +4488,29 @@ void ServeChartFrame()
         closingAtLimit = ChartCount() >= CHARTS_MAX;
     }
     ObserveStep(PASS_OPEN, openedAt);
-    if (nextOpen >= 0 && !closingAtLimit)
+    if (retry >= 0
+        && (nextOpen < 0 || closingAtLimit || g_openedRoles[retry] != ROLE_HISTORY
+            || g_chartFrameRoles[nextOpen] != ROLE_PUBLISHER))
+    {
+        const long chart = g_openedCharts[retry];
+        const ENUM_CHART_ROLE role = g_openedRoles[retry];
+        const string symbol = g_openedSymbols[retry];
+        int error = 0;
+        if (ApplyChartTemplate(chart, role, symbol, error))
+        {
+            PrintFormat("ticks: applied the %s template again to chart %I64d of '%s': "
+                        "no EA loaded", ChartRoleName(role), chart, symbol);
+            SendChartOpened(role, symbol);
+        }
+        else
+        {
+            PrintFormat("ticks: cannot open the %s chart of '%s': ChartApplyTemplate "
+                        "failed with error %d", ChartRoleName(role), symbol, error);
+            SendChartFailed(role, symbol, error);
+        }
+        SendChartStatus();
+    }
+    else if (nextOpen >= 0 && !closingAtLimit)
     {
         if (OpenChart(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen],
                       g_chartFrameRounds[nextOpen]))
