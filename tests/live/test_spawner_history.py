@@ -27,7 +27,7 @@ async def test_cold_production_first_tick_matches_native_oracle(scenario, monkey
     try:
         symbol = await history_busy.cold_symbol(observed, control, COLD_READ_SYMBOL)
         since = time.time()
-        async with certification_cases.resync_teardown_overlap(session, control):
+        async with certification_cases.resync_then_fresh_publisher(session, control):
             answer = await synced(observed, calls.Call.RANGES, symbol=symbol)
         oracle = await until(
             lambda: control.first_tick(symbol, from_msc=1),

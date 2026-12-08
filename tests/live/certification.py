@@ -93,16 +93,6 @@ async def publisher_ready(session, symbol):
     return await synced(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
 
 
-def pending_chart_close(log, role, symbol):
-    pending = False
-    for line in log.splitlines():
-        if line.endswith(f"chart close pending: {role} {symbol}"):
-            pending = True
-        elif line.endswith(f"chart close answered: {role} {symbol}"):
-            pending = False
-    return pending
-
-
 def container_log_time(line):
     value = datetime.fromisoformat(line.split(" ", 1)[0])
     if value.tzinfo is None:
