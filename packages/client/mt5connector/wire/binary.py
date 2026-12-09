@@ -322,6 +322,16 @@ class TradeTransaction:
 
 
 @dataclass(frozen=True)
+class CommandResult:
+    """One venue action of an order intent: the MqlTradeRequest the EA sent or built, MT5's
+    MqlTradeResult, and the MQL5 error the send left, 0 when sent."""
+
+    request: dict[str, object]
+    result: dict[str, object]
+    error: int
+
+
+@dataclass(frozen=True)
 class ServerTime:
     """The trade server's time as an EA reads it, on the broker's clock."""
 
@@ -672,6 +682,20 @@ def read_transaction(reader: Reader) -> TradeTransaction:
         read_record(reader, TRADE_TRANSACTION),
         read_record(reader, TRADE_REQUEST),
         read_record(reader, TRADE_RESULT),
+    )
+
+
+def write_command_result(writer: Writer, row: CommandResult) -> None:
+    write_record(writer, TRADE_REQUEST, row.request)
+    write_record(writer, TRADE_RESULT, row.result)
+    writer.i32(row.error)
+
+
+def read_command_result(reader: Reader) -> CommandResult:
+    return CommandResult(
+        read_record(reader, TRADE_REQUEST),
+        read_record(reader, TRADE_RESULT),
+        reader.i32("error"),
     )
 
 

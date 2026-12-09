@@ -26,7 +26,7 @@ from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.portfolio.portfolio import Portfolio
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 from send_double import FailingSend
-from session_double import deal_added, verdict_of
+from session_double import deal_added, ea_requests, verdict_of
 from venue_doubles import (
     account_info,
     listing,
@@ -107,8 +107,9 @@ class NodeHub(HubDouble):
                 return [self.deals[ticket]._asdict()]
             else:
                 return []
-        elif call is Call.ORDER_SEND:
-            return self.order_results.pop(0)._asdict()
+        elif call is Call.SUBMIT:
+            (request,) = ea_requests(call, arguments, {})
+            return [binary.CommandResult(request, self.order_results.pop(0)._asdict(), 0)]
         elif call is Call.OUTCOMES:
             return list(self.outcomes)
         elif call is Call.HISTORY_DEALS_RECOVER:
@@ -262,8 +263,11 @@ class Node:
         return order
 
     def last_request(self) -> dict:
-        sent = self.hub.asked(Call.ORDER_SEND)[-1]
-        return calls.decode_arguments(calls.CALLS[Call.ORDER_SEND], sent)["request"]
+        sent = self.hub.asked(Call.SUBMIT)[-1]
+        (request,) = ea_requests(
+            Call.SUBMIT, calls.decode_arguments(calls.CALLS[Call.SUBMIT], sent), {}
+        )
+        return request
 
     def refusal(self) -> binary.TradeTransaction:
         """The terminal's refusal of the stop sent under request 41."""
@@ -423,7 +427,7 @@ async def test_a_node_trading_one_order_rides_one_connection_and_no_client_build
         asked = [Call(frame.call) for frame in node_hub.requests(0)]
         # The login's confirming read opens the connection.
         assert asked[0] is Call.ACCOUNT_INFO
-        assert {Call.COPY_RATES_RANGE, Call.ORDER_SEND, Call.HISTORY_DEALS_GET} <= set(asked)
+        assert {Call.COPY_RATES_RANGE, Call.SUBMIT, Call.HISTORY_DEALS_GET} <= set(asked)
         assert node_hub.subscribed(0) == [TICKS, TRANSACTIONS, MINUTES]
     finally:
         await node.exec._disconnect()
@@ -476,10 +480,10 @@ async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_a
     classified = []
     real_sent = node.exec._sent
 
-    async def sent(request):
-        outcome = await real_sent(request)
-        classified.append(outcome.outcome)
-        return outcome
+    async def sent(pendings, call, intent):
+        outcomes = await real_sent(pendings, call, intent)
+        classified.extend(outcome.outcome for outcome in outcomes)
+        return outcomes
 
     monkeypatch.setattr(node.exec, "_sent", sent)
     order = node.factory.stop_market(
@@ -505,7 +509,7 @@ async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_a
     await submitting
 
     # Refused before any deadline: a command's is 1 s and a read's 5 s.
-    [(name, after)] = [(name, after) for call, name, after in ended if call is Call.ORDER_SEND]
+    [(name, after)] = [(name, after) for call, name, after in ended if call is Call.SUBMIT]
     assert name == "NotSent" and after < calls.COMMAND_DEADLINE_S
     reads = [(name, after) for call, name, after in ended if call is Call.ACCOUNT_INFO]
     assert reads != []
@@ -527,14 +531,14 @@ async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_a
     )
     reconnected = range(1, len(node.hub.connections))
     assert any(node.hub.asked(Call.ACCOUNT_INFO, connection=i) != [] for i in reconnected)
-    assert node.hub.asked(Call.ORDER_SEND) == []
+    assert node.hub.asked(Call.SUBMIT) == []
 
 
 # ── A reconnect ──────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("kind", ["write failed", "write timed out", "completion lost"])
-@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.ORDER_SEND])
+@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.SUBMIT])
 async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
     node, monkeypatch, call, kind
 ):
@@ -568,12 +572,12 @@ async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
     await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
     await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
     assert all(frame.request_id != original.request_id for frame in node.hub.requests(1))
-    if call is Call.ORDER_SEND:
-        assert node.hub.asked(Call.ORDER_SEND) == [original]
+    if call is Call.SUBMIT:
+        assert node.hub.asked(Call.SUBMIT) == [original]
 
 
 @pytest.mark.parametrize("kind", ["not active", "connection changed", "enqueue failed"])
-@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.ORDER_SEND])
+@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.SUBMIT])
 async def test_a_prewrite_refusal_fails_at_once_and_only_rejects_the_unsent_command(
     node, call, kind
 ):
@@ -599,7 +603,7 @@ async def test_a_prewrite_refusal_fails_at_once_and_only_rejects_the_unsent_comm
     await drop(node.hub)
     await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
     await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
-    assert node.hub.asked(Call.ORDER_SEND) == []
+    assert node.hub.asked(Call.SUBMIT) == []
 
 
 @pytest.mark.parametrize("kind", [None, "write failed", "write timed out", "completion lost"])
@@ -613,13 +617,13 @@ async def test_a_placed_answer_survives_a_late_send_result_and_recovers_its_outc
 
     async def seen(ws, request):
         await served(ws, request)
-        if request.call == Call.ORDER_SEND:
+        if request.call == Call.SUBMIT:
             await node.ticks()
             received.set()
 
     monkeypatch.setattr(node.hub, "_served", seen)
     socket = FailingSend(
-        node.conn.session._ws, Call.ORDER_SEND, kind, received=received, release=release
+        node.conn.session._ws, Call.SUBMIT, kind, received=received, release=release
     )
     node.conn.session._ws = socket
     placing = asyncio.create_task(node.stop_placed())
@@ -637,7 +641,7 @@ async def test_a_placed_answer_survives_a_late_send_result_and_recovers_its_outc
         assert calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)["request_ids"] == (41,)
         await node.conn.session.ask_outstanding()
         assert node.hub.asked(Call.OUTCOMES) == [outcomes]
-        assert len(node.hub.asked(Call.ORDER_SEND)) == 1
+        assert len(node.hub.asked(Call.SUBMIT)) == 1
         assert [name for name in node.names() if name.startswith("Order")] == [
             "OrderSubmitted",
             "OrderRejected",
@@ -672,7 +676,7 @@ async def test_a_prewrite_recovery_refusal_publishes_nothing_and_leaves_placed_o
     assert calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)["request_ids"] == (41,)
     await node.conn.session.ask_outstanding()
     assert node.hub.asked(Call.OUTCOMES) == [outcomes]
-    assert len(node.hub.asked(Call.ORDER_SEND)) == 1
+    assert len(node.hub.asked(Call.SUBMIT)) == 1
 
 
 async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_asks_outcomes_once(
@@ -685,7 +689,7 @@ async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_
     served = node.hub._served
 
     async def received(ws, request):
-        if request.call == Call.ORDER_SEND:
+        if request.call == Call.SUBMIT:
             order_received.set()
         elif request.call == Call.ACCOUNT_INFO and request.request_id == refresh_id:
             refresh_received.set()

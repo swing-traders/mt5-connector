@@ -45,10 +45,9 @@ from test_hub_live import (
 )
 
 from mt5connector.client.errors import NotSent, NotServed, ResponseLost
-from mt5connector.client.execution import SymbolFilling
 from mt5connector.server.ws_server import _CLOSE_BOUND_S, _IDLE_SWEEP_S
 from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
+from mt5connector.wire.push_wire import ChartRole, CommandKind, CommandSide, Stream, Subscription
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 Call = calls.Call
@@ -274,24 +273,25 @@ async def test_a_closed_publishers_command_is_refused_in_one_round_trip(live):
     candidates = await symbols_for(session, 5)
     for symbol in candidates:
         request = {
-            "action": mirror.TRADE_ACTION_PENDING,
             "symbol": symbol,
-            "volume": 0.01,
-            "type": mirror.ORDER_TYPE_BUY_LIMIT,
-            "price": 0.00001,
-            "type_time": mirror.ORDER_TIME_SPECIFIED,
-            "expiration": int(time.time()) - DAY_S,
-            "type_filling": mirror.ORDER_FILLING_RETURN,
             "magic": MAGIC,
+            "comment": "refused",
+            "side": CommandSide.BUY,
+            "kind": CommandKind.LIMIT,
+            "volume": 0.01,
+            "price": 0.00001,
+            "trigger": 0.0,
+            "expiry": int(time.time()) - DAY_S,
+            "deviation": 0,
         }
         try:
-            await asyncio.wait_for(session.order_send(request), SAFETY_TIMEOUT_S)
+            await asyncio.wait_for(session.submit(**request), SAFETY_TIMEOUT_S)
         except NotServed:
             await session.subscribe(Subscription(Stream.TICKS, symbol))
             try:
                 await publisher_ready(session, symbol)
-                answered = await session.order_send(request)
-                assert answered.result.retcode > 0
+                answered = await session.submit(**request)
+                assert answered.result[0].result["retcode"] > 0
                 await assert_flat(session)
             finally:
                 await unsubscribe(session, [symbol])
@@ -502,21 +502,18 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         pytest.fail("no unused fully tradable symbol has an open terminal trade session")
     await subscribe(session, [symbol])
     info = (await ask(session, Call.SYMBOL_INFO, symbol=symbol)).result
-    tick = (await ask(session, Call.SYMBOL_INFO_TICK, symbol=symbol)).result
     await session.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
-    filling = (
-        mirror.ORDER_FILLING_FOK
-        if SymbolFilling(info.filling_mode) & SymbolFilling.FOK
-        else mirror.ORDER_FILLING_IOC
-    )
     order = {
-        "action": mirror.TRADE_ACTION_DEAL,
         "symbol": symbol,
-        "type": mirror.ORDER_TYPE_BUY,
-        "volume": info.volume_min,
-        "price": tick.ask,
-        "type_filling": filling,
         "magic": MAGIC,
+        "comment": "held",
+        "side": CommandSide.BUY,
+        "kind": CommandKind.MARKET,
+        "volume": info.volume_min,
+        "price": 0.0,
+        "trigger": 0.0,
+        "expiry": 0,
+        "deviation": 50,
     }
     since = time.time()
     try:
@@ -540,8 +537,10 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         assert absent.chart == 0, "a replacement publisher is already serving"
         request_id = session._next_request_id
         with pytest.raises(NotServed):
-            unexpected = await asyncio.wait_for(session.order_send(order), SAFETY_TIMEOUT_S)
-            await owner.first(verdict_of(unexpected.result.request_id), SAFETY_TIMEOUT_S)
+            unexpected = await asyncio.wait_for(session.submit(**order), SAFETY_TIMEOUT_S)
+            await owner.first(
+                verdict_of(unexpected.result[0].result["request_id"]), SAFETY_TIMEOUT_S
+            )
         assert session._next_request_id == request_id + 1
         await session.subscribe(Subscription(Stream.TICKS, symbol))
         try:
@@ -549,8 +548,10 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         finally:
             await unsubscribe(session, [symbol])
         sent_at = time.time()
-        sent = await session.order_send(order)
-        verdict = await owner.first(verdict_of(sent.result.request_id), SAFETY_TIMEOUT_S)
+        sent = await session.submit(**order)
+        verdict = await owner.first(
+            verdict_of(sent.result[0].result["request_id"]), SAFETY_TIMEOUT_S
+        )
         assert verdict.result["retcode"] in (
             mirror.TRADE_RETCODE_DONE,
             mirror.TRADE_RETCODE_DONE_PARTIAL,
@@ -574,20 +575,18 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         positions = (await ask(session, Call.POSITIONS_GET, symbol=symbol)).result
         for position in positions:
             if position.magic == MAGIC:
-                quote = (await ask(session, Call.SYMBOL_INFO_TICK, symbol=symbol)).result
-                closed = await session.order_send(
-                    {
-                        "action": mirror.TRADE_ACTION_DEAL,
-                        "symbol": symbol,
-                        "position": position.ticket,
-                        "type": mirror.ORDER_TYPE_SELL,
-                        "volume": position.volume,
-                        "price": quote.bid,
-                        "type_filling": filling,
-                        "magic": MAGIC,
-                    }
+                closed = await session.close(
+                    symbol=symbol,
+                    magic=MAGIC,
+                    comment="held-close",
+                    position=position.identifier,
+                    side=CommandSide.SELL,
+                    volume=position.volume,
+                    deviation=50,
                 )
-                await owner.first(verdict_of(closed.result.request_id), SAFETY_TIMEOUT_S)
+                await owner.first(
+                    verdict_of(closed.result[0].result["request_id"]), SAFETY_TIMEOUT_S
+                )
 
         async def remaining():
             return [

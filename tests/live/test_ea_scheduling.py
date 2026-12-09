@@ -26,8 +26,8 @@ from test_hub_live import (
 
 from mt5connector.client.errors import EaError, NotServed
 from mt5connector.client.hub import HubSession
-from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import Stream, Subscription
+from mt5connector.wire import binary, calls
+from mt5connector.wire.push_wire import CommandKind, CommandSide, Stream, Subscription
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 
@@ -140,14 +140,17 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
                 await session.request(calls.Call.SYMBOL_INFO_TICK, symbol=fresh)
             assert refused.value.last_error != 0
             with pytest.raises(NotServed):
-                await session.order_send(
-                    {
-                        "action": mirror.TRADE_ACTION_PENDING,
-                        "symbol": fresh,
-                        "volume": 0.01,
-                        "type": mirror.ORDER_TYPE_BUY_LIMIT,
-                        "price": 0.00001,
-                    }
+                await session.submit(
+                    symbol=fresh,
+                    magic=0,
+                    comment="capacity",
+                    side=CommandSide.BUY,
+                    kind=CommandKind.LIMIT,
+                    volume=0.01,
+                    price=0.00001,
+                    trigger=0.0,
+                    expiry=0,
+                    deviation=0,
                 )
             # The refused last slot is withdrawn first, so the one freed slot meets one wanted
             # symbol.
@@ -255,9 +258,9 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
             ]
             await asyncio.sleep(0)
             began = time.monotonic()
-            sent = await observed.order_send(refused_order(info, info.point))
+            sent = await observed.submit(**refused_order(info, info.point))
             samples["sent"].append(time.monotonic() - began)
-            matches = verdict_of(sent.result.request_id)
+            matches = verdict_of(sent.result[0].result["request_id"])
             await observed.received.first(matches, 30)
             samples["verdict"].append(observed.received.when(matches) - began)
             await asyncio.gather(*reads)

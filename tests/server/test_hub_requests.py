@@ -3,6 +3,7 @@ under its deadline and behind the clock gate, with every epoch converted at the 
 
 import asyncio
 import calendar
+import dataclasses
 import json
 import logging
 import time
@@ -12,7 +13,15 @@ from unittest.mock import MagicMock
 
 import hub_doubles
 import pytest
-from ea_wire import FakeEa, answer, arguments_of, decode_to_ea, zeroed
+from ea_wire import (
+    FakeEa,
+    answer,
+    arguments_of,
+    command_row,
+    decode_to_ea,
+    submit_intent,
+    zeroed,
+)
 from hub_doubles import (
     MAX_AGE_S,
     Consumer,
@@ -37,7 +46,13 @@ from mt5connector.server.hub_resync import Resync
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import ErrorKind
 from mt5connector.server.wire.history_wire import TICK_TIMEFRAME, Series
-from mt5connector.server.wire.push_wire import ChartRole, Stream, Subscription, TransactionType
+from mt5connector.server.wire.push_wire import (
+    ChartRole,
+    CommandKind,
+    Stream,
+    Subscription,
+    TransactionType,
+)
 
 Call = calls.Call
 # Mid-July 2025 the broker's clock runs three hours ahead of true UTC.
@@ -234,7 +249,7 @@ async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its
     async with verified_by(spawner):
         assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
         consumer = await Consumer.connect(port)
-        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
+        await consumer.ask(1, Call.SUBMIT, **submit_intent("GUARD"))
         refused = await consumer.received(timeout=0.2)
 
         assert refused.error.kind is ErrorKind.NOT_SERVED
@@ -243,18 +258,14 @@ async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its
         assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
 
         ea = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
-        await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
+        await consumer.ask(2, Call.SUBMIT, **submit_intent("GUARD"))
         request = await ea.request()
-        assert arguments_of(request)[0] is Call.ORDER_SEND
-        sent = zeroed(
-            calls.CALLS[Call.ORDER_SEND].layout,
-            retcode=mirror.TRADE_RETCODE_PLACED,
-            request_id=41,
-        )
-        await ea.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        assert arguments_of(request)[0] is Call.SUBMIT
+        sent = [command_row(41, symbol="GUARD")]
+        await ea.send(answer(request.request_id, Call.SUBMIT, sent))
         reply = await consumer.received()
         assert reply.error is None
-        assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == sent
+        assert calls.read_hub_result(calls.CALLS[Call.SUBMIT], reply) == sent
         await ea.close()
         await consumer.close()
         await spawner.close()
@@ -264,7 +275,7 @@ async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its
 async def test_the_command_guard_refuses_an_unverified_clock_while_a_read_still_defers():
     hub, server, port = await run_hub()
     consumer = await Consumer.connect(port)
-    await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"symbol": "GUARD"}))
+    await consumer.ask(1, Call.SUBMIT, **submit_intent("GUARD"))
     await consumer.ask(2, Call.SYMBOL_INFO_TICK, symbol="GUARD")
     command, read = await consumer.received(), await consumer.received()
 
@@ -858,7 +869,7 @@ async def test_a_released_read_command_and_history_request_each_wait_their_own_c
 
         await consumer.ask(1, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
         read = await eurusd.request()
-        await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"symbol": "EURUSD"}))
+        await consumer.ask(2, Call.SUBMIT, **submit_intent("EURUSD"))
         await execution.request()
         await consumer.ask(3, Call.RANGES, symbol="EURUSD")
         await history.request()
@@ -1551,27 +1562,25 @@ async def test_a_session_ending_at_0_is_kept_whatever_its_start():
     server.close()
 
 
-async def test_an_order_reaches_the_execution_ea_with_its_expiration_on_the_brokers_clock():
+async def test_an_orders_expiry_reaches_the_ea_and_its_echo_the_node_each_on_its_own_clock():
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
         consumer = await Consumer.connect(port)
-        order = calls.trade_request(
-            {"action": 5, "symbol": "EURUSD", "volume": 0.1, "price": 1.08, "type": 2}
-            | {"type_time": 2, "expiration": UTC_EPOCH, "magic": 77, "comment": "nt-1"}
-        )
+        intent = submit_intent(kind=CommandKind.LIMIT, price=1.08, expiry=UTC_EPOCH)
 
-        await consumer.ask(6, Call.ORDER_SEND, request=order)
+        await consumer.ask(6, Call.SUBMIT, **intent)
         request = await execution.request()
-        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
-        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        echoed = command_row(
+            11, type_time=mirror.ORDER_TIME_SPECIFIED, expiration=BROKER_EPOCH, price=1.08
+        )
+        await execution.send(answer(request.request_id, Call.SUBMIT, [echoed]))
         reply = await consumer.received()
 
-        assert arguments_of(request) == (
-            Call.ORDER_SEND,
-            {"request": order | {"expiration": BROKER_EPOCH}},
-        )
-        assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == sent
+        assert arguments_of(request) == (Call.SUBMIT, intent | {"expiry": BROKER_EPOCH})
+        assert calls.read_hub_result(calls.CALLS[Call.SUBMIT], reply) == [
+            dataclasses.replace(echoed, request=echoed.request | {"expiration": UTC_EPOCH})
+        ]
         await consumer.close()
         await execution.close()
         await spawner.close()
@@ -1594,11 +1603,11 @@ async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
         consumer = await Consumer.connect(port)
         await consumer.subscribed(10, Subscription(Stream.TRADE_TRANSACTIONS))
 
-        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"comment": "one"}))
+        await consumer.ask(1, Call.SUBMIT, **submit_intent(comment="one"))
         request = await execution.request()
         held = dict(hub._order_timings)
-        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
-        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        sent = [command_row(11, comment="one")]
+        await execution.send(answer(request.request_id, Call.SUBMIT, sent))
         await consumer.received()
         await execution.send(
             binary.TradeTransaction(
@@ -1624,17 +1633,17 @@ async def test_with_order_timing_on_each_order_is_logged_and_dropped_as_it_ends(
     async with verified(port) as spawner:
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
         consumer = await Consumer.connect(port)
-        sent = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=11)
+        sent = [command_row(11)]
 
-        await consumer.ask(1, Call.ORDER_SEND, request=calls.trade_request({"comment": "one"}))
-        await consumer.ask(2, Call.ORDER_SEND, request=calls.trade_request({"comment": "two"}))
+        await consumer.ask(1, Call.SUBMIT, **submit_intent(comment="one"))
+        await consumer.ask(2, Call.SUBMIT, **submit_intent(comment="two"))
         first, second = await execution.request(), await execution.request()
         both = set(hub._order_timings)
-        await execution.send(answer(first.request_id, Call.ORDER_SEND, sent))
+        await execution.send(answer(first.request_id, Call.SUBMIT, sent))
         await consumer.received()
         after_first = set(hub._order_timings)
         lines_after_first = order_timing_lines(caplog)
-        await execution.send(answer(second.request_id, Call.ORDER_SEND, sent))
+        await execution.send(answer(second.request_id, Call.SUBMIT, sent))
         await consumer.received()
 
         assert both == {first.request_id, second.request_id}
@@ -2197,7 +2206,7 @@ async def test_with_a_history_answer_paused_other_reads_orders_and_events_are_se
 
     _ask(node_b, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
     _ask(node_b, 6, Call.ACCOUNT_INFO)
-    _ask(node_b, 7, Call.ORDER_SEND, request=calls.trade_request({"symbol": "EURUSD"}))
+    _ask(node_b, 7, Call.SUBMIT, **submit_intent("EURUSD"))
     _ask(node_b, 8, Call.OUTCOMES, symbol="EURUSD", request_ids=(1, 2))
     await settle()
     _, same_symbol = _asked(history)
@@ -2207,7 +2216,7 @@ async def test_with_a_history_answer_paused_other_reads_orders_and_events_are_se
     account.put_ea(
         answer(account_read, Call.ACCOUNT_INFO, zeroed(calls.CALLS[Call.ACCOUNT_INFO].layout))
     )
-    execution.put_ea(answer(order, Call.ORDER_SEND, zeroed(binary.TRADE_RESULT, request_id=3)))
+    execution.put_ea(answer(order, Call.SUBMIT, [command_row(3)]))
     execution.put_ea(_record(Call.OUTCOMES, 3))
     execution.put_ea(answer(outcomes, Call.OUTCOMES, [_record(Call.OUTCOMES, 1)], last=False))
     await settle()

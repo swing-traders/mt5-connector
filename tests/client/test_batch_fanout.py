@@ -8,7 +8,6 @@ from test_execution_reports import fill_reports
 from test_instrument_definitions import provider_for
 from venue_doubles import SymbolVenue, symbol_info
 
-from mt5connector.client.execution import order_comment
 from mt5connector.wire import calls
 
 
@@ -46,38 +45,17 @@ async def test_definitions_are_asked_together_and_assembled_in_input_order():
         await loading
 
 
-async def test_cancel_all_sends_three_commands_before_any_answer(exec_venue):
+async def test_cancel_all_sends_one_cancel_naming_three_tickets_and_settles_each(exec_venue):
     h = build(exec_venue)
     await h.connect()
-    orders = []
     for ticket in (5101, 5102, 5103):
-        order = h.place(h.limit(), ticket=ticket)
-        orders.append(ours_order(ticket=ticket, comment=order_comment(order.client_order_id)))
-    h.venue.orders_get.side_effect = lambda symbol=None, ticket=None: tuple(
-        order for order in orders if ticket is None or order.ticket == ticket
-    )
-    original = h.push.request
-    release = asyncio.Event()
-    all_sent = asyncio.Event()
-    seen = []
+        h.place(h.limit(), ticket=ticket)
 
-    async def request(call, **arguments):
-        if call is calls.Call.ORDER_SEND:
-            seen.append(arguments["request"]["order"])
-            if len(seen) == 3:
-                all_sent.set()
-            await release.wait()
-        return await original(call, **arguments)
+    await h.client._cancel_all_orders(cancel_all_command())
 
-    h.push.request = request
-    canceling = asyncio.create_task(h.client._cancel_all_orders(cancel_all_command()))
-    try:
-        await asyncio.wait_for(all_sent.wait(), 0.5)
-        assert seen == [5101, 5102, 5103]
-    finally:
-        release.set()
-        await canceling
-    for request_id in h.push.sent:
+    ((call, intent),) = h.push.requests
+    assert (call, intent["tickets"]) == (calls.Call.CANCEL, (5101, 5102, 5103))
+    for request_id in list(h.push.sent):
         await h.verdict(request_id=request_id)
     assert h.names() == ["OrderCanceled", "AccountState"] * 3
 

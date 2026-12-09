@@ -6,7 +6,15 @@ import asyncio
 import logging
 
 import pytest
-from ea_wire import FakeEa, answer, arguments_of, decode_to_ea, zeroed
+from ea_wire import (
+    FakeEa,
+    answer,
+    arguments_of,
+    command_row,
+    decode_to_ea,
+    submit_intent,
+    zeroed,
+)
 from hub_doubles import (
     MAX_AGE_S,
     Consumer,
@@ -36,11 +44,7 @@ from mt5connector.server.wire.push_wire import (
 Call = calls.Call
 ACCOUNT_OPEN = binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
 EXECUTION_OPEN = binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
-SENT = zeroed(binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=41)
-
-
-def order(symbol="EURUSD"):
-    return calls.trade_request({"action": 1, "symbol": symbol, "volume": 0.01, "type": 0})
+SENT = [command_row(41)]
 
 
 def transaction(symbol="EURUSD", kind=TransactionType.DEAL_ADD, request_symbol=""):
@@ -75,7 +79,7 @@ async def test_an_order_with_no_execution_ea_is_refused_at_once_and_never_sent_o
         spawner.ignored = frozenset({ACCOUNT_OPEN})
         consumer = await Consumer.connect(port)
 
-        await consumer.ask(1, Call.ORDER_SEND, request=order())
+        await consumer.ask(1, Call.SUBMIT, **submit_intent())
         reply = await consumer.received(timeout=0.2)
         requested = await spawner.received()
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
@@ -98,7 +102,7 @@ async def test_an_order_under_an_unverified_clock_is_refused_and_never_sent_once
     execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
     consumer = await Consumer.connect(port)
 
-    await consumer.ask(1, Call.ORDER_SEND, request=order())
+    await consumer.ask(1, Call.SUBMIT, **submit_intent())
     reply = await consumer.received()
     async with verified_by(spawner):
         await nothing(execution)
@@ -118,7 +122,7 @@ async def test_an_order_under_an_unverified_clock_with_no_execution_ea_requests_
     assert await spawner.received() == EXECUTION_OPEN
     consumer = await Consumer.connect(port)
 
-    await consumer.ask(1, Call.ORDER_SEND, request=order())
+    await consumer.ask(1, Call.SUBMIT, **submit_intent())
     reply = await consumer.received()
     requested = await spawner.received()
 
@@ -142,7 +146,7 @@ async def test_an_order_while_the_execution_chart_failed_is_refused_at_once_and_
             lambda: any("cannot open the execution chart" in m for m in caplog.messages)
         )
 
-        await consumer.ask(1, Call.ORDER_SEND, request=order())
+        await consumer.ask(1, Call.SUBMIT, **submit_intent())
         reply = await consumer.received()
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         await eventually(lambda: execution_served(port))
@@ -178,8 +182,8 @@ async def test_an_order_after_the_execution_eas_keepalive_expired_is_refused_and
     await settle()
     opens_before = len(spawner.sent)
 
-    count, body = calls.encode_arguments(calls.CALLS[Call.ORDER_SEND], {"request": order()})
-    consumer.put_frame(binary.Request(1, Call.ORDER_SEND, count, body))
+    count, body = calls.encode_arguments(calls.CALLS[Call.SUBMIT], submit_intent())
+    consumer.put_frame(binary.Request(1, Call.SUBMIT, count, body))
     await settle()
     reply = binary.decode(consumer.sent[-1], binary.Sender.HUB)
     returned = Peer()
@@ -196,6 +200,101 @@ async def test_an_order_after_the_execution_eas_keepalive_expired_is_refused_and
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
 
 
+async def test_an_order_to_the_execution_ea_under_an_ea_wide_hold_is_refused_and_never_sent():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        spawner.ignored = frozenset({ACCOUNT_OPEN, EXECUTION_OPEN})
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        await eventually(lambda: execution_served(port))
+        consumer = await Consumer.connect(port)
+        await execution.send(binary.Busy(calls.EA_BUSY_ID, 180))
+        # A read sent to the EA under its hold is held, which the node is told.
+        await consumer.ask(1, Call.OUTCOMES, symbol="EURUSD", request_ids=(41,))
+        assert arguments_of(await execution.request())[0] is Call.OUTCOMES
+        held = await consumer.received()
+        assert isinstance(held, binary.Busy) and held.request_id == 1
+
+        await consumer.ask(2, Call.SUBMIT, **submit_intent())
+        reply = await consumer.received()
+
+        refused_now(reply, 2)
+        assert reply.error.message == "the execution EA is busy"
+        await nothing(execution)
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
+@pytest.mark.parametrize(
+    ("call", "arguments"),
+    [
+        (
+            Call.CLOSE,
+            {
+                "symbol": "EURUSD",
+                "magic": 7,
+                "comment": "c0ffee",
+                "position": 8133477,
+                "side": 1,
+                "volume": 0.01,
+                "deviation": 20,
+            },
+        ),
+        (
+            Call.BRACKET,
+            {
+                "symbol": "EURUSD",
+                "magic": 7,
+                "position": 8133477,
+                "slot": 0,
+                "generation": 2,
+                "sl": 1.08,
+                "tp": 0.0,
+            },
+        ),
+        (
+            Call.MODIFY,
+            {
+                "symbol": "EURUSD",
+                "magic": 7,
+                "ticket": 9001,
+                "kind": 3,
+                "price": 1.07,
+                "trigger": 1.075,
+                "expiry": 0,
+            },
+        ),
+        (Call.CANCEL, {"symbol": "EURUSD", "magic": 7, "tickets": (9001, 9002)}),
+    ],
+    ids=["close", "bracket", "modify", "cancel"],
+)
+async def test_every_intent_reaches_the_execution_ea_and_its_rows_reach_the_node(call, arguments):
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        spawner.ignored = frozenset({ACCOUNT_OPEN, EXECUTION_OPEN})
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        consumer = await Consumer.connect(port)
+        rows = [
+            command_row(41),
+            command_row(0, retcode=mirror.TRADE_RETCODE_POSITION_CLOSED),
+            command_row(0, retcode=0, error=4754),
+        ]
+
+        await consumer.ask(1, call, **arguments)
+        request = await execution.request()
+        await execution.send(answer(request.request_id, call, rows))
+        reply = await consumer.received()
+
+        assert arguments_of(request)[1] == arguments
+        assert calls.read_hub_result(calls.CALLS[call], reply) == rows
+        await nothing(spawner)
+        await consumer.close()
+        await execution.close()
+        await spawner.close()
+    server.close()
+
+
 # ── No publisher needed, none a delay ─────────────────────────────────────────
 
 
@@ -206,14 +305,14 @@ async def test_an_order_for_a_symbol_with_no_publisher_reaches_the_execution_ea_
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
         consumer = await Consumer.connect(port)
 
-        await consumer.ask(1, Call.ORDER_SEND, request=order("EURUSD"))
+        await consumer.ask(1, Call.SUBMIT, **submit_intent("EURUSD"))
         request = await execution.request()
-        await execution.send(answer(request.request_id, Call.ORDER_SEND, SENT))
+        await execution.send(answer(request.request_id, Call.SUBMIT, SENT))
         reply = await consumer.received()
 
-        assert arguments_of(request) == (Call.ORDER_SEND, {"request": order("EURUSD")})
+        assert arguments_of(request) == (Call.SUBMIT, submit_intent("EURUSD"))
         assert (reply.request_id, reply.error) == (1, None)
-        assert calls.read_hub_result(calls.CALLS[Call.ORDER_SEND], reply) == SENT
+        assert calls.read_hub_result(calls.CALLS[Call.SUBMIT], reply) == SENT
         await nothing(spawner)
         await nothing(execution)
         await consumer.close()
@@ -237,9 +336,9 @@ async def test_an_order_passes_its_symbols_publisher_blocked_in_a_cold_count():
         assert isinstance(held, binary.Busy) and held.request_id == 2
         assert arguments_of(await eurusd.request())[0] is Call.SYMBOL_INFO_TICK
 
-        await consumer.ask(3, Call.ORDER_SEND, request=order("EURUSD"))
+        await consumer.ask(3, Call.SUBMIT, **submit_intent("EURUSD"))
         request = await execution.request()
-        await execution.send(answer(request.request_id, Call.ORDER_SEND, SENT))
+        await execution.send(answer(request.request_id, Call.SUBMIT, SENT))
         reply = await consumer.received()
 
         assert (reply.request_id, reply.error) == (3, None)
@@ -264,9 +363,9 @@ async def test_a_nodes_order_is_not_delayed_by_another_node_adding_a_timeframe_o
         told = await eurusd.received()
         # The publisher blocks in the new timeframe's first bar read and sends nothing more.
         await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 180))
-        await node_b.ask(1, Call.ORDER_SEND, request=order("EURUSD"))
+        await node_b.ask(1, Call.SUBMIT, **submit_intent("EURUSD"))
         request = await execution.request()
-        await execution.send(answer(request.request_id, Call.ORDER_SEND, SENT))
+        await execution.send(answer(request.request_id, Call.SUBMIT, SENT))
         reply = await node_b.received()
 
         assert told == binary.Wanted("EURUSD", False, (mirror.TIMEFRAME_H4,))

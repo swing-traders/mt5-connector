@@ -38,7 +38,13 @@ from mt5connector.server.ws_server import Hub, serve_hub
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind, Sender
 from mt5connector.wire.history_wire import BARS, Series
-from mt5connector.wire.push_wire import Stream, Subscription, TransactionType
+from mt5connector.wire.push_wire import (
+    CommandKind,
+    CommandSide,
+    Stream,
+    Subscription,
+    TransactionType,
+)
 
 Call = calls.Call
 HELLO = binary.AdapterHello()
@@ -376,7 +382,7 @@ async def test_requests_during_reconnect_fail_before_the_connection_watch_notice
 
     for call, arguments in (
         (Call.ACCOUNT_INFO, {}),
-        (Call.ORDER_SEND, {"request": {"symbol": "EURUSD"}}),
+        (Call.SUBMIT, submit_intent()),
     ):
         with pytest.raises(errors.NotSent, match="reconnecting"):
             await asyncio.wait_for(hub_session.request(call, **arguments), 0.05)
@@ -429,10 +435,7 @@ async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect
         sent = list(socket.sent)
         for call, arguments in (
             (Call.ACCOUNT_INFO, {}),
-            (
-                Call.ORDER_SEND,
-                {"request": {"action": mirror.TRADE_ACTION_DEAL, "symbol": "EURUSD"}},
-            ),
+            (Call.SUBMIT, submit_intent()),
         ):
             with pytest.raises(errors.NotSent):
                 await asyncio.wait_for(hub_session.request(call, **arguments), 0.05)
@@ -590,14 +593,14 @@ async def test_a_refused_write_preserves_the_first_flight_outcome(
 async def test_a_command_refused_not_served_raises_the_hubs_reason_without_reasking(hub):
     hub_session = session(hub, Owner())
     await hub_session.connect()
-    hub.answers[Call.ORDER_SEND] = [
+    hub.answers[Call.SUBMIT] = [
         binary.AnswerError(ErrorKind.NOT_SERVED, "no publisher for X; chart requested")
     ]
     try:
-        with pytest.raises(errors.HubAnswerError, match="order_send: no publisher for X") as caught:
-            await asyncio.wait_for(hub_session.order_send({"symbol": "X"}), 0.2)
+        with pytest.raises(errors.HubAnswerError, match="submit: no publisher for X") as caught:
+            await asyncio.wait_for(hub_session.submit(**submit_intent("X")), 0.2)
         assert type(caught.value) is errors.NotServed
-        assert len(hub.asked(Call.ORDER_SEND)) == 1
+        assert len(hub.asked(Call.SUBMIT)) == 1
     finally:
         await hub_session.disconnect()
 
@@ -1048,25 +1051,74 @@ async def test_arguments_a_call_does_not_take_are_refused_before_anything_is_sen
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 
+def submit_intent(symbol="EURUSD") -> dict:
+    """A market buy's submit intent of `symbol`."""
+    return {
+        "symbol": symbol,
+        "magic": 7,
+        "comment": "c0ffee",
+        "side": CommandSide.BUY,
+        "kind": CommandKind.MARKET,
+        "volume": 0.1,
+        "price": 0.0,
+        "trigger": 0.0,
+        "expiry": 0,
+        "deviation": 20,
+    }
+
+
+def row(request_id, retcode=mirror.TRADE_RETCODE_PLACED, symbol="EURUSD", error=0):
+    """One venue action's row: the request the execution EA sent and MT5's result."""
+    return binary.CommandResult(
+        zeroed(binary.TRADE_REQUEST, symbol=symbol),
+        zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id),
+        error,
+    )
+
+
 def sent(request_id, retcode=mirror.TRADE_RETCODE_PLACED):
-    return zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id)
+    return [row(request_id, retcode)]
 
 
-async def test_an_order_carries_its_whole_request_and_resolves_with_the_result_that_it_was_sent(
+async def test_an_order_carries_its_intent_and_resolves_with_the_rows_that_it_was_sent(
     hub,
 ):
     hub_session = session(hub, Owner())
     await hub_session.connect()
 
-    order = asyncio.create_task(hub_session.order_send({"symbol": "EURUSD", "volume": 0.1}))
+    order = asyncio.create_task(hub_session.submit(**submit_intent()))
     (request,) = await asked(hub)
     await hub.answer(request, sent(41))
     answered = await asyncio.wait_for(order, 1)
 
-    assert calls.decode_arguments(calls.CALLS[Call.ORDER_SEND], request) == {
-        "request": calls.trade_request({"symbol": "EURUSD", "volume": 0.1})
-    }
-    assert (answered.result.retcode, answered.result.request_id) == (10008, 41)
+    assert calls.decode_arguments(calls.CALLS[Call.SUBMIT], request) == submit_intent()
+    assert answered.result == (row(41),)
+    await hub_session.disconnect()
+    await hub_session.connect()
+    ((_, ids),) = outcomes_asked(await asked(hub, 1, connection=1)).values()
+    assert ids == (41,)
+    await hub_session.disconnect()
+
+
+async def test_a_reconnect_asks_the_outcome_of_each_cancel_row_sent_and_none_refused(hub):
+    hub_session = session(hub, Owner())
+    await hub_session.connect()
+
+    cancel = asyncio.create_task(
+        hub_session.cancel(symbol="EURUSD", magic=7, tickets=(5001, 5002, 5003))
+    )
+    (request,) = await asked(hub)
+    await hub.answer(
+        request,
+        [row(41), row(0, retcode=0, error=4754), row(43)],
+    )
+    answered = await asyncio.wait_for(cancel, 1)
+
+    assert [command.error for command in answered.result] == [0, 4754, 0]
+    await hub_session.disconnect()
+    await hub_session.connect()
+    ((_, ids),) = outcomes_asked(await asked(hub, 1, connection=1)).values()
+    assert ids == (41, 43)
     await hub_session.disconnect()
 
 
@@ -1084,7 +1136,7 @@ def request_transaction(
 async def send_orders(hub, hub_session, orders):
     """Has the session send each (request id, symbol) order, answered sent."""
     for sent_count, (request_id, symbol) in enumerate(orders, start=1):
-        order = asyncio.create_task(hub_session.order_send({"symbol": symbol}))
+        order = asyncio.create_task(hub_session.submit(**submit_intent(symbol)))
         requests = await asked(hub, sent_count)
         await hub.answer(requests[-1], sent(request_id))
         await asyncio.wait_for(order, 1)
@@ -1225,9 +1277,9 @@ async def test_a_command_its_transaction_settles_before_its_sender_resumes_is_no
     owner = Owner()
     hub_session = session(hub, owner)
     await hub_session.connect()
-    order = asyncio.create_task(hub_session.order_send({"symbol": "EURUSD"}))
+    order = asyncio.create_task(hub_session.submit(**submit_intent()))
     (request,) = await asked(hub)
-    count, body = calls.write_result(calls.CALLS[Call.ORDER_SEND], sent(41))
+    count, body = calls.write_result(calls.CALLS[Call.SUBMIT], sent(41))
 
     # The answer and the transaction that settles it, both taken before the sender resumes.
     hub_session._on_message(
@@ -1252,7 +1304,7 @@ async def test_an_order_cancelled_once_sent_and_answered_sent_stays_outstanding(
     reported = recorded(loop)
 
     request = await cancelled_once_sent(
-        hub, hub_session, monkeypatch, hub_session.order_send({"symbol": "EURUSD"})
+        hub, hub_session, monkeypatch, hub_session.submit(**submit_intent())
     )
     await hub.answer(request, sent(41))
     await eventually(lambda: 41 in hub_session._outstanding)
@@ -1559,7 +1611,7 @@ async def test_a_command_cancelled_once_sent_is_not_cancelled_at_the_hub(hub, mo
     await hub_session.connect()
 
     request = await cancelled_once_sent(
-        hub, hub_session, monkeypatch, hub_session.order_send({"symbol": "EURUSD"})
+        hub, hub_session, monkeypatch, hub_session.submit(**submit_intent())
     )
     await hub.answer(request, sent(41))
     await eventually(lambda: 41 in hub_session._outstanding)

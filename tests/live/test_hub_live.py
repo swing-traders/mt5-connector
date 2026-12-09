@@ -31,7 +31,14 @@ from mt5connector.client.hub import Answered, HubSession
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.broker_clock import BrokerClock
 from mt5connector.wire.history_wire import BAR_TIMEFRAME, Series
-from mt5connector.wire.push_wire import ChartRole, Stream, Subscription, TransactionType
+from mt5connector.wire.push_wire import (
+    ChartRole,
+    CommandKind,
+    CommandSide,
+    Stream,
+    Subscription,
+    TransactionType,
+)
 
 HUB_URL = os.environ.get("MT5_LIVE_HUB_URL", "ws://127.0.0.1:9000")
 CAPPED_HUB_URL = os.environ.get("MT5_LIVE_CAPPED_HUB_URL", "ws://127.0.0.1:9001")
@@ -276,19 +283,26 @@ def is_struct(value, layout: str) -> bool:
 
 
 def refused_order(info, price: float) -> dict:
-    """A buy limit at the smallest volume whose expiration passed an hour ago: the venue refuses
-    it, so nothing ever rests."""
+    """The submit intent of a buy limit at the smallest volume whose expiry passed an hour ago: the
+    venue refuses it, so nothing ever rests."""
     return {
-        "action": mirror.TRADE_ACTION_PENDING,
         "symbol": info.name,
-        "volume": info.volume_min,
-        "type": mirror.ORDER_TYPE_BUY_LIMIT,
-        "price": round(price, info.digits),
-        "type_time": mirror.ORDER_TIME_SPECIFIED,
-        "expiration": int(time.time()) - HOUR_S,
-        "type_filling": mirror.ORDER_FILLING_RETURN,
         "magic": MAGIC,
+        "comment": "refused",
+        "side": CommandSide.BUY,
+        "kind": CommandKind.LIMIT,
+        "volume": info.volume_min,
+        "price": round(price, info.digits),
+        "trigger": 0.0,
+        "expiry": int(time.time()) - HOUR_S,
+        "deviation": 0,
     }
+
+
+def sent_row(answered):
+    """The one venue action of an order intent's answer."""
+    (row,) = answered.result
+    return row.result
 
 
 async def deferred_command(session: HubSession, candidates: list) -> tuple[dict, NotServed] | None:
@@ -298,7 +312,7 @@ async def deferred_command(session: HubSession, candidates: list) -> tuple[dict,
         order = refused_order(symbol, symbol.point)
         try:
             with pytest.raises(NotServed) as deferred:
-                await session.order_send(order)
+                await session.submit(**order)
         except pytest.fail.Exception:
             logger.info("%s: a publisher already serves it", symbol.name)
         else:
@@ -312,12 +326,7 @@ async def assert_flat(session: HubSession) -> None:
         order for order in (await ask(session, Call.ORDERS_GET)).result if order.magic == MAGIC
     ]
     for order in resting:
-        removal = {
-            "action": mirror.TRADE_ACTION_REMOVE,
-            "order": order.ticket,
-            "symbol": order.symbol,
-        }
-        await ask(session, Call.ORDER_SEND, request=removal)
+        await ask(session, Call.CANCEL, symbol=order.symbol, magic=MAGIC, tickets=(order.ticket,))
     assert resting == []
 
 
@@ -419,9 +428,12 @@ async def test_a_refused_order_answers_sent_its_verdict_arrives_and_a_new_connec
         info = (await ask(sender, Call.SYMBOL_INFO, symbol=SYMBOL)).result
         tick = (await ask(sender, Call.SYMBOL_INFO_TICK, symbol=SYMBOL)).result
 
-        answered = await ask(sender, Call.ORDER_SEND, request=refused_order(info, tick.bid / 2))
-        request_id = answered.result.request_id
-        assert (answered.result.retcode, request_id > 0) == (mirror.TRADE_RETCODE_PLACED, True)
+        answered = await ask(sender, Call.SUBMIT, **refused_order(info, tick.bid / 2))
+        request_id = sent_row(answered)["request_id"]
+        assert (sent_row(answered)["retcode"], request_id > 0) == (
+            mirror.TRADE_RETCODE_PLACED,
+            True,
+        )
 
         def verdict(frame) -> bool:
             return (
@@ -830,10 +842,9 @@ async def test_a_command_for_a_symbol_no_publisher_serves_answers_once_its_chart
         if first is not None:
             order, _ = first
             await ask(hub_session, Call.SYMBOL_INFO_TICK, symbol=order["symbol"])
-            answered = await ask(hub_session, Call.ORDER_SEND, request=order)
+            answered = await ask(hub_session, Call.SUBMIT, **order)
 
-            assert is_struct(answered.result, "MqlTradeResult")
-            assert answered.result.retcode > 0
+            assert sent_row(answered)["retcode"] > 0
         else:
             pytest.skip(
                 f"a publisher already serves each of {[symbol.name for symbol in candidates]}"
@@ -852,12 +863,13 @@ async def test_sessions_commanding_at_once_each_hear_their_answer_then_their_ver
     async def commanded(sender: HubSession, owner: Stamped) -> tuple[float, float]:
         """The time to the command's answer, and to its verdict, from when it was asked."""
         asked = time.monotonic()
-        answered = await ask(sender, Call.ORDER_SEND, request=refused_order(info, tick.bid / 2))
+        answered = await ask(sender, Call.SUBMIT, **refused_order(info, tick.bid / 2))
         answered_s = time.monotonic() - asked
-        assert answered.result.retcode == mirror.TRADE_RETCODE_PLACED
-        assert answered.result.request_id > 0
-        await owner.first(verdict_of(answered.result.request_id), 30)
-        return answered_s, owner.when(verdict_of(answered.result.request_id)) - asked
+        request_id = sent_row(answered)["request_id"]
+        assert sent_row(answered)["retcode"] == mirror.TRADE_RETCODE_PLACED
+        assert request_id > 0
+        await owner.first(verdict_of(request_id), 30)
+        return answered_s, owner.when(verdict_of(request_id)) - asked
 
     try:
         for sender in senders:

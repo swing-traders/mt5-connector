@@ -6,6 +6,7 @@ one frame or answer part; and a request's Results, for the life of its answer, t
 it keeps records of and the true-UTC open of the last bar it passed on, so a bar opening in the same
 period in a later part is dropped."""
 
+import dataclasses
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -181,8 +182,8 @@ def _iso(epoch: int) -> str:
 def broker_arguments(
     row: calls.Row, arguments: dict[str, object], clock: BrokerClock
 ) -> dict[str, object]:
-    """A request's arguments as its EA reads them: each epoch on the broker's clock, a trade
-    request's included, and a range read's window as the broker bounds it reads across."""
+    """A request's arguments as its EA reads them: each epoch on the broker's clock, and a range
+    read's window as the broker bounds it reads across."""
     converted = dict(arguments)
     if row.call in WINDOWS:
         lo, hi = broker_window(clock, arguments["date_from"], arguments["date_to"])
@@ -196,11 +197,6 @@ def broker_arguments(
             if argument.name in arguments:
                 if argument.type is calls.ArgType.EPOCH:
                     converted[argument.name] = clock.to_broker(arguments[argument.name])
-                elif argument.type is calls.ArgType.TRADE_REQUEST:
-                    request = dict(arguments[argument.name])
-                    for name in binary.TRADE_REQUEST.epochs:
-                        request[name] = clock.to_broker(request[name])
-                    converted[argument.name] = request
     return converted
 
 
@@ -244,6 +240,16 @@ class Results:
             converted = conversion.rows(mirror.TICKS.epochs, kept, where)
         elif self._row.shape is calls.Shape.RATES:
             converted = self._bars(self._in_window(value, value["time"]), conversion, where)
+        elif self._row.shape is calls.Shape.COMMAND_RESULTS:
+            converted = [
+                dataclasses.replace(
+                    row,
+                    request=conversion.record(
+                        binary.TRADE_REQUEST.epochs, row.request, f"{where}.request"
+                    ),
+                )
+                for row in value
+            ]
         else:
             converted = [_transaction(conversion, transaction, where) for transaction in value]
         return converted

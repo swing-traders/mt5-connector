@@ -14,7 +14,6 @@ from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import SubmitOrder
 from nautilus_trader.model.enums import OrderStatus
 from session_double import deal_added
-from venue_doubles import trade_result
 
 from mt5connector.client.events import DealsRecovery, deals_topic, recovery_topic
 from mt5connector.client.hub import SESSION_MARGIN_S, HubSession
@@ -23,7 +22,7 @@ from mt5connector.wire import calls
 # The hub's own doubles live beside its tests.
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
 
-from ea_wire import FakeEa, answer  # noqa: E402
+from ea_wire import FakeEa, answer, command_row  # noqa: E402
 from hub_doubles import run_hub, verified  # noqa: E402
 
 from mt5connector.server.settings import read_hub_settings  # noqa: E402
@@ -124,7 +123,7 @@ async def test_two_held_recoveries_and_a_burst_leave_an_order_and_a_fills_deal_r
                 )
             )
         )
-        sent = await next_request(execution, Call.ORDER_SEND)
+        sent = await next_request(execution, Call.SUBMIT)
         deal = ours_deal(ticket=7001, order=9001)
         h.conn._on_frame(deal_added(deal))
         read = await next_request(account, Call.HISTORY_DEALS_GET)
@@ -133,7 +132,9 @@ async def test_two_held_recoveries_and_a_burst_leave_an_order_and_a_fills_deal_r
         # pending on a bound of four, none refused.
         await execution.send(
             answer(
-                sent.request_id, Call.ORDER_SEND, trade_result(request_id=41, order=9401)._asdict()
+                sent.request_id,
+                Call.SUBMIT,
+                [command_row(41)],
             )
         )
         await sending

@@ -8,8 +8,6 @@ from test_execution_exits import (
     POSITION,
     cancel,
     connected,
-    holding,
-    long_position,
     modify,
     occupied,
     sent_requests,
@@ -20,60 +18,16 @@ from test_execution_exits import (
 from venue_doubles import trade_result
 
 from mt5connector.client import errors, execution
-from mt5connector.wire import calls, mirror
+from mt5connector.wire import mirror
 
 
 async def test_a_done_amend_lends_its_level_before_nt_applies_its_event(exec_venue):
     h, stop, target = await occupied(exec_venue)
     await modify(h, stop, trigger_price=Price.from_str("1.08300"))
-    original = h.push.request
-    reading = asyncio.Event()
-    release = asyncio.Event()
-
-    async def request(call, **arguments):
-        if call is calls.Call.POSITIONS_GET:
-            reading.set()
-            await release.wait()
-        return await original(call, **arguments)
-
-    h.push.request = request
-    changing = asyncio.create_task(modify(h, target, price=Price.from_str("1.10500")))
-    try:
-        await asyncio.wait_for(reading.wait(), 1)
-        await h.verdict(request_id=1)
-        assert stop.trigger_price == Price.from_str("1.08000")
-    finally:
-        release.set()
-        await changing
-    assert sent_requests(h)[-1]["sl"] == 1.083
-
-
-async def test_latest_started_wins_when_the_later_clear_is_sent_before_the_amend(exec_venue):
-    h, stop, target = await occupied(exec_venue)
-    original = h.push.request
-    reading = asyncio.Event()
-    release = asyncio.Event()
-    reads = 0
-
-    async def request(call, **arguments):
-        nonlocal reads
-        if call is calls.Call.POSITIONS_GET:
-            reads += 1
-            if reads == 1:
-                reading.set()
-                await release.wait()
-        return await original(call, **arguments)
-
-    h.push.request = request
-    amending = asyncio.create_task(modify(h, stop, trigger_price=Price.from_str("1.08300")))
-    try:
-        await asyncio.wait_for(reading.wait(), 1)
-        await cancel(h, stop)
-    finally:
-        release.set()
-        await amending
+    await h.verdict(request_id=1)
     await modify(h, target, price=Price.from_str("1.10500"))
-    assert [request["sl"] for request in sent_requests(h)] == [0.0, 1.083, 0.0]
+    assert stop.trigger_price == Price.from_str("1.08000")
+    assert sent_requests(h)[-1]["sl"] == 1.083
 
 
 @pytest.mark.parametrize(
@@ -139,7 +93,6 @@ async def test_a_done_clear_lends_no_stop_before_nt_applies_its_event(exec_venue
 
 async def test_a_done_placement_lends_its_proven_level_before_nt_applies_acceptance(exec_venue):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     await submit(h, stop(h))
     await h.verdict(request_id=1)
     await submit(h, target(h, price="1.10500"))

@@ -239,7 +239,9 @@ async def test_isolated_latency_case_declares_its_verdict_stream(monkeypatch):
         deferring=AsyncMock(side_effect=deferred),
         subscribe=AsyncMock(side_effect=subscribed.add),
         unsubscribe=AsyncMock(side_effect=subscribed.remove),
-        order_send=AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(request_id=1))),
+        submit=AsyncMock(
+            return_value=SimpleNamespace(result=(SimpleNamespace(result={"request_id": 1}),))
+        ),
         received=SimpleNamespace(
             first=AsyncMock(side_effect=verdict), when=lambda matches: time.monotonic()
         ),
@@ -247,5 +249,5 @@ async def test_isolated_latency_case_declares_its_verdict_stream(monkeypatch):
     await test_ea_scheduling.test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
         (session, None), session, None, False, 0
     )
-    assert session.order_send.await_count == 10
+    assert session.submit.await_count == 10
     assert subscribed == set()

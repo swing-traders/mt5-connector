@@ -1,6 +1,7 @@
 """The venue's structs and relayed answers as the hub session hands them back, and a hub session
 serving an instrument provider's reads, for the client's tests to feed it a venue."""
 
+from collections import namedtuple
 from unittest.mock import MagicMock
 
 from session_double import ExecSession
@@ -173,14 +174,14 @@ def trade_position(**fields):
     )
 
 
+TradeResult = namedtuple(binary.TRADE_RESULT.name, binary.TRADE_RESULT.fields)
+
+
 def trade_result(**fields):
     """The terminal's immediate answer to a trade request it sent, retcode 10008, under `fields`; a
     session double gives it a request id when `fields` names none."""
-    return _struct(
-        binary.TRADE_RESULT.name,
-        frozenset({"comment"}),
-        {"retcode": mirror.TRADE_RETCODE_PLACED} | fields,
-    )
+    values = {field: "" if field == "comment" else 0 for field in TradeResult._fields}
+    return TradeResult(**(values | {"retcode": mirror.TRADE_RETCODE_PLACED} | fields))
 
 
 def week() -> list[list[list[int]]]:

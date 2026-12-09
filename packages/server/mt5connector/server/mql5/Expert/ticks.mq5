@@ -122,8 +122,8 @@ public:
     OutcomeRing(const string named) : symbol(named), held(0), next(0) {}
 };
 
-// The burst test's EA records of one order, in GetMicrosecondCount's microseconds: when the drain
-// took its request, and the OrderSendAsync call's start and return.
+// The burst test's EA records of one venue action, in GetMicrosecondCount's microseconds: when the
+// drain took its request, when its translation started, and when OrderSendAsync returned.
 struct OrderTiming
 {
     ulong hubId;
@@ -508,6 +508,7 @@ class RequestArguments
 private:
     bool m_has[HUB_ARGUMENTS_MAX];
     long m_integers[HUB_ARGUMENTS_MAX];
+    double m_doubles[HUB_ARGUMENTS_MAX];
     string m_strings[HUB_ARGUMENTS_MAX];
 
     // A u32 count, then each request id as a u32; a count past the bytes left does not fit.
@@ -524,6 +525,20 @@ private:
         return fits;
     }
 
+    // A u32 count, then each order ticket as a u64; a count past the bytes left does not fit.
+    bool ReadTickets(BinaryReader &reader)
+    {
+        const uint count = reader.U32();
+        const bool fits = !reader.failed && count <= (uint)reader.Remaining() / 8;
+        if (fits)
+        {
+            ArrayResize(tickets, (int)count);
+            for (uint i = 0; i < count; i++)
+                tickets[i] = reader.U64();
+        }
+        return fits;
+    }
+
     bool ReadValue(const ENUM_HUB_ARGUMENT type, const int index, BinaryReader &reader)
     {
         bool fits = true;
@@ -536,11 +551,14 @@ private:
         case HUB_ARGUMENT_STRING:
             m_strings[index] = reader.String();
             break;
-        case HUB_ARGUMENT_TRADE_REQUEST:
-            ReadTradeRequest(reader, request);
+        case HUB_ARGUMENT_DOUBLE:
+            m_doubles[index] = reader.F64();
             break;
         case HUB_ARGUMENT_REQUEST_IDS:
             fits = ReadIds(reader);
+            break;
+        case HUB_ARGUMENT_TICKETS:
+            fits = ReadTickets(reader);
             break;
         default:
             // A type the EA reads no argument of.
@@ -551,8 +569,8 @@ private:
     }
 
 public:
-    MqlTradeRequest request;
     uint ids[];
+    ulong tickets[];
 
     RequestArguments()
     {
@@ -560,9 +578,9 @@ public:
         {
             m_has[i] = false;
             m_integers[i] = 0;
+            m_doubles[i] = 0.0;
             m_strings[i] = "";
         }
-        ZeroMemory(request);
     }
 
     // Reads `count` arguments of the call, each its index, ascending, and its value; false for
@@ -591,6 +609,7 @@ public:
 
     bool Has(const int index) const { return m_has[index]; }
     long Integer(const int index) const { return m_integers[index]; }
+    double Double(const int index) const { return m_doubles[index]; }
     string String(const int index) const { return m_strings[index]; }
 };
 
@@ -1122,7 +1141,7 @@ void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &
     }
 }
 
-// ── The execution EA's calls: every symbol's orders and outcomes ─────────────────────────────────
+// ── The execution EA's calls: every symbol's order intents and outcomes ──────────────────────────
 
 void RecordOrderTiming(const ulong requestId, const MqlTradeRequest &request, const bool sent,
                        const MqlTradeResult &result, const ulong callAt, const ulong returnAt)
@@ -1142,38 +1161,317 @@ void RecordOrderTiming(const ulong requestId, const MqlTradeRequest &request, co
     g_orderTimings[position].comment = request.comment;
 }
 
-// Sends the request as it came; the answer means sent, and the REQUEST transaction carrying its
-// request_id is the venue's verdict. A request the terminal refuses itself is answered with the
-// result that says why; one met by a terminal not connected to its trade server is not sent and
-// fails.
-void AnswerOrderSend(const ulong requestId, RequestArguments &arguments, Answer &answer)
+// The burst test's clock, read only while it times orders.
+ulong OrderClock()
 {
-    if (!TerminalInfoInteger(TERMINAL_CONNECTED))
+    ulong now = 0;
+    if (TimeOrders)
+        now = GetMicrosecondCount();
+    return now;
+}
+
+// Answers one venue action's row: the request sent or built, MT5's result, and the error a send
+// the terminal refused left.
+void AnswerRow(Answer &answer, const MqlTradeRequest &request, const MqlTradeResult &result,
+               const int error)
+{
+    WriteTradeRequest(answer.rows, request);
+    WriteTradeResult(answer.rows, result);
+    answer.rows.I32(error);
+    answer.Record();
+}
+
+// Sends a request blind; the row it answers means sent, and the REQUEST transaction carrying its
+// request_id is the venue's verdict. A request the terminal refuses itself is answered with the
+// result and the error that say why.
+void SendRow(const ulong requestId, Answer &answer, MqlTradeRequest &request, const ulong callAt)
+{
+    MqlTradeResult result;
+    ZeroMemory(result);
+    ResetLastError();
+    const bool sent = OrderSendAsync(request, result);
+    const ulong returnAt = OrderClock();
+    int error = 0;
+    if (!sent)
     {
-        answer.Fail("the terminal is not connected to the trade server", 0);
+        error = GetLastError();
+        PrintFormat("ticks: '%s' the terminal refused a trade request: retcode %u, error %d",
+                    request.symbol, result.retcode, error);
+    }
+    if (TimeOrders)
+        RecordOrderTiming(requestId, request, sent, result, callAt, returnAt);
+    AnswerRow(answer, request, result, error);
+}
+
+// Answers a request the EA does not send because a translation found nothing, with the venue's own
+// retcode and words for that condition.
+void StateRow(const ulong requestId, Answer &answer, const MqlTradeRequest &request,
+              const uint retcode, const string comment, const ulong callAt)
+{
+    MqlTradeResult result;
+    ZeroMemory(result);
+    result.retcode = retcode;
+    result.comment = comment;
+    if (TimeOrders)
+        RecordOrderTiming(requestId, request, false, result, callAt, OrderClock());
+    AnswerRow(answer, request, result, 0);
+}
+
+// The ticket the terminal holds a position under, from the identifier that outlives it: a service
+// operation can re-open a position under a new ticket. 0 when the terminal holds no such position.
+ulong PositionTicket(const ulong identifier)
+{
+    ulong ticket = 0;
+    if (PositionSelectByTicket(identifier)
+        && (ulong)PositionGetInteger(POSITION_IDENTIFIER) == identifier)
+        ticket = identifier;
+    for (int i = 0; i < PositionsTotal() && ticket == 0; i++)
+    {
+        // Selects the position for the identifier's read.
+        const ulong held = PositionGetTicket(i);
+        if (held > 0 && (ulong)PositionGetInteger(POSITION_IDENTIFIER) == identifier)
+            ticket = held;
+    }
+    return ticket;
+}
+
+// The price a market deal of the side trades at: the ask for a buy, the bid for a sell. False while
+// the symbol has no quote: an unselected or closed symbol quotes zeros.
+bool MarketPrice(const string symbol, const ENUM_COMMAND_SIDE side, double &price)
+{
+    MqlTick tick;
+    const bool quoted = SymbolInfoTick(symbol, tick) && tick.time != 0;
+    if (quoted && side == COMMAND_SIDE_BUY)
+        price = tick.ask;
+    else if (quoted)
+        price = tick.bid;
+    return quoted;
+}
+
+// A deal's filling: IOC where the symbol allows it, else FOK, else RETURN. A read that fails leaves
+// the enum's zero, for MT5 to rule on.
+ENUM_ORDER_TYPE_FILLING DealFilling(const string symbol)
+{
+    ENUM_ORDER_TYPE_FILLING filling = (ENUM_ORDER_TYPE_FILLING)0;
+    long allowed = 0;
+    if (SymbolInfoInteger(symbol, SYMBOL_FILLING_MODE, allowed))
+    {
+        if ((allowed & SYMBOL_FILLING_IOC) != 0)
+            filling = ORDER_FILLING_IOC;
+        else if ((allowed & SYMBOL_FILLING_FOK) != 0)
+            filling = ORDER_FILLING_FOK;
+        else
+            filling = ORDER_FILLING_RETURN;
+    }
+    return filling;
+}
+
+// Sends a market deal of the side at its price with the symbol's filling, or states that the symbol
+// has no quote. Instant and request execution need the price; market execution ignores it.
+void SendDeal(const ulong requestId, Answer &answer, MqlTradeRequest &request,
+              const ENUM_COMMAND_SIDE side, const ulong callAt)
+{
+    request.action = TRADE_ACTION_DEAL;
+    if (side == COMMAND_SIDE_BUY)
+        request.type = ORDER_TYPE_BUY;
+    else
+        request.type = ORDER_TYPE_SELL;
+    double price = 0.0;
+    if (MarketPrice(request.symbol, side, price))
+    {
+        request.price = price;
+        request.type_filling = DealFilling(request.symbol);
+        SendRow(requestId, answer, request, callAt);
     }
     else
     {
-        MqlTradeResult result;
-        ZeroMemory(result);
-        bool sent;
-        ulong callAt = 0;
-        ulong returnAt = 0;
-        if (TimeOrders)
-        {
-            callAt = GetMicrosecondCount();
-            sent = OrderSendAsync(arguments.request, result);
-            returnAt = GetMicrosecondCount();
-        }
-        else
-            sent = OrderSendAsync(arguments.request, result);
-        if (!sent)
-            PrintFormat("ticks: '%s' the terminal refused a trade request: error %d",
-                        arguments.request.symbol, GetLastError());
-        if (TimeOrders)
-            RecordOrderTiming(requestId, arguments.request, sent, result, callAt, returnAt);
-        WriteTradeResult(answer.rows, result);
-        answer.Record();
+        StateRow(requestId, answer, request, TRADE_RETCODE_PRICE_OFF,
+                 "There are no quotes to process the request", callAt);
+    }
+}
+
+// A pending order's prices as its kind places them: a limit at its price, a stop at its trigger,
+// and a stop-limit at its trigger with its price as the limit.
+void LayOutPrices(MqlTradeRequest &request, const ENUM_COMMAND_KIND kind, const double price,
+                  const double trigger)
+{
+    if (kind == COMMAND_KIND_STOP)
+    {
+        request.price = trigger;
+    }
+    else if (kind == COMMAND_KIND_STOP_LIMIT)
+    {
+        request.price = trigger;
+        request.stoplimit = price;
+    }
+    else
+    {
+        request.price = price;
+    }
+}
+
+// A pending order's lifetime: good till cancelled at 0, else until the broker second.
+void LayOutExpiry(MqlTradeRequest &request, const long expiry)
+{
+    if (expiry == 0)
+    {
+        request.type_time = ORDER_TIME_GTC;
+    }
+    else
+    {
+        request.type_time = ORDER_TIME_SPECIFIED;
+        request.expiration = (datetime)expiry;
+    }
+}
+
+ENUM_ORDER_TYPE PendingType(const ENUM_COMMAND_KIND kind, const ENUM_COMMAND_SIDE side)
+{
+    ENUM_ORDER_TYPE type = ORDER_TYPE_BUY_LIMIT;
+    if (kind == COMMAND_KIND_LIMIT && side == COMMAND_SIDE_SELL)
+        type = ORDER_TYPE_SELL_LIMIT;
+    else if (kind == COMMAND_KIND_STOP && side == COMMAND_SIDE_BUY)
+        type = ORDER_TYPE_BUY_STOP;
+    else if (kind == COMMAND_KIND_STOP)
+        type = ORDER_TYPE_SELL_STOP;
+    else if (kind == COMMAND_KIND_STOP_LIMIT && side == COMMAND_SIDE_BUY)
+        type = ORDER_TYPE_BUY_STOP_LIMIT;
+    else if (kind == COMMAND_KIND_STOP_LIMIT)
+        type = ORDER_TYPE_SELL_STOP_LIMIT;
+    return type;
+}
+
+void ServeSubmit(const ulong requestId, RequestArguments &arguments, Answer &answer,
+                 const ulong callAt)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.symbol = arguments.String(HUB_ARG_SUBMIT_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_SUBMIT_MAGIC);
+    request.comment = arguments.String(HUB_ARG_SUBMIT_COMMENT);
+    request.volume = arguments.Double(HUB_ARG_SUBMIT_VOLUME);
+    const ENUM_COMMAND_SIDE side = (ENUM_COMMAND_SIDE)arguments.Integer(HUB_ARG_SUBMIT_SIDE);
+    const ENUM_COMMAND_KIND kind = (ENUM_COMMAND_KIND)arguments.Integer(HUB_ARG_SUBMIT_KIND);
+    if (kind == COMMAND_KIND_MARKET)
+    {
+        request.deviation = (ulong)arguments.Integer(HUB_ARG_SUBMIT_DEVIATION);
+        SendDeal(requestId, answer, request, side, callAt);
+    }
+    else
+    {
+        request.action = TRADE_ACTION_PENDING;
+        request.type = PendingType(kind, side);
+        // Every symbol fills a pending order RETURN.
+        request.type_filling = ORDER_FILLING_RETURN;
+        LayOutPrices(request, kind, arguments.Double(HUB_ARG_SUBMIT_PRICE),
+                     arguments.Double(HUB_ARG_SUBMIT_TRIGGER));
+        LayOutExpiry(request, arguments.Integer(HUB_ARG_SUBMIT_EXPIRY));
+        SendRow(requestId, answer, request, callAt);
+    }
+}
+
+// A close: a deal of the side against the position's ticket. A position the terminal no longer
+// holds is stated closed: a deal naming no position would open a new one.
+void ServeClose(const ulong requestId, RequestArguments &arguments, Answer &answer,
+                const ulong callAt)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.action = TRADE_ACTION_DEAL;
+    request.symbol = arguments.String(HUB_ARG_CLOSE_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_CLOSE_MAGIC);
+    request.comment = arguments.String(HUB_ARG_CLOSE_COMMENT);
+    request.volume = arguments.Double(HUB_ARG_CLOSE_VOLUME);
+    request.deviation = (ulong)arguments.Integer(HUB_ARG_CLOSE_DEVIATION);
+    request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_CLOSE_POSITION));
+    const ENUM_COMMAND_SIDE side = (ENUM_COMMAND_SIDE)arguments.Integer(HUB_ARG_CLOSE_SIDE);
+    if (request.position == 0)
+        StateRow(requestId, answer, request, TRADE_RETCODE_POSITION_CLOSED,
+                 "Position with the specified POSITION_IDENTIFIER has already been closed", callAt);
+    else
+        SendDeal(requestId, answer, request, side, callAt);
+}
+
+// A bracket: both levels of the position's stop loss and take profit, 0 clearing one. The exit's
+// slot and generation name it to the client alone: the venue holds one level per slot.
+void ServeBracket(const ulong requestId, RequestArguments &arguments, Answer &answer,
+                  const ulong callAt)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.action = TRADE_ACTION_SLTP;
+    request.symbol = arguments.String(HUB_ARG_BRACKET_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_BRACKET_MAGIC);
+    request.sl = arguments.Double(HUB_ARG_BRACKET_SL);
+    request.tp = arguments.Double(HUB_ARG_BRACKET_TP);
+    request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_BRACKET_POSITION));
+    if (request.position == 0)
+        StateRow(requestId, answer, request, TRADE_RETCODE_POSITION_CLOSED,
+                 "Position with the specified POSITION_IDENTIFIER has already been closed", callAt);
+    else
+        SendRow(requestId, answer, request, callAt);
+}
+
+void ServeModify(const ulong requestId, RequestArguments &arguments, Answer &answer,
+                 const ulong callAt)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.action = TRADE_ACTION_MODIFY;
+    request.symbol = arguments.String(HUB_ARG_MODIFY_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_MODIFY_MAGIC);
+    request.order = (ulong)arguments.Integer(HUB_ARG_MODIFY_TICKET);
+    LayOutPrices(request, (ENUM_COMMAND_KIND)arguments.Integer(HUB_ARG_MODIFY_KIND),
+                 arguments.Double(HUB_ARG_MODIFY_PRICE), arguments.Double(HUB_ARG_MODIFY_TRIGGER));
+    LayOutExpiry(request, arguments.Integer(HUB_ARG_MODIFY_EXPIRY));
+    SendRow(requestId, answer, request, callAt);
+}
+
+// A cancel: one remove per ticket, in the order named, each its own row.
+void ServeCancel(const ulong requestId, RequestArguments &arguments, Answer &answer,
+                 const ulong callAt)
+{
+    for (int i = 0; i < ArraySize(arguments.tickets); i++)
+    {
+        MqlTradeRequest request;
+        ZeroMemory(request);
+        request.action = TRADE_ACTION_REMOVE;
+        request.symbol = arguments.String(HUB_ARG_CANCEL_SYMBOL);
+        request.magic = (ulong)arguments.Integer(HUB_ARG_CANCEL_MAGIC);
+        request.order = arguments.tickets[i];
+        ulong startedAt = callAt;
+        if (i > 0)
+            startedAt = OrderClock();
+        SendRow(requestId, answer, request, startedAt);
+    }
+}
+
+// Translates an order intent into the venue's requests from the terminal's own memory and sends
+// each blind; no call here waits, so none announces a busy. The symbol and magic go into every
+// request, which keys its outcome.
+void ServeExecution(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &arguments,
+                    Answer &answer)
+{
+    const ulong callAt = OrderClock();
+    switch (call)
+    {
+    case HUB_CALL_SUBMIT:
+        ServeSubmit(requestId, arguments, answer, callAt);
+        break;
+    case HUB_CALL_CLOSE:
+        ServeClose(requestId, arguments, answer, callAt);
+        break;
+    case HUB_CALL_BRACKET:
+        ServeBracket(requestId, arguments, answer, callAt);
+        break;
+    case HUB_CALL_MODIFY:
+        ServeModify(requestId, arguments, answer, callAt);
+        break;
+    case HUB_CALL_CANCEL:
+        ServeCancel(requestId, arguments, answer, callAt);
+        break;
+    default:
+        answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
+        break;
     }
 }
 
@@ -1298,7 +1596,7 @@ void Serve(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &ar
         ServeDeals(requestId, call, arguments, r.answer);
         break;
     case ROLE_EXECUTION:
-        AnswerOrderSend(requestId, arguments, r.answer);
+        ServeExecution(requestId, call, arguments, r.answer);
         break;
     }
     Prepared(r, GetLastError());
