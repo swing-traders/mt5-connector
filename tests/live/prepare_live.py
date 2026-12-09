@@ -28,12 +28,12 @@ def facts(path):
     return recorded
 
 
-def provenance(output, captured, capped, clock):
+def provenance(output, captured, capped, clock, *, require_floor_gap=True):
     live = facts(captured / "outcome.txt")
     frame = facts(capped / "outcome.txt")
     first = live["first_tick"][0]
     floor = frame["m1_first"][0]
-    if frame["maxbars"] != (CAP,) or floor < first + 2 * DAY:
+    if frame["maxbars"] != (CAP,) or (require_floor_gap and floor < first + 2 * DAY):
         raise native.Unprepared("the native capped frame leaves no full interior floor-gap day")
     windows = {}
     for label in ("five-days", "minute-1424"):
@@ -103,7 +103,9 @@ def prepare(arguments):
             output,
             maxbars=CAP,
         )
-    recorded = provenance(output, captured, frame, clock)
+    recorded = provenance(
+        output, captured, frame, clock, require_floor_gap=not arguments.disable_floor_gap
+    )
     recorded["image_id"] = native.podman(
         "image", "inspect", "--format", "{{.Id}}", arguments.image
     ).strip()
@@ -120,6 +122,11 @@ def main():
     parser.add_argument("--seed-container", required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--disable-floor-gap",
+        action="store_true",
+        help="Allow a capped frame without an interior floor-gap day. Default: false.",
+    )
     prepare(parser.parse_args())
 
 
