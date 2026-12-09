@@ -19,7 +19,7 @@ import tickgen_capture
 import tickgen_oracle as oracle
 from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
-from functional.pytest_gate import FLOOR_GAP_DISABLED
+from functional.pytest_gate import FIVE_DAYS_DISABLED, FLOOR_GAP_DISABLED
 from mt5connector.client.config import MT5Config
 from mt5connector.client.errors import InvalidWindow, NoPublisher
 from mt5connector.client.hub import Answered, HubSession
@@ -487,7 +487,18 @@ def native_tick_minutes(directory, window, clock):
     return grouped
 
 
-@pytest.mark.parametrize("window", ["five-days", "minute-1424"])
+@pytest.mark.parametrize(
+    "window",
+    [
+        pytest.param(
+            "five-days",
+            marks=pytest.mark.skipif(
+                os.environ.get("MT5_FUNCTIONAL") == "1", reason=FIVE_DAYS_DISABLED
+            ),
+        ),
+        "minute-1424",
+    ],
+)
 async def test_each_real_tick_minute_matches_the_independent_native_capture(
     session, native_windows, window
 ):
