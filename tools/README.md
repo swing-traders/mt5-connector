@@ -1,22 +1,17 @@
-# Live certification runner
+# Live certification probes
 
-Run one case from the declared development environment, with Podman, Bun 1.4 or later, and a local image built from a clean checkout. The external YAML account registry maps entry names to `key`, `secret`, and `server`; demo entries also supply `environment: demo`. No environment file is loaded.
+The supported certification entry point is `python -m functional`. Its live pytest step includes the spawner, execution, history, restart and consumer-pacing cases under `tests/live/`. The pytest assertion output includes the checked terminal log lines.
 
-`--case` selects one scenario and its prerequisites. Each invocation owns one fresh container, Bases volume, and network. Account mode is checked before the test: ordinary cases require investor mode; order and held-position cases require a demo registry entry and a trading login. Demo cases wait until the configured repository's five latest `functional` runs are completed and no run is in progress. Certification positions and orders are closed and confirmed empty before removal.
-
-`--evidence` must name a new directory. Its case directory contains inputs, pytest log and XML, bounded container log, probe rows, metrics, verdict, and cleanup proof. A skipped case is not a pass. `--keep` retains the container, volume and network for inspection; demo holdings are still cleared.
-
-Owned containers use Podman's file log driver. Pending-close observers follow that file directly so journal delivery cannot hide the interval; collected evidence still uses the runtime's log command.
-
-Run inside a nice-10 user service and retain its exit status:
+Select tests using pytest arguments after `--`:
 
 ```sh
-systemd-run --user --unit=mt5-cert-fresh --nice=10 --wait --collect --pipe \
-  python tools/cert_run.py --case fresh --expected-head "$(git rev-parse HEAD)" \
-  --image "$image" --registry "$registry" --account "$entry" \
-  --symbol "$symbol" --evidence "$new_evidence_directory"
+python -m functional --env-file "$private_settings" -- -k execution
+python -m functional --env-file "$private_settings" -- \
+  tests/live/test_account_pacing.py::test_pacing_history_answers_b_while_a_withholds_its_receipt
 ```
 
-Add `--functional-repo OWNER/REPOSITORY` for demo cases. Resync needs `--resync-symbol`. The first-tick criterion case needs `--first-tick-symbol` and `--first-tick-from-msc`, the native broker millisecond to inspect. It records the native first tick, M1 frame date, store date and error, and requires the history measurement to accept a frame reaching the first tick's minute. An asset shown to have ticks before its M1 frame may be excluded explicitly with `--exclude-symbol` on subsequent cases.
+Every run builds the image, prepares its terminals, and certifies terminal logging and the historical reference suites. Pytest arguments narrow only the live pytest step. The functional pytest gate treats a skipped test as a failure.
 
-Case choices are available through `python tools/cert_run.py --help`. Run cases separately to keep cold history and chart ownership independent. The completed run is the union of their evidence directories.
+Spawner cases share one owned demo terminal and its native chart probe. They open publisher charts on fully tradable symbols from the broker's listing. The concurrency history cases read only the fixed short-archive stock CFDs declared in `tests/live/certification.py`; chart load downloads no other symbol's archive. The restart case keeps the container and terminal data, and the paused case stops the terminal process until its read ends and its EA disconnects.
+
+`cert_chart_map.mq5` identifies the spawner chart for `chart_probe.mq5`; `probe_gui.py` attaches these scripts to that chart. `cert_observer.py` records additional evidence when explicitly loaded as a pytest plugin. These probes are used by ordinary pytest cases.

@@ -2,7 +2,7 @@
 shared spawner terminal, and its read is of the pair the history module downloaded first."""
 
 from test_hub_certification import (
-    test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions as restart_case,
+    restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions as restart_case,
 )
 from test_spawner_live import scenario as scenario
 

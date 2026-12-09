@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
@@ -13,6 +14,7 @@ from urllib.error import URLError
 
 import conftest as live_fixtures
 import pytest
+import test_account_pacing as account_pacing
 import test_ea_scheduling as scheduling
 import test_first_tick as first_tick
 import test_history_busy as history_busy
@@ -35,10 +37,10 @@ from certification import (
 )
 from test_hub_certification import close_backlog
 from test_hub_certification import (
-    test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions as run_restart,
+    restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions as run_restart,
 )
 
-from mt5connector.wire import calls, mirror
+from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import ChartRole
 
 
@@ -66,8 +68,10 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     monkeypatch.setattr(live_fixtures, "load", lambda path: {"MT5_SERVER": "test-server"})
     monkeypatch.setattr(live_fixtures, "write", lambda path, values: path.touch())
     runtime = MagicMock()
-    runtime.boot.return_value = 9000
-    runtime.command.return_value = "probe rows\n"
+    runtime.containers = []
+    runtime.command.side_effect = lambda *args, **kwargs: (
+        "127.0.0.1:9000\n" if args[1] == "port" else "probe rows\n"
+    )
     runtime.redact.side_effect = lambda text: text
     monkeypatch.setattr(live_fixtures, "Redactor", lambda values: runtime.redact)
     monkeypatch.setattr(live_fixtures, "Runtime", lambda redactor: runtime)
@@ -89,7 +93,7 @@ def test_session_teardown_confirms_flat_before_saving_logs(
 
     def save_logs(arguments, *, stdout, stderr, check):
         assert events == ["flat"]
-        assert arguments == ["podman", "logs", runtime.boot.call_args.args[1]]
+        assert arguments == ["podman", "logs", runtime.containers[0]]
         assert stderr is subprocess.STDOUT and check
         stdout.buffer.write(log_bytes)
         events.append("logs")
@@ -418,9 +422,7 @@ async def test_a_fresh_publisher_waits_for_its_open_and_hello_after_history(monk
     monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=["OTHER"]))
     monkeypatch.setattr(hub_certification, "unsubscribe", AsyncMock())
     pending = asyncio.create_task(
-        hub_certification.test_a_fresh_publisher_opens_and_says_hello_after_history_read(
-            (session, object()), control
-        )
+        hub_certification.fresh_publisher_after_history_read((session, object()), control)
     )
     try:
         await asyncio.wait_for(observed.wait(), SAFETY_TIMEOUT_S)
@@ -756,9 +758,7 @@ async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypa
     if case == "cold-read":
         reading = history_busy.cold_symbol(session, control, "USDJPY.a")
     elif case == "re-sync":
-        reading = hub_certification.test_a_fresh_publisher_opens_and_says_hello_after_history_read(
-            (session, object()), control
-        )
+        reading = hub_certification.fresh_publisher_after_history_read((session, object()), control)
     else:
         reading = first_tick.test_the_stores_first_tick_is_measured_against_the_m1_frame(
             (session, object()), control
@@ -847,3 +847,66 @@ async def test_the_reload_tolerates_a_duplicate_only_of_the_fresh_publisher(
     else:
         with pytest.raises(AssertionError):
             await reload_case
+
+
+async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(monkeypatch):
+    async def read(call, **arguments):
+        if call is calls.Call.SYMBOL_INFO:
+            return SimpleNamespace(result=SimpleNamespace())
+        elif call is calls.Call.POSITIONS_GET:
+            return SimpleNamespace(result=())
+        raise AssertionError("B read before A held a multipart answer")
+
+    @asynccontextmanager
+    async def one_part(*args, **arguments):
+        assert arguments["date_from"] == 0
+        assert arguments["date_to"] > int(datetime.now(UTC).timestamp())
+        yield object(), SimpleNamespace(last=True)
+
+    session = SimpleNamespace(
+        subscribe=AsyncMock(),
+        unsubscribe=AsyncMock(),
+        deferring=AsyncMock(side_effect=read),
+        submit=AsyncMock(),
+    )
+    monkeypatch.setattr(account_pacing, "held_part", one_part)
+    with pytest.raises(AssertionError, match="requires multipart deal history"):
+        await account_pacing.test_account_pacing_keeps_account_fill_and_order_intents_independent(
+            (session, object(), object(), "ws://unused")
+        )
+    session.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("bound", "accepted"),
+    [
+        (0, True),
+        (history_busy.WAIT_BUSY_S - 1, True),
+        (history_busy.WAIT_BUSY_S + calls.BUSY_MARGIN_S, True),
+        (history_busy.WAIT_BUSY_S + calls.BUSY_MARGIN_S + 1, False),
+        (history_busy.CALL_BUSY_S, False),
+    ],
+)
+async def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(
+    monkeypatch, bound, accepted
+):
+    session = SimpleNamespace(
+        received=SimpleNamespace(
+            handed=[0.0, 1.0],
+            frames=[binary.Busy(1, history_busy.CALL_BUSY_S), binary.Busy(1, bound)],
+        )
+    )
+    monkeypatch.setattr(history_busy, "cold_symbol", AsyncMock(return_value=COLD_READ_SYMBOL))
+    monkeypatch.setattr(
+        history_busy,
+        "synced",
+        AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(first_tick=1))),
+    )
+    reading = history_busy.test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(
+        session, object()
+    )
+    if accepted:
+        await reading
+    else:
+        with pytest.raises(AssertionError, match="no polling busy within"):
+            await reading

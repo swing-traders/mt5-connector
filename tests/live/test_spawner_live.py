@@ -194,6 +194,12 @@ async def test_loaded_spawner_passes(scenario):
             "99 listed charts",
         )
         await asyncio.sleep(300)
+        await until(
+            control.observations,
+            lambda rows: stray.chart not in listed_charts(rows),
+            SAFETY_TIMEOUT_S,
+            "the loaded terminal's stray cleanup",
+        )
         status, body = await health(url)
         assert status is HTTPStatus.OK, body
         log = await control.caught_up_log(since)

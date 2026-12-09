@@ -74,7 +74,7 @@ def interrupted(_signal, _frame):
     raise KeyboardInterrupt
 
 
-def run(values, runtime):
+def run(values, runtime, pytest_args=()):
     if shutil.which("podman") is None:
         raise RuntimeError("Podman is not available")
     stem = f"mt5-functional-{uuid.uuid4().hex[:12]}"
@@ -173,8 +173,23 @@ def run(values, runtime):
                     sys.executable,
                     "-m",
                     "pytest",
-                    "tests/live/test_hub_live.py",
-                    "tests/live/test_history_build_busy.py",
+                    *(
+                        pytest_args
+                        if any(argument.startswith("tests/") for argument in pytest_args)
+                        else (
+                            "tests/live/test_spawner_history.py",
+                            "tests/live/test_spawner_open_order.py",
+                            "tests/live/test_spawner_live.py",
+                            "tests/live/test_hub_certification.py",
+                            "tests/live/test_ea_scheduling.py",
+                            "tests/live/test_execution_live.py",
+                            "tests/live/test_account_pacing.py",
+                            "tests/live/test_hub_live.py",
+                            "tests/live/test_history_build_busy.py",
+                            "tests/live/test_spawner_restart.py",
+                            *pytest_args,
+                        )
+                    ),
                     "-v",
                     "--tb=short",
                 ],
@@ -225,11 +240,20 @@ def main():
         default=Path(".env"),
         help="Read the private demo connection settings. Default: .env.",
     )
+    parser.add_argument(
+        "pytest_args",
+        nargs=argparse.REMAINDER,
+        help="Select live tests with pytest arguments after --. Default: all certification tests.",
+    )
     arguments = parser.parse_args()
     values = load(arguments.env_file)
     runtime = Runtime(Redactor(values))
     try:
-        run(values, runtime)
+        run(
+            values,
+            runtime,
+            tuple(argument for argument in arguments.pytest_args if argument != "--"),
+        )
     except Exception as failure:
         print(
             runtime.redact(f"Functional certification failed: {type(failure).__name__}: {failure}"),
