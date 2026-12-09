@@ -21,7 +21,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: ${{ inputs.publish && 'pages' || format('pages-dry-run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
