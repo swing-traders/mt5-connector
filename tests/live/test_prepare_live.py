@@ -75,26 +75,6 @@ def test_an_unusable_native_cap_fails_before_candidate_tests(native_capture, out
         )
 
 
-@pytest.mark.parametrize("maxbars", [5000, 100000])
-def test_disabling_the_floor_gap_still_requires_the_native_cap(native_capture, maxbars):
-    captured, frame = native_capture
-    (frame / "outcome.txt").write_text(
-        f"done\nterminal_build 6316\nm1_first 1795132860\nmaxbars {maxbars}\n"
-    )
-    clock = BrokerClock(ZoneInfo("America/New_York"), timedelta(hours=7))
-    if maxbars == prepare_live.CAP:
-        record = prepare_live.provenance(
-            captured.parent, captured, frame, clock, require_floor_gap=False
-        )
-        assert record["cap"]["m1_first_broker"] == 1795132860
-        assert record["windows"]["five-days"]["ticks"] == 10000
-    else:
-        with pytest.raises(prepare_live.native.Unprepared, match="interior floor-gap"):
-            prepare_live.provenance(
-                captured.parent, captured, frame, clock, require_floor_gap=False
-            )
-
-
 @pytest.mark.parametrize("persisted", [False, True], ids=["fresh-seed", "persisted-seed"])
 def test_a_seed_is_capped_from_the_closed_native_capture(
     monkeypatch, tmp_path, native_capture, persisted
@@ -159,13 +139,7 @@ def test_a_seed_is_capped_from_the_closed_native_capture(
     monkeypatch.setattr(prepare_live.native, "podman", podman)
     output = tmp_path / "scripts/live"
     prepare_live.prepare(
-        argparse.Namespace(
-            image="image",
-            seed_container="seed",
-            name="probe",
-            output=output,
-            disable_floor_gap=False,
-        )
+        argparse.Namespace(image="image", seed_container="seed", name="probe", output=output)
     )
     recorded = json.loads((output / "provenance.json").read_text())
     assert recorded["capped_volume"] == "probe-capped-bases"
