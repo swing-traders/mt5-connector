@@ -17,6 +17,7 @@ from hub_doubles import (
     MAX_AGE_S,
     Consumer,
     Peer,
+    controlled_clock,
     eventually,
     health_of,
     run_hub,
@@ -27,6 +28,7 @@ from hub_doubles import (
     verified_by,
 )
 from mirror_samples import BROKER_EPOCH, CLOCK, UTC_EPOCH
+from websockets.frames import CloseCode
 
 from mt5connector.client.config import MT5Config
 from mt5connector.client.hub import HubSession
@@ -860,11 +862,13 @@ async def test_a_released_read_command_and_history_request_each_wait_their_own_c
         await execution.request()
         await consumer.ask(3, Call.RANGES, symbol="EURUSD")
         await history.request()
-        # The read's own earlier busy is no longer kept once its EA's hold ends.
+        # The read's own earlier busy is no longer kept once its EA's hold ends. It is received
+        # before the holds: a busy still unsent would take a later one's end.
         await eurusd.send(binary.Busy(read.request_id, 3))
+        told = [await consumer.received()]
         for ea in (eurusd, execution, history):
             await ea.send(binary.Busy(calls.EA_BUSY_ID, 3))
-        told = [await consumer.received() for _ in range(4)]
+        told += [await consumer.received() for _ in range(3)]
         assert sorted((busy.request_id, busy.bound_s) for busy in told) == [
             (1, 3),
             (1, 3),
@@ -1064,10 +1068,12 @@ async def test_an_answer_in_parts_reaches_the_consumer_part_by_part_in_true_utc(
         await eurusd.send(
             answer(request.request_id, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False)
         )
+        first = await consumer.received()
+        assert await eurusd.received() == binary.Receipt(request.request_id, 0)
         await eurusd.send(
             answer(request.request_id, Call.COPY_TICKS_RANGE, [tick(msc=2), tick(msc=3)], part=1)
         )
-        first, second = await consumer.received(), await consumer.received()
+        second = await consumer.received()
         row = calls.CALLS[Call.COPY_TICKS_RANGE]
 
         assert [(part.part, part.last, part.count) for part in (first, second)] == [
@@ -1963,3 +1969,801 @@ async def test_a_range_reads_zero_bound_reaches_the_ea_as_zero(call):
     assert arguments["date_from"] == 0
     assert arguments["date_to"] >= 86_400 + 2 * HOUR
     server.close()
+
+
+# ── Pacing ────────────────────────────────────────────────────────────────────
+
+TICKS_READ = {"symbol": "EURUSD", "date_from": UTC_EPOCH, "date_to": UTC_EPOCH + 60, "flags": 1}
+
+
+async def _paced(hub_settings, *, held=False, consumers=1):
+    """A hub with a verified clock, its spawner, a history, account and execution EA, a publisher
+    and `consumers` consumers, the first one's sends held until released when `held`; its peers
+    end with the consumers'."""
+    hub = ws_server.Hub(CLOCK, hub_settings)
+    eas = {
+        ChartRole.SPAWNER: Peer(),
+        ChartRole.HISTORY: Peer(),
+        ChartRole.ACCOUNT: Peer(),
+        ChartRole.EXECUTION: Peer(),
+        ChartRole.PUBLISHER: Peer(),
+    }
+    nodes = [Peer(held=held)] + [Peer() for _ in range(consumers - 1)]
+    peers = [*eas.values(), *nodes]
+    tasks = [asyncio.create_task(hub.handler(peer)) for peer in peers]
+    for chart_role, ea in eas.items():
+        ea.put_ea(binary.EaHello(chart_role, "EURUSD"))
+    for node in nodes:
+        node.put_frame(binary.AdapterHello())
+    for _ in range(8):
+        eas[ChartRole.SPAWNER].put_ea(sample("EURUSD"))
+        await asyncio.sleep(MAX_AGE_S / 4)
+    return hub, peers, tasks, eas, nodes
+
+
+def _ask(node: Peer, request_id: int, call: Call, **arguments) -> None:
+    count, body = calls.encode_arguments(calls.CALLS[call], arguments)
+    node.put_frame(binary.Request(request_id, call, count, body))
+
+
+def _to_ea(ea: Peer) -> list:
+    return [decode_to_ea(raw) for raw in ea.sent]
+
+
+def _asked(ea: Peer) -> list[int]:
+    return [frame.request_id for frame in _to_ea(ea) if isinstance(frame, binary.Request)]
+
+
+def _credits(ea: Peer) -> list:
+    return [frame for frame in _to_ea(ea) if isinstance(frame, binary.Receipt | binary.Cancel)]
+
+
+def _replies(node: Peer) -> list:
+    return [
+        frame
+        for frame in (binary.decode(raw, binary.Sender.HUB) for raw in node.sent)
+        if isinstance(frame, binary.Answer | binary.Busy)
+    ]
+
+
+def _parts(node: Peer, request_id: int) -> list[tuple[int, bool, object]]:
+    return [
+        (reply.part, reply.last, None if reply.error is None else reply.error.kind)
+        for reply in _replies(node)
+        if isinstance(reply, binary.Answer) and reply.request_id == request_id
+    ]
+
+
+def _record(call: Call, n: int):
+    """The `n`th record of an answer to the call."""
+    row = calls.CALLS[call]
+    if row.shape is calls.Shape.TICKS:
+        return tick(msc=n)
+    elif row.shape is calls.Shape.RATES:
+        return rates(BROKER_EPOCH + 60 * n)
+    elif row.shape is calls.Shape.TRANSACTIONS:
+        return binary.TradeTransaction(
+            zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+            zeroed(binary.TRADE_REQUEST, symbol="EURUSD"),
+            zeroed(binary.TRADE_RESULT, request_id=n),
+        )
+    else:
+        return zeroed(row.layout, ticket=n)
+
+
+def _required(call: Call) -> dict:
+    """The call's required arguments and its window: the symbol EURUSD, every epoch the shared
+    one."""
+    values = {}
+    for argument in calls.CALLS[call].arguments:
+        if argument.name == "symbol" or (
+            argument.required and argument.type is calls.ArgType.STRING
+        ):
+            values[argument.name] = "EURUSD"
+        elif argument.type is calls.ArgType.EPOCH:
+            values[argument.name] = UTC_EPOCH
+        elif argument.name == "timeframe":
+            values[argument.name] = mirror.TIMEFRAME_M1
+        elif argument.required and argument.type is calls.ArgType.INTEGER:
+            values[argument.name] = 1
+        elif argument.required and argument.type is calls.ArgType.REQUEST_IDS:
+            values[argument.name] = (1, 2)
+    return values
+
+
+@pytest.mark.parametrize("first", ["write", "receipt"])
+async def test_a_part_is_credited_once_its_write_and_its_receipt_both_hold_in_either_order(first):
+    hub, peers, tasks, eas, (node,) = await _paced(settings(), held=True)
+    history = eas[ChartRole.HISTORY]
+    _ask(node, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (asked,) = _asked(history)
+
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    for _ in range(5):
+        await settle()
+    # The node's writer holds part 0: neither event alone releases part 1.
+    assert _credits(history) == []
+    if first == "write":
+        node.release()
+        await settle()
+        assert _credits(history) == []
+        node.put_frame(binary.Receipt(4, 0))
+    else:
+        node.put_frame(binary.Receipt(4, 0))
+        await settle()
+        assert _credits(history) == []
+        node.release()
+    await settle()
+
+    assert _credits(history) == [binary.Receipt(asked, 0)]
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=2)], part=1))
+    await settle()
+    assert _parts(node, 4) == [(0, False, None), (1, True, None)]
+    await _end(peers, tasks)
+
+
+async def test_an_ea_sending_a_part_before_the_one_ahead_is_confirmed_is_refused():
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    history = eas[ChartRole.HISTORY]
+    _ask(node, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (asked,) = _asked(history)
+
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=2)], part=1))
+    await settle()
+
+    assert history.closed[0] == CloseCode.PROTOCOL_ERROR
+    # Part 1 never reaches the node: the read fails after the part it holds.
+    assert _parts(node, 4) == [(0, False, None), (1, True, ErrorKind.EA_GONE)]
+    await _end(peers, tasks)
+
+
+async def _delivered(history: Peer, node: Peer, asked: int, parts: list[list]) -> None:
+    """Sends the parts as the EA does, each after the hub's credit for the one before, the node
+    confirming each part as it arrives."""
+    for k, rows in enumerate(parts):
+        last = k == len(parts) - 1
+        history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, rows, part=k, last=last))
+        await settle()
+        assert _parts(node, 4)[-1] == (k, last, None)
+        node.put_frame(binary.Receipt(4, k))
+        await settle()
+        if not last:
+            assert _credits(history)[-1] == binary.Receipt(asked, k)
+    assert len(_credits(history)) == len(parts) - 1
+
+
+def _joined_ticks(node: Peer) -> list[int]:
+    row = calls.CALLS[Call.COPY_TICKS_RANGE]
+    answers = [reply for reply in _replies(node) if isinstance(reply, binary.Answer)]
+    return calls.joined(row, [calls.read_hub_result(row, part) for part in answers])[
+        "time_msc"
+    ].tolist()
+
+
+async def test_a_fifty_part_answer_through_a_queue_of_two_arrives_whole_once_without_overflow():
+    hub, peers, tasks, eas, (node,) = await _paced(settings(consumer_queue_bound=2))
+    history = eas[ChartRole.HISTORY]
+    _ask(node, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (asked,) = _asked(history)
+    parts = [[tick(msc=2 * k + 1), tick(msc=2 * k + 2)] for k in range(50)]
+
+    await _delivered(history, node, asked, parts)
+
+    assert node.closed is None
+    assert [last for _, last, _ in _parts(node, 4)] == [False] * 49 + [True]
+    assert _joined_ticks(node) == [UTC_EPOCH * 1000 + n for n in range(1, 101)]
+    await _end(peers, tasks)
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [[0], [1], [calls.PART_BYTES // binary.TICK.size], [calls.PART_BYTES // binary.TICK.size, 1]],
+    ids=["empty", "one-part", "exact-part", "boundary-then-one"],
+)
+async def test_an_answer_of_any_size_arrives_whole_one_confirmed_part_at_a_time(sizes):
+    hub, peers, tasks, eas, (node,) = await _paced(settings(consumer_queue_bound=2))
+    history = eas[ChartRole.HISTORY]
+    _ask(node, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (asked,) = _asked(history)
+    parts = []
+    n = 0
+    for size in sizes:
+        parts.append([tick(msc=(n + i) % 60_000) for i in range(size)])
+        n += size
+
+    await _delivered(history, node, asked, parts)
+
+    assert node.closed is None
+    assert _joined_ticks(node) == [UTC_EPOCH * 1000 + i % 60_000 for i in range(n)]
+    await _end(peers, tasks)
+
+
+async def test_with_a_history_answer_paused_other_reads_orders_and_events_are_served():
+    hub, peers, tasks, eas, (node_a, node_b) = await _paced(settings(), consumers=2)
+    history, account = eas[ChartRole.HISTORY], eas[ChartRole.ACCOUNT]
+    execution = eas[ChartRole.EXECUTION]
+    node_b.put_frame(binary.Subscribe(1, Subscription(Stream.TRADE_TRANSACTIONS)))
+    _ask(node_a, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (paused,) = _asked(history)
+    history.put_ea(answer(paused, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+    # Node A never confirms part 0: its read stays paused throughout.
+
+    _ask(node_b, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    _ask(node_b, 6, Call.ACCOUNT_INFO)
+    _ask(node_b, 7, Call.ORDER_SEND, request=calls.trade_request({"symbol": "EURUSD"}))
+    _ask(node_b, 8, Call.OUTCOMES, symbol="EURUSD", request_ids=(1, 2))
+    await settle()
+    _, same_symbol = _asked(history)
+    (account_read,) = _asked(account)
+    order, outcomes = _asked(execution)
+    history.put_ea(answer(same_symbol, Call.COPY_TICKS_RANGE, [tick(msc=9)]))
+    account.put_ea(
+        answer(account_read, Call.ACCOUNT_INFO, zeroed(calls.CALLS[Call.ACCOUNT_INFO].layout))
+    )
+    execution.put_ea(answer(order, Call.ORDER_SEND, zeroed(binary.TRADE_RESULT, request_id=3)))
+    execution.put_ea(_record(Call.OUTCOMES, 3))
+    execution.put_ea(answer(outcomes, Call.OUTCOMES, [_record(Call.OUTCOMES, 1)], last=False))
+    await settle()
+    node_b.put_frame(binary.Receipt(8, 0))
+    await settle()
+    execution.put_ea(answer(outcomes, Call.OUTCOMES, [_record(Call.OUTCOMES, 2)], part=1))
+    await settle()
+
+    assert [_parts(node_b, request_id) for request_id in (5, 6, 7, 8)] == [
+        [(0, True, None)],
+        [(0, True, None)],
+        [(0, True, None)],
+        [(0, False, None), (1, True, None)],
+    ]
+    events = [binary.decode(raw, binary.Sender.HUB) for raw in node_b.sent]
+    assert any(isinstance(event, binary.TradeTransaction) for event in events)
+    assert _credits(history) == []
+    assert _parts(node_a, 4) == [(0, False, None)]
+    await _end(peers, tasks)
+
+
+async def test_with_a_deals_answer_paused_on_the_account_ea_another_account_read_is_served():
+    hub, peers, tasks, eas, (node_a, node_b) = await _paced(settings(), consumers=2)
+    account = eas[ChartRole.ACCOUNT]
+    _ask(node_a, 4, Call.HISTORY_DEALS_GET, **_required(Call.HISTORY_DEALS_GET))
+    await settle()
+    (deals,) = _asked(account)
+    account.put_ea(
+        answer(deals, Call.HISTORY_DEALS_GET, [_record(Call.HISTORY_DEALS_GET, 1)], last=False)
+    )
+    await settle()
+
+    _ask(node_b, 5, Call.ACCOUNT_INFO)
+    await settle()
+    _, read = _asked(account)
+    account.put_ea(answer(read, Call.ACCOUNT_INFO, zeroed(calls.CALLS[Call.ACCOUNT_INFO].layout)))
+    await settle()
+
+    assert _parts(node_b, 5) == [(0, True, None)]
+    assert _parts(node_a, 4) == [(0, False, None)]
+    assert _credits(account) == []
+    await _end(peers, tasks)
+
+
+async def test_a_read_paused_ten_minutes_stays_open_unbusied_and_a_silent_producer_fails_its_bound(
+    monkeypatch,
+):
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    account = eas[ChartRole.ACCOUNT]
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 4, Call.POSITIONS_GET)
+    await settle()
+    (asked,) = _asked(account)
+    account.put_ea(answer(asked, Call.POSITIONS_GET, [_record(Call.POSITIONS_GET, 1)], last=False))
+    await settle()
+
+    # Ten minutes paused, across the EA's busy for other work and its end.
+    await clock.advance(300)
+    account.put_ea(binary.Busy(calls.EA_BUSY_ID, 0))
+    await clock.advance(5)
+    account.put_ea(sample("EURUSD"))
+    await clock.advance(295)
+    # Part 0 alone: no busy for the pause, no timeout, both connections open.
+    assert len(_replies(node)) == 1
+    assert _parts(node, 4) == [(0, False, None)]
+    assert (account.closed, node.closed) == (None, None)
+
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+    assert _credits(account) == [binary.Receipt(asked, 0)]
+    # The producer, silent after the credit, fails at one read deadline on and not before.
+    await clock.advance(calls.READ_DEADLINE_S - 0.001)
+    assert _parts(node, 4) == [(0, False, None)]
+    await clock.advance(0.002)
+    assert _parts(node, 4) == [(0, False, None), (1, True, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
+
+
+async def test_a_credit_given_during_its_eas_hold_holds_the_read_to_the_holds_end(monkeypatch):
+    monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
+    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    account = eas[ChartRole.ACCOUNT]
+    _ask(node, 4, Call.POSITIONS_GET)
+    await settle()
+    (asked,) = _asked(account)
+    account.put_ea(answer(asked, Call.POSITIONS_GET, [_record(Call.POSITIONS_GET, 1)], last=False))
+    await settle()
+    account.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
+    await settle()
+
+    node.put_frame(binary.Receipt(4, 0))
+    await asyncio.sleep(0.6)
+
+    # Told the hold's bound, and not timed out at the read deadline.
+    assert _replies(node)[1:] == [binary.Busy(4, 1)]
+    account.put_ea(answer(asked, Call.POSITIONS_GET, [_record(Call.POSITIONS_GET, 2)], part=1))
+    await settle()
+    assert _parts(node, 4) == [(0, False, None), (1, True, None)]
+    await _end(peers, tasks)
+
+
+async def _paused_history_read(hub_settings, *, held=False, consumers=1):
+    hub, peers, tasks, eas, nodes = await _paced(hub_settings, held=held, consumers=consumers)
+    history = eas[ChartRole.HISTORY]
+    _ask(nodes[0], 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (asked,) = _asked(history)
+    return hub, peers, tasks, eas, nodes, history, asked
+
+
+async def test_a_read_cancelled_before_any_part_is_cancelled_at_its_ea_and_its_late_part_dropped(
+    caplog,
+):
+    caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+
+    node.put_frame(binary.Cancel(4))
+    await settle()
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    _ask(node, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    _, other = _asked(history)
+    history.put_ea(answer(other, Call.COPY_TICKS_RANGE, [tick(msc=2)]))
+    await settle()
+
+    assert _credits(history) == [binary.Cancel(asked)]
+    assert _parts(node, 4) == []
+    assert _parts(node, 5) == [(0, True, None)]
+    assert warnings(caplog) == []
+    await _end(peers, tasks)
+
+
+async def test_a_read_cancelled_after_a_nonfinal_part_gets_no_credit_for_it():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    node.put_frame(binary.Cancel(4))
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+
+    assert _credits(history) == [binary.Cancel(asked)]
+    assert _parts(node, 4) == [(0, False, None)]
+    assert node.closed is None
+    await _end(peers, tasks)
+
+
+async def test_a_read_cancelled_mid_write_finishes_that_write_and_gets_no_credit():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(
+        settings(), held=True
+    )
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    node.put_frame(binary.Cancel(4))
+    await settle()
+    node.release()
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+
+    assert _parts(node, 4) == [(0, False, None)]
+    assert _credits(history) == [binary.Cancel(asked)]
+    await _end(peers, tasks)
+
+
+async def test_a_cancel_withdraws_a_credit_still_queued_behind_its_eas_writer():
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    history = eas[ChartRole.HISTORY]
+    # The EA's writer holds the read's request; whatever is queued to the EA after it waits.
+    history.hold()
+    _ask(node, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    (asked,) = _asked(history)
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+
+    node.put_frame(binary.Cancel(4))
+    await settle()
+    history.release()
+    await settle()
+
+    assert _credits(history) == [binary.Cancel(asked)]
+    assert _parts(node, 4) == [(0, False, None)]
+    await _end(peers, tasks)
+
+
+def _cancelled(hub_id: int) -> binary.Answer:
+    """An EA's answer to the hub's cancel of a read."""
+    return binary.Answer(
+        hub_id, 0, True, 0, error=binary.AnswerError(ErrorKind.CANCELLED, "the read is cancelled")
+    )
+
+
+async def test_a_parked_read_its_ea_answers_cancelled_ends_at_the_hub_and_tells_its_node_nothing():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+    node.put_frame(binary.Cancel(4))
+    await settle()
+
+    history.put_ea(_cancelled(asked))
+    await settle()
+
+    assert _credits(history) == [binary.Cancel(asked)]
+    assert _parts(node, 4) == [(0, False, None)]
+    assert history.closed is None
+    # The hub holds the read no more: a second answer to its cancel is a frame it cannot handle.
+    history.put_ea(_cancelled(asked))
+    await settle()
+    assert history.closed == (CloseCode.PROTOCOL_ERROR, "")
+    await _end(peers, tasks)
+
+
+async def test_a_cancelled_answer_to_a_read_never_cancelled_is_refused():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+
+    history.put_ea(_cancelled(asked))
+    await settle()
+
+    assert history.closed == (CloseCode.PROTOCOL_ERROR, "")
+    assert _parts(node, 4) == [(0, True, ErrorKind.EA_GONE)]
+    await _end(peers, tasks)
+
+
+async def test_a_part_crossing_a_cancel_leaves_the_read_held_until_its_ea_answers_cancelled():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    node.put_frame(binary.Cancel(4))
+    await settle()
+
+    # Part 0 was on its way when the cancel reached the EA, which then answers the cancel.
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    history.put_ea(_cancelled(asked))
+    await settle()
+
+    assert history.closed is None
+    assert _parts(node, 4) == []
+    assert _credits(history) == [binary.Cancel(asked)]
+    # The answer to the cancel, not the crossing part, ended the read.
+    history.put_ea(_cancelled(asked))
+    await settle()
+    assert history.closed == (CloseCode.PROTOCOL_ERROR, "")
+    await _end(peers, tasks)
+
+
+async def test_reads_cancelled_one_after_another_leave_nothing_held_at_the_hub():
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        history = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        consumer = await Consumer.connect(port)
+        asked = []
+        for request_id in (1, 2, 3):
+            await consumer.ask(request_id, Call.COPY_TICKS_RANGE, **TICKS_READ)
+            request = await history.request()
+            await history.send(
+                answer(
+                    request.request_id, Call.COPY_TICKS_RANGE, [tick(msc=request_id)], last=False
+                )
+            )
+            assert (await consumer.received()).request_id == request_id
+            await consumer.send(binary.Cancel(request_id))
+            assert await history.received() == binary.Cancel(request.request_id)
+            await history.send(_cancelled(request.request_id))
+            asked.append(request.request_id)
+
+        status, body = await health_of(port)
+        assert (body["result"]["in_flight"], body["result"]["pending"]) == (0, [])
+        await nothing(consumer.ws)
+        # None of them is held: an answer to the first one's cancel is refused.
+        await history.send(_cancelled(asked[0]))
+        assert isinstance(await history.received(), binary.Refusal)
+        await consumer.close()
+        await spawner.close()
+    server.close()
+
+
+async def test_a_cancelled_reads_unsent_part_is_never_written():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(
+        settings(), held=True
+    )
+    _ask(node, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    _, ahead = _asked(history)
+    # Read 5's answer takes the node's writer; read 4's part waits behind it.
+    history.put_ea(answer(ahead, Call.COPY_TICKS_RANGE, [tick(msc=2)]))
+    await settle()
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    node.put_frame(binary.Cancel(4))
+    await settle()
+    node.release()
+    await settle()
+
+    assert _parts(node, 4) == []
+    assert _parts(node, 5) == [(0, True, None)]
+    assert _credits(history) == [binary.Cancel(asked)]
+    await _end(peers, tasks)
+
+
+async def test_a_cancel_racing_the_final_receipt_settles_the_read_once_and_tells_no_ea():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)]))
+    await settle()
+
+    node.put_frame(binary.Cancel(4))
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+
+    assert _parts(node, 4) == [(0, True, None)]
+    assert _credits(history) == []
+    assert node.closed is None
+    await _end(peers, tasks)
+
+
+async def test_a_node_leaving_with_a_paused_read_cancels_it_at_its_ea():
+    hub, peers, tasks, eas, (node, other), history, asked = await _paused_history_read(
+        settings(), consumers=2
+    )
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    await node.close()
+    await settle()
+    _ask(other, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    _, served = _asked(history)
+    history.put_ea(answer(served, Call.COPY_TICKS_RANGE, [tick(msc=2)]))
+    await settle()
+
+    assert _credits(history) == [binary.Cancel(asked)]
+    assert _parts(other, 5) == [(0, True, None)]
+    await _end(peers, tasks)
+
+
+async def test_an_ea_leaving_fails_a_paused_read_but_still_delivers_a_last_part_it_sent():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(
+        settings(), held=True
+    )
+    _ask(node, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
+    await settle()
+    _, finished = _asked(history)
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    history.put_ea(answer(finished, Call.COPY_TICKS_RANGE, [tick(msc=2)]))
+    await settle()
+
+    await history.close()
+    await settle()
+    node.release()
+    await settle()
+    node.put_frame(binary.Receipt(4, 0))
+    node.put_frame(binary.Receipt(5, 0))
+    await settle()
+
+    assert _parts(node, 4) == [(0, False, None), (1, True, ErrorKind.EA_GONE)]
+    assert _parts(node, 5) == [(0, True, None)]
+    assert node.closed is None
+    await _end(peers, tasks)
+
+
+async def test_a_repeated_receipt_grants_one_credit_and_a_stale_one_none():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    node.put_frame(binary.Receipt(4, 0))
+    node.put_frame(binary.Receipt(4, 0))
+    node.put_frame(binary.Receipt(99, 0))
+    await settle()
+
+    assert _credits(history) == [binary.Receipt(asked, 0)]
+    assert node.closed is None
+    await _end(peers, tasks)
+
+
+async def test_a_receipt_of_a_part_not_yet_passed_on_is_refused():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    node.put_frame(binary.Receipt(4, 1))
+    await settle()
+
+    assert node.closed[0] == CloseCode.PROTOCOL_ERROR
+    assert _credits(history)[-1] == binary.Cancel(asked)
+    assert binary.Receipt(asked, 0) not in _credits(history)
+    await _end(peers, tasks)
+
+
+async def test_a_receipt_from_a_node_that_did_not_ask_grants_no_credit():
+    hub, peers, tasks, eas, (node, other), history, asked = await _paused_history_read(
+        settings(), consumers=2
+    )
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    other.put_frame(binary.Receipt(4, 0))
+    await settle()
+
+    assert _credits(history) == []
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+    assert _credits(history) == [binary.Receipt(asked, 0)]
+    await _end(peers, tasks)
+
+
+async def test_an_ea_sending_a_receipt_is_refused():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+
+    history.put(binary.encode(binary.Receipt(asked, 0)))
+    await settle()
+
+    assert history.closed[0] == CloseCode.PROTOCOL_ERROR
+    assert _parts(node, 4) == [(0, True, ErrorKind.EA_GONE)]
+    await _end(peers, tasks)
+
+
+async def test_an_ea_leaving_after_a_parts_write_settles_the_read_once():
+    hub, peers, tasks, eas, (node,), history, asked = await _paused_history_read(settings())
+    history.put_ea(answer(asked, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
+    await settle()
+
+    await history.close()
+    await settle()
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+
+    assert _parts(node, 4) == [(0, False, None), (1, True, ErrorKind.EA_GONE)]
+    assert _credits(history) == []
+    await _end(peers, tasks)
+
+
+async def _paced_rows(call: Call, arguments: dict, parts: list[list]):
+    """The rows a read of the call reaches its node with, its EA answering `parts`, each after the
+    credit for the one before, its node confirming each."""
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    ea = eas[calls.CALLS[call].role]
+    _ask(node, 4, call, **arguments)
+    await settle()
+    (asked,) = _asked(ea)
+    for k, rows in enumerate(parts):
+        last = k == len(parts) - 1
+        ea.put_ea(answer(asked, call, rows, part=k, last=last))
+        await settle()
+        node.put_frame(binary.Receipt(4, k))
+        await settle()
+    assert len(_credits(ea)) == len(parts) - 1
+    row = calls.CALLS[call]
+    answers = [reply for reply in _replies(node) if isinstance(reply, binary.Answer)]
+    assert [(reply.part, reply.last) for reply in answers] == [
+        (k, k == len(parts) - 1) for k in range(len(parts))
+    ]
+    await _end(peers, tasks)
+    return calls.joined(row, [calls.read_hub_result(row, reply) for reply in answers])
+
+
+@pytest.mark.parametrize("empty_first", [False, True], ids=["split", "empty-converted-part"])
+async def test_a_paced_bar_read_across_the_repeated_hour_joins_to_the_true_utc_rows(empty_first):
+    # 05:45–06:15Z holds broker 08:45–08:59:59 at the hour's first pass and 08:00–08:15 at its
+    # second: broker 08:10 and 08:50 read into it, each at its first occurrence's true UTC.
+    start = AUTUMN + 5 * HOUR + 45 * 60
+    broker_hour = AUTUMN + 8 * HOUR
+    before, early, late, after = (
+        broker_hour - 10 * 60,
+        broker_hour + 10 * 60,
+        broker_hour + 50 * 60,
+        broker_hour + HOUR + 10 * 60,
+    )
+    if empty_first:
+        parts = [[rates(before)], [rates(early), rates(late), rates(after)]]
+    else:
+        parts = [[rates(before), rates(early)], [rates(late), rates(after)]]
+    arguments = {
+        "symbol": "EURUSD",
+        "timeframe": mirror.TIMEFRAME_M1,
+        "date_from": start,
+        "date_to": start + 30 * 60,
+    }
+
+    bars = await _paced_rows(Call.COPY_RATES_RANGE, arguments, parts)
+
+    assert bars["time"].tolist() == [AUTUMN + 5 * HOUR + 10 * 60, AUTUMN + 5 * HOUR + 50 * 60]
+
+
+async def test_a_paced_tick_read_across_the_skipped_hour_joins_to_the_true_utc_rows():
+    # 07:00–07:10Z holds broker 09:00–09:10, the skipped hour read at the offset before the change,
+    # and broker 10:00–10:10.
+    start = SPRING + 7 * HOUR
+    parts = [[tick(SPRING + 9 * HOUR + 5 * 60)], [tick(SPRING + 9 * HOUR + 30 * 60)]]
+    parts.append([tick(SPRING + 10 * HOUR + 5 * 60)])
+    arguments = {"symbol": "EURUSD", "date_from": start, "date_to": start + 10 * 60, "flags": 1}
+
+    ticks = await _paced_rows(Call.COPY_TICKS_RANGE, arguments, parts)
+
+    assert ticks["time"].tolist() == [start + 5 * 60, start + 5 * 60]
+
+
+async def test_the_largest_bar_part_reaches_its_node_whole_in_true_utc():
+    count = calls.PART_BYTES // binary.RATES.size
+    arguments = {
+        "symbol": "EURUSD",
+        "timeframe": mirror.TIMEFRAME_M1,
+        "date_from": SUMMER_UTC,
+        "date_to": SUMMER_UTC + 60 * count,
+    }
+    parts = [[rates(SUMMER_BROKER + 60 * n) for n in range(count)], [rates(SUMMER_BROKER)]]
+
+    bars = await _paced_rows(Call.COPY_RATES_RANGE, arguments, parts)
+
+    # Broker 13:00 is 10:00Z mid-July; each bar closes a minute after it opens.
+    expected = [SUMMER_UTC + 60 * n for n in range(count)] + [SUMMER_UTC]
+    assert bars["time"].tolist() == expected
+    assert bars["time_close"].tolist() == [opened + 60 for opened in expected]
+
+
+@pytest.mark.parametrize(
+    ("call", "arguments"),
+    [
+        (Call.POSITIONS_GET, {}),
+        (Call.POSITIONS_GET, {"symbol": "EURUSD"}),
+        (Call.HISTORY_DEALS_GET, None),
+        (Call.HISTORY_ORDERS_GET, None),
+        (Call.HISTORY_DEALS_RECOVER, None),
+        (Call.OUTCOMES, None),
+        (Call.COPY_RATES_RANGE, None),
+    ],
+    ids=[
+        "account-positions",
+        "publisher-positions",
+        "deal-history",
+        "order-history",
+        "recovered-deals",
+        "outcomes",
+        "bars",
+    ],
+)
+async def test_every_multipart_answer_is_paced_one_confirmed_part_at_a_time(call, arguments):
+    if arguments is None:
+        arguments = _required(call)
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    _ask(node, 4, call, **arguments)
+    await settle()
+    (ea,) = [peer for peer in eas.values() if _asked(peer)]
+    (asked,) = _asked(ea)
+
+    ea.put_ea(answer(asked, call, [_record(call, 1)], last=False))
+    await settle()
+    assert _credits(ea) == []
+    node.put_frame(binary.Receipt(4, 0))
+    await settle()
+    assert _credits(ea) == [binary.Receipt(asked, 0)]
+    ea.put_ea(answer(asked, call, [_record(call, 2)], part=1))
+    await settle()
+
+    assert [(part, last) for part, last, _ in _parts(node, 4)] == [(0, False), (1, True)]
+    await _end(peers, tasks)

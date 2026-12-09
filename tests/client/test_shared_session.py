@@ -808,7 +808,7 @@ async def test_each_failure_reaches_its_own_caller_on_the_shared_session(node, m
 
     late = asyncio.Event()
     node.hub.withheld[Call.ACCOUNT_INFO] = late
-    with caplog.at_level(logging.WARNING, logger=CONNECTION_LOG):
+    with caplog.at_level(logging.DEBUG, logger=CONNECTION_LOG):
         with pytest.raises(ResponseLost):
             await node.conn.account_info()
         late.set()

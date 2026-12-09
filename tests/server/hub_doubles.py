@@ -9,12 +9,14 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import websockets
 from ea_wire import FakeEa, encode_ea
 from mirror_samples import CLOCK
 
+from mt5connector.server import hub_requests, ws_server
 from mt5connector.server.settings import HubSettings, read_hub_settings
 from mt5connector.server.wire import binary, calls
 from mt5connector.server.wire.push_wire import ChartRole
@@ -80,7 +82,11 @@ class Consumer:
         await self.send(binary.Request(request_id, call, count, body))
 
     async def received(self, timeout=1.0):
-        return binary.decode(await asyncio.wait_for(self.ws.recv(), timeout), binary.Sender.HUB)
+        """The next frame the hub sends, an answer part confirmed as the session confirms it."""
+        frame = binary.decode(await asyncio.wait_for(self.ws.recv(), timeout), binary.Sender.HUB)
+        if isinstance(frame, binary.Answer) and frame.error is None:
+            await self.send(binary.Receipt(frame.request_id, frame.part))
+        return frame
 
     async def subscribed(self, op_id: int, subscription) -> None:
         await self.send(binary.Subscribe(op_id, subscription))
@@ -178,12 +184,16 @@ async def eventually(predicate, timeout=2.0):
 class Peer:
     """A connection double for the hub's handler."""
 
-    def __init__(self, stuck=False, deaf=False):
+    def __init__(self, stuck=False, deaf=False, held=False):
         self.incoming = asyncio.Queue()
         self.sent = []
         self.closed = None
         # No send of the hub's ever completes.
         self.stuck = stuck
+        # The hub's sends complete only while released; the frame being sent is recorded at once.
+        self.released = asyncio.Event()
+        if not held:
+            self.released.set()
         # Its pings are never answered.
         self.deaf = deaf
         # Each ping not yet answered, with when it was sent.
@@ -221,6 +231,13 @@ class Peer:
         self.sent.append(raw)
         async with self.sent_changed:
             self.sent_changed.notify_all()
+        await self.released.wait()
+
+    def hold(self) -> None:
+        self.released.clear()
+
+    def release(self) -> None:
+        self.released.set()
 
     async def ping(self):
         pong = asyncio.get_running_loop().create_future()
@@ -244,3 +261,31 @@ class Peer:
 async def settle():
     for _ in range(20):
         await asyncio.sleep(0)
+
+
+class ControlledClock:
+    """The monotonic time the hub's deadlines and the running loop's timers read, moved only by
+    `advance`."""
+
+    def __init__(self, start: float) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def advance(self, seconds: float) -> None:
+        """Moves the clock on and lets every timer due by then run."""
+        self.now += seconds
+        await settle()
+
+
+def controlled_clock(monkeypatch) -> ControlledClock:
+    """Puts the hub's monotonic clock and the running loop's on a controlled clock; nothing may then
+    wait on real time until `monkeypatch.undo()`."""
+    loop = asyncio.get_running_loop()
+    clock = ControlledClock(loop.time())
+    monkeypatch.setattr(loop, "time", clock.monotonic)
+    wall = SimpleNamespace(time=time.time, monotonic=clock.monotonic)
+    monkeypatch.setattr(hub_requests, "time", wall)
+    monkeypatch.setattr(ws_server, "time", wall)
+    return clock

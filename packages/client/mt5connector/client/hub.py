@@ -3,13 +3,16 @@ its correlation id, and the streams it subscribes to, sent whole again on every 
 hub keeps nothing for a consumer that left.
 
 State: the subscriptions wanted, in the order they were first wanted; the next op id and request id;
-each request in flight with its call, its answer's parts so far, its deadline and the future its
-caller awaits; each command sent and not yet settled, by its MQL5 request id, with its symbol, kept
-across a disconnect; the native connection epoch the last hello greeted.
-Requests are sent immediately or fail unsent before their connection's hello. The wanted set is
-the session's desired state: its changes and replay hold one lock across their sends, in the order
-the set changed. A heartbeat check fails requests whose connection dropped: the hub answers nothing
-asked on a connection that left."""
+each request in flight with its call, the connection it was sent on, its answer's parts so far, its
+deadline for the next part and the future its caller awaits; each command sent and not yet settled,
+by its MQL5 request id, with its symbol, kept across a disconnect; the native connection epoch the
+last hello greeted. Requests are sent immediately or fail unsent before their connection's hello.
+The wanted set is the session's desired state: its changes and replay hold one lock across their
+sends, in the order the set changed. Each answer part taken is confirmed to the hub, which then lets
+the next one come; a read whose caller cancels it is cancelled at the hub. An answer to a request
+asked and no longer in flight is ignored, and one to a request never asked is a protocol error. A
+heartbeat check fails requests whose connection dropped: the hub answers nothing asked on a
+connection that left."""
 
 from __future__ import annotations
 
@@ -62,6 +65,8 @@ _DEADLINES = {
     calls.Wait.COMMAND: calls.COMMAND_DEADLINE_S,
     calls.Wait.HISTORY: calls.HISTORY_BUSY_S,
 }
+# The session's first request id; it numbers its requests up from it.
+_FIRST_REQUEST_ID = 1
 
 
 class _SendErrorKind(StrEnum):
@@ -87,6 +92,7 @@ class _InFlight:
     row: calls.Row
     future: asyncio.Future
     timer: asyncio.TimerHandle
+    epoch: int
     parts: list = field(default_factory=list)
     # An order_send's symbol, under which its answer that it was sent leaves it outstanding.
     symbol: str | None = None
@@ -156,7 +162,7 @@ class HubSession:
         self._wanted: list[Subscription] = []
         self._wanting = asyncio.Lock()
         self._next_op_id = 1
-        self._next_request_id = 1
+        self._next_request_id = _FIRST_REQUEST_ID
         self._in_flight: dict[int, _InFlight] = {}
         self._outstanding: dict[int, str] = {}
         self._greeted: int | None = None
@@ -281,7 +287,7 @@ class HubSession:
         timer = self._loop.call_later(
             _DEADLINES[row.wait] + SESSION_MARGIN_S, self._expired, request_id
         )
-        flight = _InFlight(row, self._loop.create_future(), timer)
+        flight = _InFlight(row, self._loop.create_future(), timer, epoch)
         if call is calls.Call.ORDER_SEND:
             flight.symbol = arguments["request"]["symbol"]
         self._in_flight[request_id] = flight
@@ -293,13 +299,30 @@ class HubSession:
                 self._end(request_id)
                 _fail(flight, type(failure)(f"hub session: {call.name.lower()}: {failure}"))
         except asyncio.CancelledError:
-            # A flight whose request may not have gone out is withdrawn; one whose request went out
-            # is the session's to finish, its answer taken as any other once its caller has gone.
-            if request_id in self._in_flight:
-                self._end(request_id)
-            flight.future.cancel()
+            # A flight whose request may not have gone out is withdrawn; a command whose request
+            # went out is the session's to finish, its answer taken as any other once its caller
+            # has gone.
+            self._withdraw(request_id, flight)
             raise
-        return await flight.future
+        try:
+            return await flight.future
+        except asyncio.CancelledError:
+            if row.wait is not calls.Wait.COMMAND:
+                self._withdraw(request_id, flight)
+            raise
+
+    def _withdraw(self, request_id: int, flight: _InFlight) -> None:
+        """Ends a flight its caller cancelled; a read's cancel goes to the hub on the connection it
+        was asked on, not awaited."""
+        if self._in_flight.get(request_id) is flight:
+            self._end(request_id)
+            if flight.row.wait is not calls.Wait.COMMAND:
+                self._track(
+                    self._loop.create_task(
+                        self._send(binary.encode(binary.Cancel(request_id)), flight.epoch)
+                    )
+                )
+        flight.future.cancel()
 
     async def deferring(self, call: calls.Call, **arguments: object) -> Answered:
         """The answer to a call, asked again after the delay each deferring answer gives until it is
@@ -392,11 +415,20 @@ class HubSession:
             _fail(flight, ProtocolError(f"hub session: {message}"))
 
     def _answer(self, answer: binary.Answer) -> None:
-        """Resolves a request with its answer once the last part arrives, or fails it with its
-        error; an answer to no request in flight is dropped with a warning."""
+        """Takes a part of a request's answer and confirms it to the hub, resolving the request once
+        the last part arrives; fails it with its error. Its deadline stands from each
+        confirmation, for the next part. An answer to a request asked and no longer in flight,
+        ended or cancelled, is dropped; one to a request never asked fails every request in
+        flight."""
         flight = self._in_flight.get(answer.request_id)
-        if flight is None:
-            self._log.warning(f"hub session: dropping an answer to request {answer.request_id}")
+        if flight is None and _FIRST_REQUEST_ID <= answer.request_id < self._next_request_id:
+            self._log.debug(
+                f"hub session: dropping an answer to request {answer.request_id}, no longer asked"
+            )
+        elif flight is None:
+            why = f"an answer to request {answer.request_id}, never asked"
+            self._log.error(f"hub session: {why}")
+            self._fail_in_flight(ProtocolError, why)
         elif answer.error is not None:
             self._end(answer.request_id)
             _fail(flight, _raised(flight.row.call, answer.error, answer.last_error))
@@ -417,6 +449,7 @@ class HubSession:
                 self._end(answer.request_id)
                 _fail(flight, ProtocolError(f"hub session: {failure}"))
             else:
+                self._confirm(answer, flight)
                 if answer.last:
                     self._end(answer.request_id)
                     # Outstanding before the next frame is taken: it may be the transaction that
@@ -428,6 +461,15 @@ class HubSession:
                         self._outstanding[answered.result.request_id] = flight.symbol
                     if not flight.future.done():
                         flight.future.set_result(answered)
+
+    def _confirm(self, answer: binary.Answer, flight: _InFlight) -> None:
+        receipt = binary.encode(binary.Receipt(answer.request_id, answer.part))
+        self._track(self._loop.create_task(self._send(receipt, flight.epoch)))
+        if not answer.last:
+            flight.timer.cancel()
+            flight.timer = self._loop.call_later(
+                _DEADLINES[flight.row.wait] + SESSION_MARGIN_S, self._expired, answer.request_id
+            )
 
     def _busy(self, busy: binary.Busy) -> None:
         """Moves a request's deadline to the busy's bound past now, with the hub's margin and the
@@ -449,7 +491,8 @@ class HubSession:
         self._in_flight.pop(request_id).timer.cancel()
 
     def _fail_in_flight(self, error: type[ServerUnreachable], why: str) -> None:
-        """Fails every request in flight with the error, its message naming the request's call."""
+        """Fails every request in flight with the error, its message naming the request's call; the
+        hub answers nothing more on the connection that left."""
         for request_id, flight in list(self._in_flight.items()):
             self._end(request_id)
             _fail(flight, error(f"hub session: {flight.row.call.name.lower()}: {why}"))

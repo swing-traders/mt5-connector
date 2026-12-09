@@ -30,7 +30,9 @@ def assert_frame_equal(actual, expected):
         assert actual == expected
 
 
-def frame(kind: FrameKind, payload: bytes, *, correlation=0, count=0, flags=0, version=2) -> bytes:
+def frame(
+    kind: FrameKind, payload: bytes, *, correlation=0, count=0, flags=0, version=binary.VERSION
+) -> bytes:
     return binary.HEADER.pack(version, kind, flags, correlation, count, len(payload)) + payload
 
 
@@ -107,6 +109,10 @@ def decode_to_ea(data: bytes):
         decoded = binary.Request(correlation, reader.u16("call"), count, reader.rest())
     elif kind is FrameKind.ERROR:
         decoded = binary.Refusal(reader.string("message"))
+    elif kind is FrameKind.RECEIPT:
+        decoded = binary.Receipt(correlation, reader.u32("part"))
+    elif kind is FrameKind.CANCEL:
+        decoded = binary.Cancel(correlation)
     else:
         raise AssertionError(f"the hub sent an EA a {kind.name} frame")
     reader.done()

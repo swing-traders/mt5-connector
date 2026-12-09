@@ -9,7 +9,8 @@ chart, standing until the spawner answers that chart opened or its EA says hello
 was last in use, and when the spawner was last told to close each chart whose close is pending,
 which outlives the chart's EA; the closes the re-sync owns; the UTC open of the last bar fanned out
 of each series; the latest commission schedule and trading sessions relayed for each symbol; the
-floors learned from ranges answers; the pending requests and clock gate; with order timing on, the
+floors learned from ranges answers; the pending requests and clock gate; the reads cancelled, until
+their EA answers the cancel, sends their last part or leaves; with order timing on, the
 burst test's timing records of the orders in flight. The history re-sync record alone is persisted
 on the history volume.
 Nothing is replayed to a consumer that reconnects."""
@@ -91,6 +92,36 @@ class _Outbound:
 
 
 @dataclass
+class _Part:
+    """An answer part queued for its consumer: its write completing is half its confirmation, and a
+    cancel drops it while unsent."""
+
+    raw: bytes
+    pending: Pending
+    part: int
+    dropped: bool = False
+
+
+@dataclass
+class _Notice:
+    """A request's busy notice queued for its consumer: a later busy moves its end while it is
+    unsent, and its bound is what is left of that end when it is sent."""
+
+    pending: Pending
+    until: float
+    dropped: bool = False
+
+
+@dataclass
+class _Control:
+    """A request's credit queued for its EA, which a cancel turns into the read's cancellation while
+    it is unsent."""
+
+    pending: Pending
+    frame: binary.Receipt | binary.Cancel
+
+
+@dataclass
 class _Consumer:
     outbound: _Outbound
     subscriptions: set[Subscription] = field(default_factory=set)
@@ -156,6 +187,7 @@ class Hub:
             bootstrap_s=settings.clock_bootstrap_seconds,
         )
         self._requests = Requests(expire=self._expired)
+        self._cancelled: dict[int, Pending] = {}
         self._consumers: dict[object, _Consumer] = {}
         self._subscribers: dict[str | None, dict[Subscription, set[object]]] = {}
         self._eas: dict[object, _Ea] = {}
@@ -465,6 +497,10 @@ class Hub:
             raise ValueError("a second hello from a consumer")
         elif isinstance(frame, binary.Subscribe | binary.Unsubscribe):
             self._op(ws, consumer, frame)
+        elif isinstance(frame, binary.Receipt):
+            self._receipt(ws, frame)
+        elif isinstance(frame, binary.Cancel):
+            self._cancel_read(ws, frame)
         else:
             self._request(ws, frame)
 
@@ -777,10 +813,8 @@ class Hub:
             count, body = calls.encode_arguments(row, broker_arguments(row, arguments, self._clock))
             self._to_ea(ea, binary.Request(pending.hub_id, row.call, count, body))
             hold = self._eas[ea].hold
-            now = time.monotonic()
-            if hold is not None and hold.until > now:
-                left_s = math.ceil(hold.until - now - calls.BUSY_MARGIN_S)
-                self._hold(pending, hold.until, max(left_s, 0))
+            if hold is not None and hold.until > time.monotonic():
+                self._hold(pending, hold.until)
         elif ea is not None:
             message = f"{self._settings.ea_queue_bound} frames queued for the EA"
             self._error(ws, client_id, 0, ErrorKind.OVERFLOW, message)
@@ -827,16 +861,35 @@ class Hub:
             self._to_consumer(ws, binary.Answer(client_id, 0, True, 0, count, result))
 
     def _answer(self, ws, ea: _Ea, answer: binary.Answer) -> None:
-        """Passes an EA's answer part on to the consumer that asked, its results in true UTC; a part
-        for a request not pending on this EA is dropped with a warning. Conversion stays on the hub
-        loop: each EA result part is bounded by calls.PART_BYTES."""
+        """Passes an EA's answer part on to the consumer that asked, its results in true UTC, and
+        suspends the request's deadline until the part is confirmed; a part for a request not
+        pending on this EA is dropped, with a warning unless it crossed the read's cancel, and a
+        part sent before the one ahead of it is confirmed, or a `cancelled` answer to a read not
+        cancelled, is a frame the hub cannot handle. Conversion stays on the hub loop: each EA
+        result part is bounded by calls.PART_BYTES."""
         pending = self._requests.get(ws, answer.request_id)
-        if pending is None:
+        cancelled = self._cancelled.get(answer.request_id)
+        if cancelled is not None and cancelled.ea is ws:
+            logger.debug(
+                "dropping an answer to request %d from the %s EA for %s: its read was cancelled",
+                answer.request_id,
+                ea.chart_role,
+                ea.symbol,
+            )
+            self._crossed(cancelled, answer)
+        elif answer.error is not None and answer.error.kind is ErrorKind.CANCELLED:
+            raise ValueError(f"a cancelled answer to request {answer.request_id}, not cancelled")
+        elif pending is None:
             logger.warning(
                 "dropping an answer to request %d from the %s EA for %s: none is pending",
                 answer.request_id,
                 ea.chart_role,
                 ea.symbol,
+            )
+        elif pending.held is not None:
+            raise ValueError(
+                f"part {answer.part} of the answer to request {answer.request_id} before part "
+                f"{pending.held} was confirmed"
             )
         elif answer.error is not None:
             if pending.first_download:
@@ -881,11 +934,151 @@ class Hub:
             ):
                 self._resync.terminal_read(pending.symbol)
             pending.next_part += 1
-            if answer.last:
+            if passed.error is not None:
                 self._requests.remove(pending)
-            self._to_consumer(pending.consumer, passed)
+                self._to_consumer(pending.consumer, passed)
+            else:
+                self._requests.suspend(pending)
+                pending.held = answer.part
+                pending.produced = answer.last
+                self._pass_part(pending, passed)
             if answer.last and self._settings.order_timing:
                 self._order_ended(pending.hub_id, answered=True)
+
+    def _crossed(self, pending: Pending, answer: binary.Answer) -> None:
+        """Takes an EA's answer to a read it was told is cancelled, passing nothing on: a part
+        crossing the cancel gives the hub what it tells the hub itself, the end of the symbol's
+        first download and a ranges answer's floors, and its last part or the `cancelled` answer
+        ends the read."""
+        if answer.error is not None:
+            del self._cancelled[pending.hub_id]
+            if pending.first_download:
+                self._resync.end_first_download(
+                    pending.symbol, syncing=answer.error.kind is ErrorKind.SYNCING
+                )
+        else:
+            if answer.last:
+                del self._cancelled[pending.hub_id]
+            value = calls.read_ea_result(pending.served, answer)
+            if pending.first_download:
+                self._resync.first_download(
+                    pending.symbol,
+                    int(time.time()),
+                    has_ticks=pending.served.shape is not calls.Shape.RANGES
+                    or value.first_tick != 0,
+                )
+                pending.first_download = False
+            if pending.served.shape is calls.Shape.RANGES:
+                self._keep_floors(pending.symbol, value)
+
+    def _pass_part(self, pending: Pending, passed: binary.Answer) -> None:
+        """Queues a result part for the request's consumer; the re-sync takes its part at once, and
+        a part with no consumer left to take it is confirmed at once."""
+        consumer = self._consumers.get(pending.consumer)
+        if isinstance(pending.consumer, _PassRead):
+            self._resync.answer(pending.consumer.symbol, passed, int(time.time()))
+            pending.written = True
+            pending.received = True
+            self._confirmed(pending)
+        elif consumer is None:
+            pending.written = True
+            pending.received = True
+            self._confirmed(pending)
+        else:
+            queued = _Part(binary.encode(passed), pending, passed.part)
+            if self._enqueue(pending.consumer, consumer, queued):
+                pending.queued = queued
+
+    def _written(self, queued: _Part) -> None:
+        pending = queued.pending
+        if self._requests.is_pending(pending) and pending.held == queued.part:
+            pending.written = True
+            if pending.received:
+                self._confirmed(pending)
+
+    def _receipt(self, ws, receipt: binary.Receipt) -> None:
+        """Takes a consumer's receipt of the part of its request awaiting confirmation; a receipt
+        repeated or for a request no longer pending is dropped, and one for a part not yet passed
+        on is a frame the hub cannot handle."""
+        pending = self._requests.asked(ws, receipt.request_id)
+        if pending is None:
+            logger.debug(
+                "dropping a receipt for request %d from %s: none is pending",
+                receipt.request_id,
+                ws.remote_address,
+            )
+        elif pending.held == receipt.part and not pending.received:
+            pending.received = True
+            if pending.written:
+                self._confirmed(pending)
+        elif receipt.part >= pending.next_part:
+            raise ValueError(
+                f"a receipt of part {receipt.part} of request {receipt.request_id}, which was not "
+                "passed on"
+            )
+        else:
+            logger.debug(
+                "dropping a repeated receipt of part %d of request %d from %s",
+                receipt.part,
+                receipt.request_id,
+                ws.remote_address,
+            )
+
+    def _confirmed(self, pending: Pending) -> None:
+        """Settles a request whose last part is confirmed; for any other part, sends its EA the
+        credit for the next one and arms its deadline again, held to its EA's hold while one
+        stands."""
+        part = pending.held
+        pending.held = None
+        pending.written = False
+        pending.received = False
+        if pending.produced:
+            self._requests.remove(pending)
+        else:
+            self._requests.release(pending)
+            pending.control = _Control(pending, binary.Receipt(pending.hub_id, part))
+            self._to_ea(pending.ea, pending.control)
+            ea = self._eas.get(pending.ea)
+            if (
+                self._requests.is_pending(pending)
+                and ea.hold is not None
+                and ea.hold.until > time.monotonic()
+            ):
+                self._hold(pending, ea.hold.until)
+
+    def _cancel_read(self, ws, cancel: binary.Cancel) -> None:
+        """Cancels a consumer's read; a cancel of a request no longer pending is dropped, and one of
+        a command is a frame the hub cannot handle."""
+        pending = self._requests.asked(ws, cancel.request_id)
+        if pending is None:
+            logger.debug(
+                "dropping a cancel of request %d from %s: none is pending",
+                cancel.request_id,
+                ws.remote_address,
+            )
+        elif pending.served.wait is calls.Wait.COMMAND:
+            raise ValueError(f"a cancel of request {cancel.request_id}, a command")
+        else:
+            self._cancel(pending)
+
+    def _cancel(self, pending: Pending) -> None:
+        """Settles a read with no answer: its part and busy notice still unsent are dropped, a write
+        already started finishes, and an EA still producing it is told once, by its credit still
+        unsent turned into the cancel; the read is held until the EA's answer to the cancel or
+        its last part, which ends any first download it joined."""
+        if pending.queued is not None:
+            pending.queued.dropped = True
+        if pending.notice is not None:
+            pending.notice.dropped = True
+        self._requests.remove(pending)
+        if not pending.produced and pending.ea in self._eas:
+            self._cancelled[pending.hub_id] = pending
+            if pending.control is not None:
+                pending.control.frame = binary.Cancel(pending.hub_id)
+            else:
+                self._to_ea(pending.ea, binary.Cancel(pending.hub_id))
+        elif pending.first_download:
+            self._resync.end_first_download(pending.symbol)
 
     def _busy(self, ws, ea: _Ea, busy: binary.Busy) -> None:
         """Moves a request's deadline and its EA's keepalive tolerance to the busy's bound, and
@@ -901,11 +1094,19 @@ class Hub:
             logger.debug(
                 "the %s EA for %s is busy for up to %d s", ea.chart_role, ea.symbol, busy.bound_s
             )
+            # A request whose part awaits confirmation waits on its consumer, not on the EA.
             for pending in self._requests.of_ea(ws):
-                self._hold(pending, ea.hold.until, busy.bound_s)
+                if pending.held is None:
+                    self._hold(pending, ea.hold.until)
         else:
             pending = self._requests.get(ws, busy.request_id)
-            if pending is None:
+            if (
+                pending is None
+                and busy.request_id in self._cancelled
+                and self._cancelled[busy.request_id].ea is ws
+            ):
+                pass
+            elif pending is None:
                 logger.warning(
                     "dropping a busy for request %d from the %s EA for %s: none is pending",
                     busy.request_id,
@@ -914,17 +1115,18 @@ class Hub:
                 )
             else:
                 self._requests.busy(pending, busy.bound_s)
-                self._to_consumer(pending.consumer, binary.Busy(pending.client_id, busy.bound_s))
+                self._notify(pending, pending.busy_until)
 
     def _end_hold(self, ws, ea: _Ea) -> None:
-        """Ends the EA's hold, if any: each request still pending on it waits its call's deadline
-        from now. An EA sends nothing and answers no ping while inside an MT5 call, so any frame or
-        pong from it shows the call returned."""
+        """Ends the EA's hold, if any: each request it still produces and no part of which awaits
+        confirmation waits its call's deadline from now. An EA sends nothing and answers no ping
+        while inside an MT5 call, so any frame or pong from it shows the call returned."""
         if ea.hold is not None:
             ea.hold.ended.set_result(None)
             ea.hold = None
             for pending in self._requests.of_ea(ws):
-                self._requests.release(pending)
+                if pending.held is None:
+                    self._requests.release(pending)
 
     def _ponged(self, ws, pong: asyncio.Future, pinged: float) -> None:
         """Ends the hold of an EA whose pong arrived after the hold's busy; the pong's callback can
@@ -940,9 +1142,20 @@ class Hub:
         ):
             self._end_hold(ws, ea)
 
-    def _hold(self, pending: Pending, until: float, bound_s: int) -> None:
+    def _hold(self, pending: Pending, until: float) -> None:
         self._requests.hold(pending, until)
-        self._to_consumer(pending.consumer, binary.Busy(pending.client_id, bound_s))
+        self._notify(pending, until)
+
+    def _notify(self, pending: Pending, until: float) -> None:
+        """Tells the request's consumer it waits until `until`, through the one busy notice the
+        request may have queued."""
+        consumer = self._consumers.get(pending.consumer)
+        if pending.notice is not None:
+            pending.notice.until = until
+        elif consumer is not None:
+            notice = _Notice(pending, until)
+            if self._enqueue(pending.consumer, consumer, notice):
+                pending.notice = notice
 
     def _expired(self, pending: Pending) -> None:
         if pending.first_download:
@@ -1017,10 +1230,7 @@ class Hub:
     ) -> binary.Answer:
         """Takes a history EA's ranges answer as the symbol's floors, and answers the consumer the
         symbol's ranges from the store."""
-        self._floors.replace(pending.symbol, measured.floors, int(time.time()))
-        self._first_ticks[pending.symbol] = Conversion(self._clock, self._repeated_hours).utc(
-            mirror.EpochUnit.SECONDS, measured.first_tick, pending.symbol, "first_tick"
-        )
+        self._keep_floors(pending.symbol, measured)
         if not isinstance(pending.consumer, _PassRead) and self._first_ticks[pending.symbol] != 0:
             reason = self._resync.unsettled(
                 pending.symbol,
@@ -1036,6 +1246,12 @@ class Hub:
         ranges = self._ranges(pending.symbol, measured.maxbars)
         count, result = calls.write_result(pending.served, ranges)
         return binary.Answer(pending.client_id, 0, True, answer.last_error, count, result)
+
+    def _keep_floors(self, symbol: str, measured: calls.MeasuredFloors) -> None:
+        self._floors.replace(symbol, measured.floors, int(time.time()))
+        self._first_ticks[symbol] = Conversion(self._clock, self._repeated_hours).utc(
+            mirror.EpochUnit.SECONDS, measured.first_tick, symbol, "first_tick"
+        )
 
     def _ranges(self, symbol: str, maxbars: int) -> calls.Ranges:
         """The symbol's ranges and certified UTC-day edge."""
@@ -1095,11 +1311,11 @@ class Hub:
         if consumer is not None:
             self._enqueue(ws, consumer, binary.encode(frame))
 
-    def _enqueue(self, ws, consumer: _Consumer, raw: bytes) -> bool:
+    def _enqueue(self, ws, consumer: _Consumer, queued: bytes | _Part | _Notice) -> bool:
         """Queues a frame for a consumer; whether its queue had room. A consumer whose queue is full
         is closed with the overflow code."""
         if consumer.outbound.queue.qsize() < self._settings.consumer_queue_bound:
-            consumer.outbound.queue.put_nowait(raw)
+            consumer.outbound.queue.put_nowait(queued)
             return True
         else:
             logger.warning(
@@ -1111,11 +1327,14 @@ class Hub:
             self._close_later(ws, OVERFLOW, "queue overflow")
             return False
 
-    def _to_ea(self, ws, frame: binary.Frame) -> None:
+    def _to_ea(self, ws, frame: binary.Frame | _Control) -> None:
         """Queues a frame for an EA; an EA whose queue is full is closed with the overflow code."""
         ea = self._eas.get(ws)
         if ea is not None and ea.outbound.queue.qsize() < self._settings.ea_queue_bound:
-            ea.outbound.queue.put_nowait(binary.encode(frame))
+            if isinstance(frame, _Control):
+                ea.outbound.queue.put_nowait(frame)
+            else:
+                ea.outbound.queue.put_nowait(binary.encode(frame))
         elif ea is not None:
             logger.warning(
                 "closing the %s EA for %s: %d frames queued and not sent",
@@ -1127,16 +1346,39 @@ class Hub:
             self._close_later(ws, OVERFLOW, "queue overflow")
 
     async def _send_queued(self, ws, queue: asyncio.Queue) -> None:
-        """Sends a connection the frames queued for it, in the order they were queued."""
+        """Sends a connection the frames queued for it, in the order they were queued, but a part or
+        busy notice dropped while it waited, and a credit as what it is when its write starts; a
+        part's completed write counts toward its confirmation."""
         try:
             while True:
-                raw = await queue.get()
-                if self._settings.order_timing:
-                    self._writing(ws, raw)
-                await ws.send(raw)
+                queued = await queue.get()
+                if isinstance(queued, _Part):
+                    if queued.pending.queued is queued:
+                        queued.pending.queued = None
+                    raw = None if queued.dropped else queued.raw
+                elif isinstance(queued, _Notice):
+                    if queued.pending.notice is queued:
+                        queued.pending.notice = None
+                    raw = None if queued.dropped else self._noticed(queued)
+                elif isinstance(queued, _Control):
+                    if queued.pending.control is queued:
+                        queued.pending.control = None
+                    raw = binary.encode(queued.frame)
+                else:
+                    raw = queued
+                if raw is not None:
+                    if self._settings.order_timing:
+                        self._writing(ws, raw)
+                    await ws.send(raw)
+                    if isinstance(queued, _Part):
+                        self._written(queued)
         except ConnectionClosed:
             # The connection's handler logs the close and drops it.
             pass
+
+    def _noticed(self, notice: _Notice) -> bytes:
+        left_s = math.ceil(notice.until - time.monotonic() - calls.BUSY_MARGIN_S)
+        return binary.encode(binary.Busy(notice.pending.client_id, max(left_s, 0)))
 
     def _close_later(self, ws, code: int, reason: str) -> None:
         # Not awaited: the close waits on a peer that may not be reading.
@@ -1194,15 +1436,21 @@ class Hub:
         await ws.close(CloseCode.PROTOCOL_ERROR)
 
     def _drop(self, ws) -> None:
-        """Forgets a connection. A consumer's subscriptions leave the wanted frames with it and its
-        pending requests are answered to no one; an EA that served its role and symbol leaves them
-        unserved, each of its pending requests answered ea_gone, a re-sync's history close still
-        pending, a chart still in use requested again, and one out of use closed."""
+        """Forgets a connection. A consumer's subscriptions leave the wanted frames with it, its
+        reads are cancelled, and its commands still produced are answered to no one; an EA that
+        served its role and symbol leaves them unserved, each request it still produced answered
+        ea_gone, a re-sync's history close still pending, a chart still in use requested again,
+        and one out of use closed; a last part it sent is still delivered."""
         self._finish_resync_closes()
         consumer = self._consumers.pop(ws, None)
         ea = self._eas.pop(ws, None)
         if consumer is not None:
             consumer.outbound.sender.cancel()
+            for pending in self._requests.of_consumer(ws):
+                if pending.served.wait is not calls.Wait.COMMAND:
+                    self._cancel(pending)
+                elif pending.produced:
+                    self._requests.remove(pending)
             self._requests.consumer_left(ws)
             for subscription in consumer.subscriptions:
                 self._forget_subscriber(ws, subscription)
@@ -1213,6 +1461,12 @@ class Hub:
                 self._tell_publisher(symbol)
         elif ea is not None:
             ea.outbound.sender.cancel()
+            for hub_id in [
+                hub_id for hub_id, cancelled in self._cancelled.items() if cancelled.ea is ws
+            ]:
+                cancelled = self._cancelled.pop(hub_id)
+                if cancelled.first_download:
+                    self._resync.end_first_download(cancelled.symbol)
             if self._served.get(ea.key) is ws:
                 logger.info(
                     "%s EA for %s disconnected: %s", ea.chart_role, ea.symbol, ws.remote_address
