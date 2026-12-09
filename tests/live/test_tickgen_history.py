@@ -21,6 +21,7 @@ import pytest
 import tickgen_capture
 import tickgen_gap
 import tickgen_oracle as oracle
+from certification import with_chart_service
 from tickgen_reference import REFERENCE
 
 from mt5connector.client.config import MT5Config
@@ -185,7 +186,7 @@ async def session_reads(reads):
     )
     await session.connect()
     try:
-        return await reads(session)
+        return await with_chart_service(HUB_URL, reads(session))
     finally:
         await session.disconnect()
 

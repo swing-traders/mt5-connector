@@ -8,7 +8,15 @@ from http import HTTPStatus
 from statistics import median
 
 import pytest
-from certification import SAFETY_TIMEOUT_S, ProbeCommand, health, listed_charts, until
+from certification import (
+    SAFETY_TIMEOUT_S,
+    ProbeCommand,
+    chart_service,
+    health,
+    listed_charts,
+    until,
+    with_chart_service,
+)
 from test_hub_certification import live as live
 from test_hub_certification import subscribe, symbols_for, unsubscribe
 from test_hub_certification import throwaway as throwaway
@@ -71,18 +79,22 @@ async def loaded_charts(session, control, publishers):
 
         async def charts():
             status, body = await health(HUB_URL)
+            assert status is HTTPStatus.OK and body["result"]["spawner"], body
             listed = len(listed_charts(await control.observations()))
             return status, body, listed
 
         expected = 3 + publishers
-        await until(
-            charts,
-            lambda result: result[0] is HTTPStatus.OK
-            and result[1]["result"]["chart_count"] == expected
-            and result[2] == expected,
-            CHART_SETUP_S,
-            f"the owned terminal's {expected} listed charts",
-            interval=1,
+        await with_chart_service(
+            HUB_URL,
+            until(
+                charts,
+                lambda result: result[0] is HTTPStatus.OK
+                and result[1]["result"]["chart_count"] == expected
+                and result[2] == expected,
+                CHART_SETUP_S,
+                f"the owned terminal's {expected} listed charts",
+                interval=1,
+            ),
         )
         yield held, symbols[publishers:]
     finally:
@@ -104,14 +116,17 @@ async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live
                 status, body = await health(HUB_URL)
                 assert status is HTTPStatus.OK and body["result"]["spawner"], body
                 await asyncio.sleep(1)
-            await asyncio.wait_for(
-                asyncio.gather(
-                    *(
-                        session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
-                        for symbol in fresh
-                    )
+            await with_chart_service(
+                HUB_URL,
+                asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+                            for symbol in fresh
+                        )
+                    ),
+                    SAFETY_TIMEOUT_S,
                 ),
-                SAFETY_TIMEOUT_S,
             )
             status, body = await health(HUB_URL)
             assert status is HTTPStatus.OK and body["result"]["spawner"], body
@@ -128,23 +143,28 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
         since = time.time()
         try:
             await session.subscribe(Subscription(Stream.TICKS, last_slot))
-            await until(
-                lambda: health(HUB_URL),
-                lambda result: result[0] is HTTPStatus.OK
-                and result[1]["result"]["chart_count"] == 99
-                and result[1]["result"]["chart_limit_refused_at"] == 99,
-                CHART_SETUP_S,
-                "the terminal's refusal of the chart after 99",
+            await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: chart_service(HUB_URL),
+                    lambda body: body["result"]["chart_count"] == 99
+                    and body["result"]["chart_limit_refused_at"] == 99,
+                    CHART_SETUP_S,
+                    "the terminal's refusal of the chart after 99",
+                ),
             )
             status, body = await health(HUB_URL)
             assert status is HTTPStatus.OK and body["result"]["chart_limit"], body
             await session.subscribe(Subscription(Stream.TICKS, fresh))
-            log = await until(
-                lambda: throwaway.logs(since),
-                lambda text: f"cannot open '{fresh}': ChartOpen failed: 4105" in text
-                and f"cannot open the publisher chart of {fresh}" in text,
-                SAFETY_TIMEOUT_S,
-                "the terminal's capacity refusal and the hub's warning",
+            log = await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: throwaway.logs(since),
+                    lambda text: f"cannot open '{fresh}': ChartOpen failed: 4105" in text
+                    and f"cannot open the publisher chart of {fresh}" in text,
+                    SAFETY_TIMEOUT_S,
+                    "the terminal's capacity refusal and the hub's warning",
+                ),
             )
             assert "spawner" in log
             with pytest.raises(EaError) as refused:
@@ -167,34 +187,46 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             # The refused last slot is withdrawn first, so the one freed slot meets one wanted
             # symbol.
             await unsubscribe(session, [last_slot])
-            await until(
-                lambda: throwaway.logs(since),
-                lambda text: f"the publisher chart of {last_slot}, asked for and never served, out "
-                "of use for" in text,
-                SAFETY_TIMEOUT_S,
-                "the refused last slot's open withdrawn",
+            await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: throwaway.logs(since),
+                    lambda text: f"the publisher chart of {last_slot}, asked for and never served, "
+                    "out of use for" in text,
+                    SAFETY_TIMEOUT_S,
+                    "the refused last slot's open withdrawn",
+                ),
             )
             released = old[-1]
             await unsubscribe(session, [released])
-            await until(
-                lambda: health(HUB_URL),
-                lambda result: result[1]["result"]["chart_count"] < 99,
-                SAFETY_TIMEOUT_S,
-                "a released chart's capacity",
+            await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: chart_service(HUB_URL),
+                    lambda body: body["result"]["chart_count"] < 99,
+                    SAFETY_TIMEOUT_S,
+                    "a released chart's capacity",
+                ),
             )
             freed_at = time.time()
             # The failure stands until the spawner's next answer: the idle sweep sends the
             # subscribed chart's open again, and its opening clears the failure.
-            await until(
-                lambda: throwaway.logs(freed_at),
-                lambda text: f"the spawner opened the publisher chart of {fresh}" in text
-                or f"publisher EA for {fresh} connected:" in text,
-                SAFETY_TIMEOUT_S,
-                "the failed publisher's open after capacity is released",
+            await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: throwaway.logs(freed_at),
+                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text
+                    or f"publisher EA for {fresh} connected:" in text,
+                    SAFETY_TIMEOUT_S,
+                    "the failed publisher's open after capacity is released",
+                ),
             )
-            await asyncio.wait_for(
-                session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=fresh),
-                SAFETY_TIMEOUT_S,
+            await with_chart_service(
+                HUB_URL,
+                asyncio.wait_for(
+                    session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=fresh),
+                    SAFETY_TIMEOUT_S,
+                ),
             )
             status, body = await health(HUB_URL)
             assert status is HTTPStatus.OK and body["result"]["spawner"], body

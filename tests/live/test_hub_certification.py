@@ -29,6 +29,7 @@ from certification import (
     retained_publisher_closes,
     selected_symbols,
     until,
+    with_chart_service,
 )
 from test_hub_live import (
     DAY_S,
@@ -229,11 +230,14 @@ async def test_account_load_keeps_health_and_two_publishers_responsive(live, thr
                 or f"publisher EA for {fresh} connected:" in line
             )
 
-        log = await until(
-            lambda: throwaway.logs(since),
-            lambda log: any(fresh_publisher(line) for line in log.splitlines()),
-            SAFETY_TIMEOUT_S,
-            "the fresh publisher's chart-open acknowledgement or hello",
+        log = await with_chart_service(
+            HUB_URL,
+            until(
+                lambda: throwaway.logs(since),
+                lambda log: any(fresh_publisher(line) for line in log.splitlines()),
+                SAFETY_TIMEOUT_S,
+                "the fresh publisher's chart-open acknowledgement or hello",
+            ),
         )
         seen = min(container_log_time(line) for line in log.splitlines() if fresh_publisher(line))
         answers = await reads
@@ -323,23 +327,29 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
             acknowledged_at = int(time.time() * 1000) / 1000
         finally:
             await throwaway.resume_terminal()
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: f"publisher EA for {fresh} connected:" in log,
-            SAFETY_TIMEOUT_S,
-            "the fresh publisher's hello",
+        await with_chart_service(
+            HUB_URL,
+            until(
+                lambda: throwaway.logs(since),
+                lambda log: f"publisher EA for {fresh} connected:" in log,
+                SAFETY_TIMEOUT_S,
+                "the fresh publisher's hello",
+            ),
         )
         # The terminal writes its experts log tens of seconds late; the probe's samples are current.
-        await until(
-            throwaway.observations,
-            lambda rows: {
-                row.symbol
-                for row in rows[before:]
-                if row.event is ProbeEvent.CHART_GONE and row.symbol in old
-            }
-            == set(old),
-            SAFETY_TIMEOUT_S,
-            "all fifteen publisher closes",
+        await with_chart_service(
+            HUB_URL,
+            until(
+                throwaway.observations,
+                lambda rows: {
+                    row.symbol
+                    for row in rows[before:]
+                    if row.event is ProbeEvent.CHART_GONE and row.symbol in old
+                }
+                == set(old),
+                SAFETY_TIMEOUT_S,
+                "all fifteen publisher closes",
+            ),
         )
         log = await throwaway.caught_up_log(since)
         lines = journal_after(log, acknowledged_at)
@@ -356,15 +366,18 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
         assert len([index for index in queued_closes if index < opened]) <= 1
         assert any(index > opened for index in queued_closes), "the close backlog already drained"
         if stray:
-            observations = await until(
-                throwaway.observations,
-                lambda rows: any(
-                    row.event is ProbeEvent.CHART_GONE and row.chart == stray_chart.chart
-                    for row in rows
-                )
-                and stray_chart.chart not in listed_charts(rows),
-                SAFETY_TIMEOUT_S,
-                "the stray's disappearance",
+            observations = await with_chart_service(
+                HUB_URL,
+                until(
+                    throwaway.observations,
+                    lambda rows: any(
+                        row.event is ProbeEvent.CHART_GONE and row.chart == stray_chart.chart
+                        for row in rows
+                    )
+                    and stray_chart.chart not in listed_charts(rows),
+                    SAFETY_TIMEOUT_S,
+                    "the stray's disappearance",
+                ),
             )
             log = await throwaway.caught_up_log(since)
             observations = (await throwaway.observations())[before:]
@@ -405,20 +418,27 @@ async def resync_then_fresh_publisher(session, throwaway):
         ), "the re-sync setup requires a symbol with no tick store or first-download record"
         yield
         async with asyncio.timeout(SAFETY_TIMEOUT_S):
-            await until(
-                lambda: throwaway.logs(since),
-                lambda text: f"re-sync of {throwaway.resync_symbol}:" in text
-                and f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}" in text,
-                SAFETY_TIMEOUT_S,
-                "the re-sync's history close",
+            await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: throwaway.logs(since),
+                    lambda text: f"re-sync of {throwaway.resync_symbol}:" in text
+                    and f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}"
+                    in text,
+                    SAFETY_TIMEOUT_S,
+                    "the re-sync's history close",
+                ),
             )
             await session.subscribe(Subscription(Stream.TICKS, fresh))
-            await until(
-                lambda: throwaway.logs(since),
-                lambda text: f"the spawner opened the publisher chart of {fresh}" in text
-                and f"publisher EA for {fresh} connected:" in text,
-                SAFETY_TIMEOUT_S,
-                "the unrelated publisher's chart-open acknowledgement and hello",
+            await with_chart_service(
+                HUB_URL,
+                until(
+                    lambda: throwaway.logs(since),
+                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text
+                    and f"publisher EA for {fresh} connected:" in text,
+                    SAFETY_TIMEOUT_S,
+                    "the unrelated publisher's chart-open acknowledgement and hello",
+                ),
             )
             snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
             print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
@@ -429,8 +449,11 @@ async def resync_then_fresh_publisher(session, throwaway):
 async def fresh_publisher_after_history_read(live, throwaway):
     session, _ = live
     async with resync_then_fresh_publisher(session, throwaway):
-        ranges = await session.deferring(
-            Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
+        ranges = await with_chart_service(
+            HUB_URL,
+            session.deferring(
+                Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
+            ),
         )
         assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
 
@@ -446,13 +469,16 @@ async def market_watch_removal(session, throwaway, symbol):
     since = time.time()
     before = len(await throwaway.observations())
     await unsubscribe(session, [symbol])
-    rows = await until(
-        throwaway.observations,
-        lambda rows: any(
-            row.event is ProbeEvent.WATCH_GONE and row.symbol == symbol for row in rows[before:]
+    rows = await with_chart_service(
+        HUB_URL,
+        until(
+            throwaway.observations,
+            lambda rows: any(
+                row.event is ProbeEvent.WATCH_GONE and row.symbol == symbol for row in rows[before:]
+            ),
+            SAFETY_TIMEOUT_S,
+            "the unused symbol's Market Watch removal",
         ),
-        SAFETY_TIMEOUT_S,
-        "the unused symbol's Market Watch removal",
     )
     removed = next(
         index
@@ -515,16 +541,19 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         current = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert current.chart > 0, "the prepared publisher is not listed"
         await unsubscribe(session, [symbol])
-        await until(
-            throwaway.observations,
-            lambda rows: any(
-                row.event is ProbeEvent.CHART_GONE
-                and row.chart == current.chart
-                and row.microseconds >= current.microseconds
-                for row in rows
+        await with_chart_service(
+            HUB_URL,
+            until(
+                throwaway.observations,
+                lambda rows: any(
+                    row.event is ProbeEvent.CHART_GONE
+                    and row.chart == current.chart
+                    and row.microseconds >= current.microseconds
+                    for row in rows
+                ),
+                SAFETY_TIMEOUT_S,
+                "the current publisher's idle close",
             ),
-            SAFETY_TIMEOUT_S,
-            "the current publisher's idle close",
         )
         absent = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert absent.chart == 0, "a replacement publisher is already serving"
@@ -541,12 +570,15 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         assert len(deals) == 1
         filled_at = deals[0].time_msc / 1000
         await throwaway.command(ProbeCommand.CLOSE_SYMBOL, symbol)
-        await retire_publisher(throwaway, symbol, since, sent_at)
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: f"'{symbol}' stays in Market Watch:" in log,
-            SAFETY_TIMEOUT_S,
-            "the held-symbol report",
+        await with_chart_service(HUB_URL, retire_publisher(throwaway, symbol, since, sent_at))
+        await with_chart_service(
+            HUB_URL,
+            until(
+                lambda: throwaway.logs(since),
+                lambda log: f"'{symbol}' stays in Market Watch:" in log,
+                SAFETY_TIMEOUT_S,
+                "the held-symbol report",
+            ),
         )
         log = "\n".join(journal_after(await throwaway.caught_up_log(since), filled_at))
         assert log.count(f"'{symbol}' stays in Market Watch:") == 1
@@ -667,11 +699,14 @@ async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwa
     since = time.time()
     try:
         await asyncio.wait_for(subscribe(session, old), max(0, case_deadline - time.monotonic()))
-        await until(
-            throwaway.observations,
-            lambda rows: set(old) <= set(listed_charts(rows).values()),
-            max(0, case_deadline - time.monotonic()),
-            "86 publisher charts",
+        await with_chart_service(
+            HUB_URL,
+            until(
+                throwaway.observations,
+                lambda rows: set(old) <= set(listed_charts(rows).values()),
+                max(0, case_deadline - time.monotonic()),
+                "86 publisher charts",
+            ),
         )
 
         async def subscribe_fresh(symbol):
@@ -698,11 +733,16 @@ async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwa
             asyncio.gather(*(publisher_ready(session, symbol) for symbol in fresh)),
             max(0, case_deadline - time.monotonic()),
         )
-        log = await until(
-            lambda: throwaway.logs(since),
-            lambda log: all(f"opened the publisher chart of '{symbol}'" in log for symbol in fresh),
-            SAFETY_TIMEOUT_S,
-            "the ceiling run's ten publisher opens",
+        log = await with_chart_service(
+            HUB_URL,
+            until(
+                lambda: throwaway.logs(since),
+                lambda log: all(
+                    f"opened the publisher chart of '{symbol}'" in log for symbol in fresh
+                ),
+                SAFETY_TIMEOUT_S,
+                "the ceiling run's ten publisher opens",
+            ),
         )
         log = await throwaway.caught_up_log(since)
         lines = journal_after(log, acknowledged_at)

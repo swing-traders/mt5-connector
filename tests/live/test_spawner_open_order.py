@@ -3,7 +3,7 @@
 import time
 
 import pytest
-from certification import HISTORY_SYMBOLS, SAFETY_TIMEOUT_S, ProbeCommand, until
+from certification import HISTORY_SYMBOLS, SAFETY_TIMEOUT_S, ProbeCommand, until, with_chart_service
 from test_hub_certification import symbols_for, unsubscribe
 from test_spawner_live import scenario as scenario
 
@@ -13,7 +13,7 @@ from mt5connector.wire.push_wire import Stream, Subscription
 
 
 async def test_publisher_open_precedes_queued_history_opens(scenario):
-    session, _, control, _ = scenario
+    session, _, control, url = scenario
     history = HISTORY_SYMBOLS
     publisher = (await symbols_for(session, 1, control))[0]
     since = time.time()
@@ -36,12 +36,15 @@ async def test_publisher_open_precedes_queued_history_opens(scenario):
             )
         finally:
             await control.resume_terminal()
-        log = await until(
-            lambda: control.logs(since),
-            lambda text: f"opened the publisher chart of '{publisher}'" in text
-            and all(f"opened the history chart of '{symbol}'" in text for symbol in history),
-            SAFETY_TIMEOUT_S,
-            "the queued native chart opens",
+        log = await with_chart_service(
+            url,
+            until(
+                lambda: control.logs(since),
+                lambda text: f"opened the publisher chart of '{publisher}'" in text
+                and all(f"opened the history chart of '{symbol}'" in text for symbol in history),
+                SAFETY_TIMEOUT_S,
+                "the queued native chart opens",
+            ),
         )
         lines = log.splitlines()
         opened = next(
