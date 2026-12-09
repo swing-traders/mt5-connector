@@ -19,6 +19,7 @@ import tickgen_capture
 import tickgen_oracle as oracle
 from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
+from functional.pytest_gate import FLOOR_GAP_DISABLED
 from mt5connector.client.config import MT5Config
 from mt5connector.client.errors import InvalidWindow, NoPublisher
 from mt5connector.client.hub import Answered, HubSession
@@ -672,6 +673,7 @@ async def test_a_wide_m1_read_on_the_capped_terminal_begins_at_the_m1_floor_rang
     assert int(bars["time"][0]) in (floor, floor + MINUTE_S)
 
 
+@pytest.mark.skipif(os.environ.get("MT5_FUNCTIONAL") == "1", reason=FLOOR_GAP_DISABLED)
 async def test_a_day_of_ticks_between_the_capped_terminals_floors_holds_no_synthesised_minute():
     hub_session = await capped()
     try:

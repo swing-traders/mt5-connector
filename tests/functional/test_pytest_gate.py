@@ -2,8 +2,25 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from functional.pytest_gate import FLOOR_GAP_CASE, FLOOR_GAP_DISABLED, fail_skip
+
+
+@pytest.mark.parametrize(
+    ("nodeid", "reason", "outcome"),
+    [
+        (FLOOR_GAP_CASE, FLOOR_GAP_DISABLED, "skipped"),
+        (FLOOR_GAP_CASE, "missing native history", "failed"),
+        ("tests/live/test_hub_live.py::test_other", FLOOR_GAP_DISABLED, "failed"),
+    ],
+)
+def test_only_the_disabled_floor_gap_case_may_skip(nodeid, reason, outcome):
+    report = SimpleNamespace(skipped=True, nodeid=nodeid, longrepr=reason, outcome="skipped")
+    fail_skip(report)
+    assert report.outcome == outcome
 
 
 @pytest.mark.parametrize(

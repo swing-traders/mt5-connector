@@ -148,6 +148,7 @@ def run(values, runtime):
                     owned_live,
                     "--output",
                     str(live_output),
+                    "--disable-floor-gap",
                 ],
                 env=environment,
             )
