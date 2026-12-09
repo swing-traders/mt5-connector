@@ -9,6 +9,11 @@ name: publish-index
 
 on:
   workflow_call:
+    inputs:
+      publish:
+        description: Deploy the generated index to GitHub Pages.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -65,3 +70,4 @@ jobs:
           path: site
 
       - uses: actions/deploy-pages@v4
+        if: inputs.publish
