@@ -10,7 +10,7 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 
 import pytest
-from certification import SAFETY_TIMEOUT_S, ProbeCommand, health, until
+from certification import SAFETY_TIMEOUT_S, ProbeCommand, health, until, with_chart_service
 from test_hub_certification import symbols_for
 from test_hub_live import refused_order
 from test_spawner_live import never_charted
@@ -52,7 +52,7 @@ async def test_execution_burst_five_nodes_ten_symbols_three_rounds(spawner_termi
     burst = burst_for(control, url, nodes=5, symbols=10, rounds=3)
     await burst.connect()
     try:
-        await burst.run()
+        await with_chart_service(url, burst.run())
         log = await asyncio.to_thread(wait_for_timing, burst)
         assert judge(burst, log), log
         assert burst.verdicts_matched(), log
@@ -68,7 +68,7 @@ async def test_execution_market_submit_while_another_node_adds_a_timeframe(spawn
     burst = burst_for(control, url, nodes=2, symbols=1, rounds=1)
     await burst.connect()
     try:
-        await burst.prepare()
+        await with_chart_service(url, burst.prepare())
         await burst.unloaded(1, Phase.BEFORE)
         symbol = burst.symbols[0]
         entry = burst.entry(1, Phase.BURST, 1, 0)
@@ -124,7 +124,7 @@ async def test_execution_refuses_after_its_keepalive_expires_then_recovers(scena
 
 
 async def test_execution_submit_is_served_during_a_publishers_cold_count(scenario):
-    session, owner, control, _ = scenario
+    session, owner, control, url = scenario
     symbol = await never_charted(session, control)
     info = next(
         row
@@ -136,9 +136,12 @@ async def test_execution_submit_is_served_during_a_publishers_cold_count(scenari
     try:
         await session.subscribe(Subscription(Stream.TICKS, symbol))
         reading = asyncio.create_task(session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol))
-        await owner.first(
-            lambda frame: isinstance(frame, binary.Busy) and frame.bound_s > 60,
-            SAFETY_TIMEOUT_S,
+        await with_chart_service(
+            url,
+            owner.first(
+                lambda frame: isinstance(frame, binary.Busy) and frame.bound_s > 60,
+                SAFETY_TIMEOUT_S,
+            ),
         )
         assert not reading.done(), "the publisher's cold count has already finished"
         intent = {**refused_order(info, info.point), "comment": f"cold-{time.monotonic_ns():x}"}
@@ -222,7 +225,7 @@ async def test_execution_missing_tickets_return_the_terminals_verdict(scenario):
 
 
 async def test_waits_deferred_chart_read_and_failed_chart_are_answered(scenario):
-    session, _, control, _ = scenario
+    session, _, control, url = scenario
     symbol = "__connector_missing_symbol__"
     since = time.time()
     try:
@@ -233,18 +236,24 @@ async def test_waits_deferred_chart_read_and_failed_chart_are_answered(scenario)
     finally:
         await control.resume_terminal()
     with pytest.raises(EaError) as failed:
-        await asyncio.wait_for(
-            session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol), SAFETY_TIMEOUT_S
+        await with_chart_service(
+            url,
+            asyncio.wait_for(
+                session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol), SAFETY_TIMEOUT_S
+            ),
         )
     assert failed.value.last_error != 0
     opens = (await control.logs(since)).count(f"chart open sent: publisher {symbol}")
     with pytest.raises(EaError):
         await session.request(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
-    log = await until(
-        lambda: control.logs(since),
-        lambda text: text.count(f"chart open sent: publisher {symbol}") > opens,
-        SAFETY_TIMEOUT_S,
-        "a fresh open requested on the next use after a chart failure",
+    log = await with_chart_service(
+        url,
+        until(
+            lambda: control.logs(since),
+            lambda text: text.count(f"chart open sent: publisher {symbol}") > opens,
+            SAFETY_TIMEOUT_S,
+            "a fresh open requested on the next use after a chart failure",
+        ),
     )
     assert f"cannot open the publisher chart of {symbol}" in log, log
 

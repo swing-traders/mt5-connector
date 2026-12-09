@@ -43,21 +43,38 @@ async def synced(session, call, **arguments):
     return await asyncio.wait_for(session.deferring(call, **arguments), SYNCED_S)
 
 
-async def health(url):
+def read_health(url):
     parts = urlsplit(url)
     endpoint = urlunsplit(
         ("https" if parts.scheme == "wss" else "http", parts.netloc, "/health", "", "")
     )
 
-    def read():
-        try:
-            response = urlopen(endpoint, timeout=5)
-        except HTTPError as failure:
-            response = failure
-        with response:
-            return HTTPStatus(response.status), json.load(response)
+    try:
+        response = urlopen(endpoint, timeout=5)
+    except HTTPError as failure:
+        response = failure
+    with response:
+        return HTTPStatus(response.status), json.load(response)
 
-    return await asyncio.to_thread(read)
+
+async def health(url):
+    return await asyncio.to_thread(read_health, url)
+
+
+async def chart_service(url):
+    status, body = await health(url)
+    assert status is HTTPStatus.OK and body["result"]["spawner"], body
+    return body
+
+
+async def wait_chart_service(url):
+    deadline = time.monotonic() + SAFETY_TIMEOUT_S
+    while True:
+        status, body = await health(url)
+        if status is HTTPStatus.OK and body["result"]["spawner"]:
+            return body
+        assert time.monotonic() < deadline, body
+        await asyncio.sleep(1)
 
 
 async def until(read, accepts, seconds, description, interval=0.02):
@@ -89,8 +106,23 @@ async def observed_pending(url, coroutines):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def with_chart_service(url, awaitable):
+    pending = asyncio.ensure_future(awaitable)
+    try:
+        while not pending.done():
+            await chart_service(url)
+            await asyncio.wait({pending}, timeout=1)
+        return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
 async def publisher_ready(session, symbol):
-    return await synced(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+    return await with_chart_service(
+        session._config.ws_url, synced(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+    )
 
 
 def container_log_time(line):

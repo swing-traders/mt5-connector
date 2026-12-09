@@ -4,10 +4,18 @@ import asyncio
 import os
 import subprocess
 import uuid
+from http import HTTPStatus
 from pathlib import Path
 
 import pytest
-from certification import COLD_READ_SYMBOL, Throwaway
+from certification import (
+    COLD_READ_SYMBOL,
+    Throwaway,
+    chart_service,
+    read_health,
+    wait_chart_service,
+    with_chart_service,
+)
 
 from functional.__main__ import confirm_flat
 from functional.runtime import BASES, Runtime
@@ -148,6 +156,8 @@ def spawner_terminal(tmp_path_factory):
             }.items():
                 patch.setenv(key, value)
             control = Throwaway()
+            status, body = read_health(f"ws://127.0.0.1:{port}")
+            assert status is HTTPStatus.OK and body["result"]["spawner"], body
             yield f"ws://127.0.0.1:{port}", control
     finally:
         try:
@@ -208,13 +218,18 @@ async def certification_terminal(request, monkeypatch):
     monkeypatch.setattr(test_hub_certification, "HUB_URL", url)
     monkeypatch.setattr(test_hub_certification, "connected", lambda owner: _connected(owner, url))
     monkeypatch.setenv("MT5_CERT_CEILING", "1")
+    await wait_chart_service(url)
     await control.begin_scenario()
-    await until(
-        control.observations,
-        lambda rows: len(listed_charts(rows)) == 3,
-        SAFETY_TIMEOUT_S,
-        "the preceding case's chart cleanup",
+    await with_chart_service(
+        url,
+        until(
+            control.observations,
+            lambda rows: len(listed_charts(rows)) == 3,
+            SAFETY_TIMEOUT_S,
+            "the preceding case's chart cleanup",
+        ),
     )
+    await chart_service(url)
     yield
 
 

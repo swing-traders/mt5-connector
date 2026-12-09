@@ -10,7 +10,7 @@ import time
 import test_ea_scheduling as scheduling
 import test_history_busy as history_busy
 import test_hub_certification as certification_cases
-from certification import COLD_READ_SYMBOL, synced, until
+from certification import COLD_READ_SYMBOL, synced, until, with_chart_service
 from test_first_tick import (
     test_the_stores_first_tick_is_measured_against_the_m1_frame as native_first_tick_case,
 )
@@ -21,7 +21,7 @@ from mt5connector.wire import binary, calls
 
 
 async def test_cold_production_first_tick_matches_native_oracle(scenario, monkeypatch):
-    session, _, control, _ = scenario
+    session, _, control, url = scenario
     observed = scheduling.ObservedSession()
     await observed.connect()
     try:
@@ -31,7 +31,9 @@ async def test_cold_production_first_tick_matches_native_oracle(scenario, monkey
             await history_busy.test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(
                 observed, control
             )
-            answer = await synced(observed, calls.Call.RANGES, symbol=symbol)
+            answer = await with_chart_service(
+                url, synced(observed, calls.Call.RANGES, symbol=symbol)
+            )
         oracle = await until(
             lambda: control.first_tick(symbol, from_msc=1),
             lambda value: value["last_error"] == 0,

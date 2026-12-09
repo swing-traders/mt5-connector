@@ -12,11 +12,13 @@ from certification import (
     SAFETY_TIMEOUT_S,
     assert_history_symbol,
     listed_charts,
+    synced,
     until,
+    with_chart_service,
 )
 from test_ea_scheduling import observed as observed
 from test_hub_certification import throwaway as throwaway
-from test_hub_live import SYMBOL, ask, synced
+from test_hub_live import SYMBOL, ask
 
 from mt5connector.client.errors import EaGone, HubTimeout
 from mt5connector.wire import binary, calls, mirror
@@ -69,7 +71,9 @@ def busy_records(session):
 
 async def test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(observed, throwaway):
     symbol = await cold_symbol(observed, throwaway, COLD_READ_SYMBOL)
-    answered = await synced(observed, calls.Call.RANGES, symbol=symbol)
+    answered = await with_chart_service(
+        observed._config.ws_url, synced(observed, calls.Call.RANGES, symbol=symbol)
+    )
     assert answered.result.first_tick > 0
     records = busy_records(observed)
     bounds = [bound for _, _, bound in records]
@@ -85,12 +89,16 @@ async def test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(obser
 async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, throwaway):
     symbol = await cold_symbol(observed, throwaway, PAUSED_READ_SYMBOL)
     since = time.time()
+    # The busy wait watches chart service; the read must outlive the deliberate spawner outage.
     pending = asyncio.create_task(synced(observed, calls.Call.RANGES, symbol=symbol))
     stopped = False
     try:
-        busy = await observed.received.first(
-            lambda frame: isinstance(frame, binary.Busy) and frame.bound_s == CALL_BUSY_S,
-            calls.HISTORY_BUSY_S,
+        busy = await with_chart_service(
+            observed._config.ws_url,
+            observed.received.first(
+                lambda frame: isinstance(frame, binary.Busy) and frame.bound_s == CALL_BUSY_S,
+                calls.HISTORY_BUSY_S,
+            ),
         )
         assert not pending.done(), "the fresh call returned before the pause could exercise it"
         assert 0 < busy.bound_s <= CALL_BUSY_S

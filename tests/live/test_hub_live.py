@@ -20,8 +20,8 @@ import pytest
 import tickgen_capture
 import tickgen_oracle as oracle
 from certification import SYNCED_S as SYNCED_S
-from certification import health, observed_pending
-from certification import synced as synced
+from certification import health, observed_pending, with_chart_service
+from certification import synced as history_answer
 from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
 from mt5connector.client.config import MT5Config
@@ -161,7 +161,18 @@ async def connected(owner: Owner, url: str = HUB_URL) -> HubSession:
 
 async def ask(session: HubSession, call: Call, **arguments) -> Answered:
     """A call's answer, asked again on each deferring answer, within ANSWERED_S."""
+    if calls.CALLS[call].role in (ChartRole.PUBLISHER, ChartRole.HISTORY):
+        return await with_chart_service(
+            session._config.ws_url,
+            asyncio.wait_for(session.deferring(call, **arguments), ANSWERED_S),
+        )
     return await asyncio.wait_for(session.deferring(call, **arguments), ANSWERED_S)
+
+
+async def synced(session, call, **arguments):
+    return await with_chart_service(
+        session._config.ws_url, history_answer(session, call, **arguments)
+    )
 
 
 async def m1_bars(session: HubSession, start: int, end: int) -> np.ndarray:
@@ -378,7 +389,10 @@ async def test_a_tick_subscription_delivers_ticks_in_true_utc_within_a_minute(se
     hub_session, owner = session
 
     await hub_session.subscribe(Subscription(Stream.TICKS, SYMBOL))
-    frame = await owner.first(lambda frame: isinstance(frame, binary.Ticks), 60)
+    frame = await with_chart_service(
+        hub_session._config.ws_url,
+        owner.first(lambda frame: isinstance(frame, binary.Ticks), 60),
+    )
     received = time.time()
 
     assert frame.symbol == SYMBOL and len(frame.ticks) > 0
@@ -391,7 +405,10 @@ async def test_an_m1_bar_subscription_delivers_a_closed_bar_in_true_utc_within_t
     hub_session, owner = session
 
     await hub_session.subscribe(Subscription(Stream.BARS, SYMBOL, Series.M1))
-    frame = await owner.first(lambda frame: isinstance(frame, binary.Bar), 120)
+    frame = await with_chart_service(
+        hub_session._config.ws_url,
+        owner.first(lambda frame: isinstance(frame, binary.Bar), 120),
+    )
     received = time.time()
 
     assert (frame.symbol, frame.series) == (SYMBOL, Series.M1)

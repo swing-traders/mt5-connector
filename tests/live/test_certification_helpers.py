@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.error import URLError
 
+import certification as certification_helpers
 import conftest as live_fixtures
 import pytest
 import test_account_pacing as account_pacing
@@ -58,11 +59,8 @@ def probe_control(monkeypatch, tmp_path):
     return Throwaway()
 
 
-@pytest.mark.parametrize("log_failure", [None, "read-error", "timeout"])
-@pytest.mark.parametrize("flat_failure", [False, True])
-def test_session_teardown_confirms_flat_before_saving_logs(
-    monkeypatch, tmp_path, log_failure, flat_failure
-):
+@pytest.fixture
+def owned_terminal(monkeypatch, tmp_path):
     monkeypatch.setenv("MT5_IMAGE_TEST", "test-image")
     monkeypatch.setenv("MT5_FUNCTIONAL_ENV_FILE", "unused-settings")
     monkeypatch.setattr(live_fixtures, "load", lambda path: {"MT5_SERVER": "test-server"})
@@ -76,6 +74,25 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     monkeypatch.setattr(live_fixtures, "Redactor", lambda values: runtime.redact)
     monkeypatch.setattr(live_fixtures, "Runtime", lambda redactor: runtime)
     monkeypatch.setattr(live_fixtures, "Throwaway", lambda: SimpleNamespace(probe_file="/probe"))
+    monkeypatch.setattr(
+        certification_helpers,
+        "health",
+        AsyncMock(return_value=(HTTPStatus.OK, {"result": {"spawner": True}})),
+    )
+    monkeypatch.setattr(
+        live_fixtures,
+        "read_health",
+        MagicMock(return_value=(HTTPStatus.OK, {"result": {"spawner": True}})),
+    )
+    return runtime, SimpleNamespace(mktemp=lambda name: tmp_path)
+
+
+@pytest.mark.parametrize("log_failure", [None, "read-error", "timeout"])
+@pytest.mark.parametrize("flat_failure", [False, True])
+def test_session_teardown_confirms_flat_before_saving_logs(
+    monkeypatch, tmp_path, owned_terminal, log_failure, flat_failure
+):
+    runtime, factory = owned_terminal
     events = []
 
     async def flat(owner, port):
@@ -101,7 +118,6 @@ def test_session_teardown_confirms_flat_before_saving_logs(
             raise log_errors[log_failure]
 
     monkeypatch.setattr(live_fixtures.subprocess, "run", save_logs)
-    factory = SimpleNamespace(mktemp=lambda name: tmp_path)
     terminal = live_fixtures.spawner_terminal.__wrapped__(factory)
     next(terminal)
     if log_failure is not None:
@@ -118,6 +134,174 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     assert (tmp_path / "probe.tsv").read_text() == "probe rows\n"
     assert not (tmp_path / "private.env").exists()
     runtime.cleanup.assert_called_once_with()
+
+
+@pytest.fixture(
+    params=[
+        (HTTPStatus.SERVICE_UNAVAILABLE, False),
+        (HTTPStatus.OK, False),
+        (HTTPStatus.SERVICE_UNAVAILABLE, True),
+    ]
+)
+def unavailable_chart_service(request, monkeypatch):
+    status, spawner = request.param
+    body = {
+        "error": "chart service unavailable",
+        "result": {"spawner": spawner, "chart_count": None, "chart_limit": False},
+    }
+    monkeypatch.setattr(certification_helpers, "health", AsyncMock(return_value=(status, body)))
+    monkeypatch.setattr(live_fixtures, "read_health", MagicMock(return_value=(status, body)))
+    return body
+
+
+def test_shared_terminal_requires_chart_service(
+    monkeypatch, owned_terminal, unavailable_chart_service
+):
+    runtime, factory = owned_terminal
+    monkeypatch.setattr(live_fixtures, "confirm_flat", AsyncMock())
+    monkeypatch.setattr(live_fixtures.subprocess, "run", MagicMock())
+    terminal = live_fixtures.spawner_terminal.__wrapped__(factory)
+    with pytest.raises(AssertionError) as failure:
+        next(terminal)
+    assert str(unavailable_chart_service) in str(failure.value)
+    runtime.cleanup.assert_called_once_with()
+
+
+@pytest.fixture
+def healthy_chart_service(monkeypatch):
+    observed = AsyncMock(return_value=(HTTPStatus.OK, {"result": {"spawner": True}}))
+    monkeypatch.setattr(certification_helpers, "health", observed)
+    return observed
+
+
+@pytest.fixture(params=["observed", "autouse"])
+def scenario_boundary(request, monkeypatch):
+    session = SimpleNamespace(
+        connect=AsyncMock(),
+        disconnect=AsyncMock(),
+        received=SimpleNamespace(handed=[], frames=[]),
+    )
+    monkeypatch.setattr(scheduling, "ObservedSession", lambda: session)
+    monkeypatch.setattr(
+        spawner_live,
+        "synced",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                result=SimpleNamespace(trade_mode=mirror.ACCOUNT_TRADE_MODE_DEMO)
+            )
+        ),
+    )
+    monkeypatch.setattr(hub_certification, "assert_flat", AsyncMock())
+
+    @asynccontextmanager
+    async def boundary(control):
+        if request.param == "observed":
+            async with spawner_live.observed_scenario(control, "ws://test") as value:
+                yield value
+        else:
+            monkeypatch.setenv("MT5_FUNCTIONAL", "1")
+            owner = SimpleNamespace(
+                module=SimpleNamespace(__name__="test_ea_scheduling"),
+                getfixturevalue=lambda name: ("ws://test", control),
+            )
+            scenario = live_fixtures.certification_terminal.__wrapped__(owner, monkeypatch)
+            try:
+                yield await anext(scenario)
+            finally:
+                await scenario.aclose()
+
+    return boundary
+
+
+async def test_scenario_requires_chart_service_before_preparation(
+    monkeypatch, unavailable_chart_service, scenario_boundary
+):
+    monkeypatch.setattr(certification_helpers, "SAFETY_TIMEOUT_S", 0)
+    control = SimpleNamespace(begin_scenario=AsyncMock(), observations=AsyncMock())
+    with pytest.raises(AssertionError) as failure:
+        async with scenario_boundary(control):
+            pytest.fail("unhealthy scenario started")
+    assert failure.value.args == (unavailable_chart_service,)
+    control.begin_scenario.assert_not_awaited()
+    control.observations.assert_not_awaited()
+
+
+async def test_scenario_waits_for_entry_recovery(monkeypatch, scenario_boundary):
+    unhealthy_seen = asyncio.Event()
+    restored = asyncio.Event()
+    healthy = {"result": {"spawner": True}}
+    bad = {"error": "recovering", "result": {"spawner": False}}
+
+    async def health(url):
+        if not restored.is_set():
+            unhealthy_seen.set()
+            return HTTPStatus.SERVICE_UNAVAILABLE, bad
+        return HTTPStatus.OK, healthy
+
+    rows = [
+        SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=index, symbol=f"S{index}")
+        for index in range(3)
+    ]
+    control = SimpleNamespace(
+        begin_scenario=AsyncMock(), observations=AsyncMock(return_value=rows), logs=AsyncMock()
+    )
+    monkeypatch.setattr(certification_helpers, "health", health)
+
+    async def enter():
+        async with scenario_boundary(control):
+            assert restored.is_set()
+            assert control.observations.await_count
+
+    pending = asyncio.create_task(enter())
+    try:
+        await asyncio.wait_for(unhealthy_seen.wait(), 1)
+        assert not pending.done()
+        control.begin_scenario.assert_not_awaited()
+        restored.set()
+        await asyncio.wait_for(pending, 3)
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    control.begin_scenario.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("cleanup_completes", [False, True])
+async def test_scenario_rejects_health_lost_during_cleanup(
+    monkeypatch, scenario_boundary, cleanup_completes
+):
+    lost = asyncio.Event()
+    cancelled = asyncio.Event()
+    body = {"error": "no spawner is connected", "result": {"spawner": False}}
+
+    async def health(url):
+        if lost.is_set():
+            return HTTPStatus.SERVICE_UNAVAILABLE, body
+        return HTTPStatus.OK, {"result": {"spawner": True}}
+
+    async def observations():
+        lost.set()
+        if cleanup_completes:
+            return [
+                SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=index, symbol=f"S{index}")
+                for index in range(3)
+            ]
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    control = SimpleNamespace(begin_scenario=AsyncMock(), observations=observations)
+    monkeypatch.setattr(certification_helpers, "health", health)
+
+    async def enter():
+        async with scenario_boundary(control):
+            pytest.fail("scenario started after chart service was lost during cleanup")
+
+    with pytest.raises(AssertionError) as failure:
+        await asyncio.wait_for(enter(), 3)
+    assert failure.value.args == (body,)
+    if not cleanup_completes:
+        assert cancelled.is_set()
 
 
 async def test_the_terminal_host_pid_is_its_one_terminal64_process(probe_control, monkeypatch):
@@ -306,7 +490,9 @@ async def test_restart_readiness_retries_startup_disconnects_then_verifies_repla
     assert events == [("ticks", 4), (calls.Call.ACCOUNT_INFO, 4)]
 
 
-async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted(monkeypatch):
+async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted(
+    monkeypatch, healthy_chart_service
+):
     entered = asyncio.Event()
     released = asyncio.Event()
     observations = [
@@ -321,7 +507,9 @@ async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted
     )
     monkeypatch.setattr(scheduling, "subscribe", AsyncMock())
     monkeypatch.setattr(scheduling, "unsubscribe", AsyncMock())
-    observed_health = AsyncMock(return_value=(HTTPStatus.OK, {"result": {"chart_count": 4}}))
+    observed_health = AsyncMock(
+        return_value=(HTTPStatus.OK, {"result": {"chart_count": 4, "spawner": True}})
+    )
     monkeypatch.setattr(scheduling, "health", observed_health)
 
     async def quickly(read, accepts, seconds, description, **kwargs):
@@ -346,7 +534,7 @@ async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted
         await asyncio.gather(pending)
 
 
-async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
+async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime(monkeypatch):
     entered = asyncio.Event()
     released = asyncio.Event()
     answer = object()
@@ -357,6 +545,11 @@ async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
         return answer
 
     session = AsyncMock()
+    monkeypatch.setattr(
+        certification_helpers,
+        "health",
+        AsyncMock(return_value=(HTTPStatus.OK, {"result": {"spawner": True}})),
+    )
     session.deferring.side_effect = deferred
     pending = asyncio.create_task(publisher_ready(session, "TEST"))
     try:
@@ -369,6 +562,137 @@ async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime():
         if not pending.done():
             pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_publisher_wait_fails_with_health_body_and_cancels_read(monkeypatch):
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    body = {"error": "no spawner is connected", "result": {"spawner": False}}
+
+    async def deferred(call, **arguments):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def lost(url):
+        await entered.wait()
+        return HTTPStatus.SERVICE_UNAVAILABLE, body
+
+    session = SimpleNamespace(deferring=deferred, _config=SimpleNamespace(ws_url="ws://test"))
+    monkeypatch.setattr(certification_helpers, "health", lost)
+    with pytest.raises(AssertionError) as failure:
+        await asyncio.wait_for(publisher_ready(session, "TEST"), 1)
+    assert failure.value.args == (body,)
+    assert cancelled.is_set()
+
+
+@pytest.mark.parametrize("operation", ["log", "read", "gather"])
+async def test_spawner_dependent_wait_reports_loss_and_drains_its_work(monkeypatch, operation):
+    entered = asyncio.Event()
+    cancelled = []
+    body = {"error": "no spawner is connected", "result": {"spawner": False}}
+
+    async def health(url):
+        if entered.is_set():
+            return HTTPStatus.SERVICE_UNAVAILABLE, body
+        return HTTPStatus.OK, {"result": {"spawner": True}}
+
+    async def read():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    async def logs():
+        return await read()
+
+    if operation == "log":
+        work = until(logs, bool, SAFETY_TIMEOUT_S, "the publisher's hello")
+    elif operation == "read":
+        work = asyncio.wait_for(read(), SAFETY_TIMEOUT_S)
+    else:
+        work = asyncio.gather(read(), read())
+    monkeypatch.setattr(certification_helpers, "health", health)
+    with pytest.raises(AssertionError) as failure:
+        await asyncio.wait_for(certification_helpers.with_chart_service("ws://test", work), 3)
+    assert failure.value.args == (body,)
+    assert len(cancelled) == (2 if operation == "gather" else 1)
+
+
+async def test_loaded_spawner_stray_cleanup_reports_lost_chart_service(monkeypatch):
+    opened = asyncio.Event()
+    load_finished = asyncio.Event()
+    lost = asyncio.Event()
+    body = {"error": "no spawner is connected", "result": {"spawner": False}}
+    stray = SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=42, symbol="STRAY", microseconds=2)
+
+    async def health(url):
+        if lost.is_set():
+            return HTTPStatus.SERVICE_UNAVAILABLE, body
+        return HTTPStatus.OK, {"result": {"spawner": True}}
+
+    async def observations():
+        if load_finished.is_set():
+            lost.set()
+        sample = SimpleNamespace(
+            event=ProbeEvent.CHART_SAMPLE,
+            chart_count=99,
+            microseconds=2 if opened.is_set() else 1,
+        )
+        return [stray, sample] if opened.is_set() else [sample]
+
+    async def command(operation, symbol):
+        opened.set()
+        return stray
+
+    async def load_duration(seconds):
+        load_finished.set()
+
+    @asynccontextmanager
+    async def publishers(session, control, count):
+        yield ["HELD"], []
+
+    monkeypatch.setattr(certification_helpers, "health", health)
+    monkeypatch.setattr(spawner_live, "publishers", publishers)
+    monkeypatch.setattr(spawner_live, "never_charted", AsyncMock(return_value="STRAY"))
+    monkeypatch.setattr(spawner_live, "asyncio", SimpleNamespace(sleep=load_duration))
+    control = SimpleNamespace(observations=observations, command=command)
+    with pytest.raises(AssertionError) as failure:
+        await asyncio.wait_for(
+            spawner_live.test_loaded_spawner_passes((object(), None, control, "ws://test")), 3
+        )
+    assert failure.value.args == (body,)
+    assert load_finished.is_set() and lost.is_set()
+
+
+async def test_chart_preparation_fails_when_spawner_is_lost(monkeypatch, unavailable_chart_service):
+    monkeypatch.setattr(scheduling, "symbols_for", AsyncMock(return_value=["HELD", "FRESH"]))
+    monkeypatch.setattr(scheduling, "subscribe", AsyncMock())
+    monkeypatch.setattr(scheduling, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(scheduling, "health", certification_helpers.health)
+    control = SimpleNamespace(observations=AsyncMock())
+    with pytest.raises(AssertionError) as failure:
+        async with scheduling.loaded_charts(AsyncMock(), control, 1):
+            pytest.fail("unhealthy publisher preparation completed")
+    assert str(unavailable_chart_service) in str(failure.value)
+    control.observations.assert_not_awaited()
+
+
+async def test_capacity_requires_chart_service_before_count_arithmetic(
+    monkeypatch, unavailable_chart_service
+):
+    monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=["TEST"]))
+    monkeypatch.setattr(hub_certification, "unsubscribe", AsyncMock())
+    control = SimpleNamespace(observations=AsyncMock(return_value=[]))
+    session = AsyncMock()
+    with pytest.raises(AssertionError) as failure:
+        await spawner_live.test_publisher_capacity_refuses_at_the_limit_and_opens_once_released(
+            (session, None, control, "ws://test")
+        )
+    assert failure.value.args == (unavailable_chart_service,)
 
 
 async def test_fresh_publisher_selection_excludes_the_history_symbols(monkeypatch):
@@ -391,7 +715,9 @@ async def test_fresh_publisher_selection_excludes_the_history_symbols(monkeypatc
 
 
 @pytest.mark.parametrize("missing", ["acknowledgement", "hello"])
-async def test_a_fresh_publisher_waits_for_its_open_and_hello_after_history(monkeypatch, missing):
+async def test_a_fresh_publisher_waits_for_its_open_and_hello_after_history(
+    monkeypatch, missing, healthy_chart_service
+):
     observed = asyncio.Event()
     acknowledgement = "INFO the spawner opened the publisher chart of OTHER"
     hello = "INFO publisher EA for OTHER connected: test-peer"
@@ -695,7 +1021,9 @@ async def test_a_stray_open_sends_the_probe_its_wait_for_a_4102_chart(probe_cont
     assert acknowledged.chart == 7
 
 
-async def test_same_symbol_backlog_is_held_until_the_fresh_open_is_acknowledged(monkeypatch):
+async def test_same_symbol_backlog_is_held_until_the_fresh_open_is_acknowledged(
+    monkeypatch, healthy_chart_service
+):
     old = [f"OLD{i}" for i in range(15)]
     created = SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=42, symbol="FRESH")
     gone = SimpleNamespace(event=ProbeEvent.CHART_GONE, chart=42, symbol="FRESH")
@@ -776,7 +1104,7 @@ async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypa
     ids=["established", "fresh"],
 )
 async def test_the_reload_tolerates_a_duplicate_only_of_the_fresh_publisher(
-    monkeypatch, duplicated, accepted
+    monkeypatch, duplicated, accepted, healthy_chart_service
 ):
     held = ["AAL.LSE", *(f"OLD{index}.LSE" for index in range(1, 30))]
     system = {1: "EURUSD.a", 2: "GBPUSD.a", 3: "USDJPY.a"}
@@ -832,7 +1160,9 @@ async def test_the_reload_tolerates_a_duplicate_only_of_the_fresh_publisher(
     control = SimpleNamespace(
         command=command, observations=observations, logs=AsyncMock(return_value=log)
     )
-    session = SimpleNamespace(subscribe=AsyncMock(), unsubscribe=AsyncMock())
+    session = SimpleNamespace(
+        subscribe=AsyncMock(), unsubscribe=AsyncMock(), _config=SimpleNamespace(ws_url="ws://test")
+    )
     monkeypatch.setattr(
         hub_certification, "symbols_for", AsyncMock(return_value=[*held, "FRESH.LSE", "SPARE"])
     )
@@ -849,7 +1179,41 @@ async def test_the_reload_tolerates_a_duplicate_only_of_the_fresh_publisher(
             await reload_case
 
 
-async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(monkeypatch):
+async def test_account_pacing_unbounded_symbol_read_reports_spawner_loss(monkeypatch):
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    body = {"error": "no spawner is connected", "result": {"spawner": False}}
+
+    async def health(url):
+        if entered.is_set():
+            return HTTPStatus.SERVICE_UNAVAILABLE, body
+        return HTTPStatus.OK, {"result": {"spawner": True}}
+
+    async def deferring(call, **arguments):
+        assert call is calls.Call.SYMBOL_INFO
+        assert arguments == {"symbol": account_pacing.SYMBOL}
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    session = SimpleNamespace(subscribe=AsyncMock(), deferring=deferring)
+    monkeypatch.setattr(certification_helpers, "health", health)
+    with pytest.raises(AssertionError) as failure:
+        await asyncio.wait_for(
+            account_pacing.test_account_pacing_keeps_account_fill_and_order_intents_independent(
+                (session, None, None, "ws://test")
+            ),
+            3,
+        )
+    assert failure.value.args == (body,)
+    assert entered.is_set() and cancelled.is_set()
+
+
+async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(
+    monkeypatch, healthy_chart_service
+):
     async def read(call, **arguments):
         if call is calls.Call.SYMBOL_INFO:
             return SimpleNamespace(result=SimpleNamespace())
@@ -888,13 +1252,14 @@ async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(monkeypa
     ],
 )
 async def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(
-    monkeypatch, bound, accepted
+    monkeypatch, bound, accepted, healthy_chart_service
 ):
     session = SimpleNamespace(
+        _config=SimpleNamespace(ws_url="ws://test"),
         received=SimpleNamespace(
             handed=[0.0, 1.0],
             frames=[binary.Busy(1, history_busy.CALL_BUSY_S), binary.Busy(1, bound)],
-        )
+        ),
     )
     monkeypatch.setattr(history_busy, "cold_symbol", AsyncMock(return_value=COLD_READ_SYMBOL))
     monkeypatch.setattr(

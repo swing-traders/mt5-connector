@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from certification import with_chart_service
 from tickgen_reference import REFERENCE
 
 from mt5connector.client.config import MT5Config
@@ -115,7 +116,7 @@ def test_a_shortened_m1_cache_answers_the_untouched_floors_and_january_2023_m1_r
         return ranges.result, january.result
 
     try:
-        ranges, january = asyncio.run(reads())
+        ranges, january = asyncio.run(with_chart_service(HUB_URL, reads()))
     except OSError as failure:
         unavailable(f"no hub answers at {HUB_URL}: {failure}")
 

@@ -6,12 +6,19 @@ from contextlib import asynccontextmanager
 
 import numpy as np
 import websockets
-from certification import COLD_READ_SYMBOL, SAFETY_TIMEOUT_S, synced, until
+from certification import COLD_READ_SYMBOL, SAFETY_TIMEOUT_S, synced, until, with_chart_service
 from test_hub_live import DAY_S, MAGIC, SYMBOL, verdict_of
 from test_spawner_live import scenario as scenario
 
 from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import CommandKind, CommandSide, CommandSlot, Stream, Subscription
+from mt5connector.wire.push_wire import (
+    ChartRole,
+    CommandKind,
+    CommandSide,
+    CommandSlot,
+    Stream,
+    Subscription,
+)
 
 
 async def answer(reader, request_id):
@@ -34,7 +41,10 @@ async def held_part(url, call, **arguments):
     async with websockets.connect(url, max_size=None) as reader:
         await reader.send(binary.encode(binary.AdapterHello()))
         await request(reader, 1, call, **arguments)
-        first = await answer(reader, 1)
+        if calls.CALLS[call].role is ChartRole.HISTORY:
+            first = await with_chart_service(url, answer(reader, 1))
+        else:
+            first = await answer(reader, 1)
         assert first.error is None and first.part == 0, first
         try:
             yield reader, first
@@ -44,7 +54,7 @@ async def held_part(url, call, **arguments):
 
 async def test_pacing_history_answers_b_while_a_withholds_its_receipt(scenario):
     session, _, _, url = scenario
-    await synced(session, calls.Call.RANGES, symbol=COLD_READ_SYMBOL)
+    await with_chart_service(url, synced(session, calls.Call.RANGES, symbol=COLD_READ_SYMBOL))
     end = int(time.time()) // 60 * 60 - 900
     window = {
         "symbol": COLD_READ_SYMBOL,
@@ -52,12 +62,16 @@ async def test_pacing_history_answers_b_while_a_withholds_its_receipt(scenario):
         "date_from": end - 365 * DAY_S,
         "date_to": end,
     }
-    expected = (await synced(session, calls.Call.COPY_RATES_RANGE, **window)).result
+    expected = (
+        await with_chart_service(url, synced(session, calls.Call.COPY_RATES_RANGE, **window))
+    ).result
     assert len(expected) > calls.PART_BYTES // binary.RATES.size, len(expected)
     async with held_part(url, calls.Call.COPY_RATES_RANGE, **window) as (reader, first):
         assert not first.last, first
         narrow = {**window, "date_from": end - DAY_S}
-        b = (await synced(session, calls.Call.COPY_RATES_RANGE, **narrow)).result
+        b = (
+            await with_chart_service(url, synced(session, calls.Call.COPY_RATES_RANGE, **narrow))
+        ).result
         np.testing.assert_array_equal(b, expected[expected["time"] >= narrow["date_from"]])
         # An answer on A's connection is an ordering barrier; another part of request 1 fails.
         await request(reader, 2, calls.Call.ACCOUNT_INFO)
@@ -69,7 +83,9 @@ async def test_pacing_history_answers_b_while_a_withholds_its_receipt(scenario):
 async def test_account_pacing_keeps_account_fill_and_order_intents_independent(scenario):
     session, owner, _, url = scenario
     await session.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
-    info = (await session.deferring(calls.Call.SYMBOL_INFO, symbol=SYMBOL)).result
+    info = (
+        await with_chart_service(url, session.deferring(calls.Call.SYMBOL_INFO, symbol=SYMBOL))
+    ).result
     position = None
 
     async def verdict(answered):
