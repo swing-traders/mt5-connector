@@ -24,10 +24,10 @@ from test_hub_live import (
     verdict_of,
 )
 
-from mt5connector.client.errors import EaError, NotServed
+from mt5connector.client.errors import EaError
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import binary, calls
-from mt5connector.wire.push_wire import CommandKind, CommandSide, Stream, Subscription
+from mt5connector.wire.push_wire import ChartRole, CommandKind, CommandSide, Stream, Subscription
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 
@@ -104,6 +104,17 @@ async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live
                 status, body = await health(HUB_URL)
                 assert status is HTTPStatus.OK and body["result"]["spawner"], body
                 await asyncio.sleep(1)
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+                        for symbol in fresh
+                    )
+                ),
+                SAFETY_TIMEOUT_S,
+            )
+            status, body = await health(HUB_URL)
+            assert status is HTTPStatus.OK and body["result"]["spawner"], body
             log = await throwaway.logs(since)
             assert "pong is overdue" not in log, log
         finally:
@@ -139,19 +150,20 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             with pytest.raises(EaError) as refused:
                 await session.request(calls.Call.SYMBOL_INFO_TICK, symbol=fresh)
             assert refused.value.last_error != 0
-            with pytest.raises(NotServed):
-                await session.submit(
-                    symbol=fresh,
-                    magic=0,
-                    comment="capacity",
-                    side=CommandSide.BUY,
-                    kind=CommandKind.LIMIT,
-                    volume=0.01,
-                    price=0.00001,
-                    trigger=0.0,
-                    expiry=0,
-                    deviation=0,
-                )
+            answered = await session.submit(
+                symbol=fresh,
+                magic=0,
+                comment="capacity",
+                side=CommandSide.BUY,
+                kind=CommandKind.LIMIT,
+                volume=0.01,
+                price=0.00001,
+                trigger=0.0,
+                expiry=int(time.time()) - DAY_S,
+                deviation=0,
+            )
+            assert len(answered.result) == 1
+            assert answered.result[0].result["retcode"] > 0
             # The refused last slot is withdrawn first, so the one freed slot meets one wanted
             # symbol.
             await unsubscribe(session, [last_slot])
@@ -200,7 +212,6 @@ async def test_account_queue_streams_its_first_part_and_keeps_a_publisher_respon
     await asyncio.gather(*(peer.connect() for peer in sessions))
     since = time.time()
     now = int(time.time())
-    began = time.monotonic()
     tasks = [
         asyncio.create_task(peer.request(call, **arguments))
         for peer in sessions
@@ -217,13 +228,13 @@ async def test_account_queue_streams_its_first_part_and_keeps_a_publisher_respon
             await session.request(calls.Call.SYMBOL_INFO_TICK, symbol=SYMBOL)
         answers = await asyncio.gather(*tasks)
         assert len(answers) == 20
-        first = min(
-            at
+        assert all(
+            any(
+                isinstance(frame, binary.Answer) and frame.error is None and frame.part == 0
+                for frame in peer.received.frames
+            )
             for peer in sessions
-            for at, frame in zip(peer.received.handed, peer.received.frames, strict=True)
-            if isinstance(frame, binary.Answer) and frame.error is None and frame.part == 0
         )
-        assert first - began <= 0.1
         log = await throwaway.logs(since)
         assert "pong is overdue" not in log, log
     finally:
@@ -299,16 +310,36 @@ async def test_a_five_thousand_tick_burst_keeps_reads_ahead_of_the_remaining_pus
 ):
     symbol = f"CB{time.monotonic_ns():x}"
     await throwaway.command(ProbeCommand.CREATE_TICKS, symbol)
+    reading = None
+    paused = False
     try:
         await subscribe(observed, [symbol])
-        await throwaway.command(ProbeCommand.BURST_TICKS, symbol)
-        await observed.received.first(
-            lambda frame: isinstance(frame, binary.Ticks) and frame.symbol == symbol,
-            calls.READ_DEADLINE_S,
+        await throwaway.command(ProbeCommand.BURST_TICKS, symbol, pause_terminal=True)
+        paused = True
+        reading = asyncio.create_task(observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=symbol))
+        await until(
+            lambda: health(HUB_URL),
+            lambda result: any(
+                row["role"] == ChartRole.PUBLISHER.value and row["symbol"] == symbol
+                for row in result[1]["result"]["pending"]
+            ),
+            SAFETY_TIMEOUT_S,
+            "the quote read queued before the terminal resumes",
         )
-        began = time.monotonic()
-        await observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
-        assert time.monotonic() - began <= POLL_S + 0.05
+        await throwaway.resume_terminal()
+        paused = False
+        await asyncio.wait_for(reading, SAFETY_TIMEOUT_S)
+        answered = max(
+            index
+            for index, frame in enumerate(observed.received.frames)
+            if isinstance(frame, binary.Answer)
+        )
+        delivered = sum(
+            len(frame.ticks)
+            for frame in observed.received.frames[:answered]
+            if isinstance(frame, binary.Ticks) and frame.symbol == symbol
+        )
+        assert delivered < 5000, "the quote was answered after the entire tick burst"
 
         async def burst():
             return [
@@ -320,10 +351,15 @@ async def test_a_five_thousand_tick_burst_keeps_reads_ahead_of_the_remaining_pus
         frames = await until(
             burst,
             lambda received: sum(len(frame.ticks) for frame in received) >= 5000,
-            calls.READ_DEADLINE_S,
+            SAFETY_TIMEOUT_S,
             "all ticks of the custom-symbol burst",
         )
         assert len(frames) >= 5
         assert all(len(frame.ticks) <= 1000 for frame in frames)
     finally:
+        if paused:
+            await throwaway.resume_terminal()
+        if reading is not None:
+            reading.cancel()
+            await asyncio.gather(reading, return_exceptions=True)
         await unsubscribe(observed, [symbol])

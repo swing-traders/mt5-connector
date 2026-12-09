@@ -10,7 +10,7 @@ import pytest
 from certification import COLD_READ_SYMBOL, Throwaway
 
 from functional.__main__ import confirm_flat
-from functional.runtime import Runtime
+from functional.runtime import BASES, Runtime
 from functional.settings import Redactor, load, write
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,12 +28,48 @@ def spawner_terminal(tmp_path_factory):
     values = load(Path(private))
     runtime = Runtime(Redactor(values))
     name = "mt5-spawner-terminal-" + uuid.uuid4().hex[:12]
+    network = name + "-network"
     settings = directory / "private.env"
-    write(settings, {**values, "MT5_CHART_IDLE_SECONDS": "10"})
+    write(
+        settings,
+        {
+            **values,
+            "MT5_CHART_IDLE_SECONDS": "10",
+            "MT5_HUB_ORDER_TIMING": "1",
+        },
+    )
     port = None
     control = None
+    network_created = False
     try:
-        port = runtime.boot(image, name, settings)
+        runtime.command("podman", "network", "create", network)
+        network_created = True
+        runtime.containers.append(name)
+        runtime.command(
+            "podman",
+            "run",
+            "-d",
+            "--no-healthcheck",
+            "--restart",
+            "unless-stopped",
+            "--network",
+            network,
+            "--name",
+            name,
+            "--env-file",
+            str(settings),
+            "-e",
+            "MT5_MAX_BARS=100000000",
+            "-p",
+            "127.0.0.1::9000",
+            "-v",
+            BASES,
+            "--stop-timeout",
+            "190",
+            image,
+            timeout=120,
+        )
+        port = int(runtime.command("podman", "port", name, "9000/tcp").strip().rsplit(":", 1)[1])
         runtime.authorized(name, values["MT5_SERVER"])
         runtime.healthy(name, port)
         for source in (
@@ -77,6 +113,7 @@ def spawner_terminal(tmp_path_factory):
                 f"/home/mt5/.wine/drive_c/certprobe/{script}.ex5",
                 f"/opt/mt5-baked/terminal/MQL5/Scripts/{script}.ex5",
             )
+        runtime.command("podman", "exec", "--user", "root", name, "sh", "/opt/mt5/order-timing.sh")
         runtime.stop(name)
         runtime.start(name)
         runtime.authorized(name, values["MT5_SERVER"])
@@ -99,9 +136,6 @@ def spawner_terminal(tmp_path_factory):
                 combined=True,
             )
             print(runtime.redact(output), flush=True)
-        network = runtime.command(
-            "podman", "inspect", "--format", "{{.HostConfig.NetworkMode}}", name
-        ).strip()
         with pytest.MonkeyPatch.context() as patch:
             for key, value in {
                 "MT5_CERT_CONTAINER": name,
@@ -110,6 +144,7 @@ def spawner_terminal(tmp_path_factory):
                 "MT5_CERT_IDLE_SECONDS": "10",
                 "MT5_CERT_RESYNC_SYMBOL": COLD_READ_SYMBOL,
                 "MT5_CERT_RUNTIME": "podman",
+                "MT5_CERT_CEILING": "1",
             }.items():
                 patch.setenv(key, value)
             control = Throwaway()
@@ -146,4 +181,44 @@ def spawner_terminal(tmp_path_factory):
             try:
                 runtime.cleanup()
             finally:
-                settings.unlink()
+                try:
+                    if network_created:
+                        runtime.command("podman", "network", "rm", network)
+                finally:
+                    settings.unlink()
+
+
+@pytest.fixture(autouse=True)
+async def certification_terminal(request, monkeypatch):
+    if os.environ.get("MT5_FUNCTIONAL") != "1" or request.module.__name__ not in {
+        "test_hub_certification",
+        "test_ea_scheduling",
+        "test_history_busy",
+        "test_execution_live",
+        "test_account_pacing",
+    }:
+        yield
+        return
+    import test_ea_scheduling
+    import test_hub_certification
+    from certification import SAFETY_TIMEOUT_S, listed_charts, until
+
+    url, control = request.getfixturevalue("spawner_terminal")
+    monkeypatch.setattr(test_ea_scheduling, "HUB_URL", url)
+    monkeypatch.setattr(test_hub_certification, "HUB_URL", url)
+    monkeypatch.setattr(test_hub_certification, "connected", lambda owner: _connected(owner, url))
+    monkeypatch.setenv("MT5_CERT_CEILING", "1")
+    await control.begin_scenario()
+    await until(
+        control.observations,
+        lambda rows: len(listed_charts(rows)) == 3,
+        SAFETY_TIMEOUT_S,
+        "the preceding case's chart cleanup",
+    )
+    yield
+
+
+async def _connected(owner, url):
+    from test_hub_live import connected
+
+    return await connected(owner, url)

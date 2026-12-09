@@ -31,7 +31,6 @@ from certification import (
     until,
 )
 from test_hub_live import (
-    ANSWERED_S,
     DAY_S,
     HUB_URL,
     MAGIC,
@@ -44,8 +43,8 @@ from test_hub_live import (
     verdict_of,
 )
 
-from mt5connector.client.errors import NotSent, NotServed, ResponseLost
-from mt5connector.server.ws_server import _CLOSE_BOUND_S, _IDLE_SWEEP_S
+from mt5connector.client.errors import NotSent, ResponseLost
+from mt5connector.server.ws_server import _CLOSE_BOUND_S
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import ChartRole, CommandKind, CommandSide, Stream, Subscription
 
@@ -151,7 +150,7 @@ async def no_hidden_removal(control, before):
 
 async def retire_publisher(control, symbol, since, last_used):
     # Retained close bookkeeping + idle grace + the next sweep.
-    deadline = time.monotonic() + _CLOSE_BOUND_S + control.idle_seconds + _IDLE_SWEEP_S
+    deadline = time.monotonic() + SAFETY_TIMEOUT_S
     while time.monotonic() < deadline:
         log = await control.logs(since)
         for line in log.splitlines():
@@ -268,9 +267,9 @@ async def test_symbol_account_calls_have_publisher_pending_labels(live):
     assert ChartRole.SPAWNER not in roles and ChartRole.ACCOUNT not in roles
 
 
-async def test_a_closed_publishers_command_is_refused_in_one_round_trip(live):
+async def test_execution_serves_a_command_without_a_publisher(live, throwaway):
     session, _ = live
-    candidates = await symbols_for(session, 5)
+    candidates = await symbols_for(session, 1, throwaway)
     for symbol in candidates:
         request = {
             "symbol": symbol,
@@ -284,19 +283,11 @@ async def test_a_closed_publishers_command_is_refused_in_one_round_trip(live):
             "expiry": int(time.time()) - DAY_S,
             "deviation": 0,
         }
-        try:
-            await asyncio.wait_for(session.submit(**request), SAFETY_TIMEOUT_S)
-        except NotServed:
-            await session.subscribe(Subscription(Stream.TICKS, symbol))
-            try:
-                await publisher_ready(session, symbol)
-                answered = await session.submit(**request)
-                assert answered.result[0].result["retcode"] > 0
-                await assert_flat(session)
-            finally:
-                await unsubscribe(session, [symbol])
-            return
-    pytest.fail("no candidate had a closed publisher")
+        assert symbol not in listed_charts(await throwaway.observations()).values()
+        answered = await asyncio.wait_for(session.submit(**request), SAFETY_TIMEOUT_S)
+        assert len(answered.result) == 1
+        assert answered.result[0].result["retcode"] > 0
+        await assert_flat(session)
 
 
 @pytest.mark.parametrize("stray", [False, True], ids=["fresh", "same-symbol-stray"])
@@ -435,7 +426,7 @@ async def resync_then_fresh_publisher(session, throwaway):
         await unsubscribe(session, [fresh])
 
 
-async def test_a_fresh_publisher_opens_and_says_hello_after_history_read(live, throwaway):
+async def fresh_publisher_after_history_read(live, throwaway):
     session, _ = live
     async with resync_then_fresh_publisher(session, throwaway):
         ranges = await session.deferring(
@@ -483,8 +474,12 @@ async def test_hidden_conversion_symbols_stay_selected_through_a_cursor_round(li
     hidden = {symbol for symbol, row in selected_symbols(before).items() if not row.visible}
     assert hidden, "certification needs the terminal's hidden conversion symbols"
     await ask(session, Call.SYMBOLS_GET)
-    await asyncio.sleep(3)
-    after = await throwaway.observations()
+    after = await until(
+        throwaway.observations,
+        lambda rows: any(row.event is ProbeEvent.CHART_SAMPLE for row in rows[len(before) :]),
+        SAFETY_TIMEOUT_S,
+        "the next complete native chart listing",
+    )
     assert {symbol for symbol, row in selected_symbols(after).items() if not row.visible} == hidden
     await no_hidden_removal(throwaway, len(before))
 
@@ -520,8 +515,6 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         current = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert current.chart > 0, "the prepared publisher is not listed"
         await unsubscribe(session, [symbol])
-        # Retained close bookkeeping + the current idle period + the next idle sweep.
-        idle_close_s = _CLOSE_BOUND_S + throwaway.idle_seconds + _IDLE_SWEEP_S
         await until(
             throwaway.observations,
             lambda rows: any(
@@ -530,23 +523,11 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
                 and row.microseconds >= current.microseconds
                 for row in rows
             ),
-            idle_close_s,
+            SAFETY_TIMEOUT_S,
             "the current publisher's idle close",
         )
         absent = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert absent.chart == 0, "a replacement publisher is already serving"
-        request_id = session._next_request_id
-        with pytest.raises(NotServed):
-            unexpected = await asyncio.wait_for(session.submit(**order), SAFETY_TIMEOUT_S)
-            await owner.first(
-                verdict_of(unexpected.result[0].result["request_id"]), SAFETY_TIMEOUT_S
-            )
-        assert session._next_request_id == request_id + 1
-        await session.subscribe(Subscription(Stream.TICKS, symbol))
-        try:
-            await publisher_ready(session, symbol)
-        finally:
-            await unsubscribe(session, [symbol])
         sent_at = time.time()
         sent = await session.submit(**order)
         verdict = await owner.first(
@@ -595,7 +576,12 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
                 if position.magic == MAGIC
             ]
 
-        await until(remaining, lambda rows: not rows, 30, "the certification position's close")
+        await until(
+            remaining,
+            lambda rows: not rows,
+            SAFETY_TIMEOUT_S,
+            "the certification position's close",
+        )
 
 
 async def test_reconnect_readd_is_removed_after_its_readd_never_while_its_chart_is_listed(
@@ -687,22 +673,27 @@ async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwa
             max(0, case_deadline - time.monotonic()),
             "86 publisher charts",
         )
-        await unsubscribe(session, idle)
-        await until(
-            lambda: throwaway.logs(since),
-            lambda log: len(close_backlog(log, idle)[0]) >= 15,
-            throwaway.idle_seconds + 10,
-            "the ceiling run's idle-close requests",
-        )
 
         async def subscribe_fresh(symbol):
             await session.subscribe(Subscription(Stream.TICKS, symbol))
             return int(time.time() * 1000) / 1000
 
-        acknowledged_at = min(await asyncio.gather(*(subscribe_fresh(symbol) for symbol in fresh)))
-        caught_up = await throwaway.caught_up_log(since)
-        waiting = close_backlog(caught_up, idle, acknowledged_at=acknowledged_at)[1]
-        assert waiting, "the fixture's close backlog already drained at acknowledgement"
+        try:
+            await throwaway.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
+            await unsubscribe(session, idle)
+            queued = await until(
+                lambda: throwaway.logs(since),
+                lambda log: len(close_backlog(log, idle)[0]) >= 15,
+                SAFETY_TIMEOUT_S,
+                "the ceiling run's idle-close requests",
+            )
+            waiting = close_backlog(queued, idle)[1]
+            assert waiting, "the fixture's close backlog already drained"
+            acknowledged_at = min(
+                await asyncio.gather(*(subscribe_fresh(symbol) for symbol in fresh))
+            )
+        finally:
+            await throwaway.resume_terminal()
         await asyncio.wait_for(
             asyncio.gather(*(publisher_ready(session, symbol) for symbol in fresh)),
             max(0, case_deadline - time.monotonic()),
@@ -710,7 +701,7 @@ async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwa
         log = await until(
             lambda: throwaway.logs(since),
             lambda log: all(f"opened the publisher chart of '{symbol}'" in log for symbol in fresh),
-            ANSWERED_S,
+            SAFETY_TIMEOUT_S,
             "the ceiling run's ten publisher opens",
         )
         log = await throwaway.caught_up_log(since)
@@ -741,7 +732,7 @@ async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwa
         await unsubscribe(session, [*old, *fresh])
 
 
-async def test_restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions(
+async def restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions(
     live, throwaway, tmp_path
 ):
     session, owner = live

@@ -24,8 +24,11 @@ async def test_the_stores_first_tick_is_measured_against_the_m1_frame(live, thro
     assert_history_symbol(symbol)
     from_msc = int(os.environ["MT5_CERT_FIRST_TICK_FROM_MSC"])
     refusal = ""
+    ranges = None
     try:
-        await synced(session, calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL)
+        ranges = await synced(
+            session, calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL
+        )
     except EaError as error:
         refusal = str(error)
     await throwaway.command(ProbeCommand.SELECT_SYMBOL, symbol)
@@ -42,3 +45,7 @@ async def test_the_stores_first_tick_is_measured_against_the_m1_frame(live, thro
     facts["ticks_precede_frame"] = facts["first_tick_msc"] < facts["frame_first"] * 1000
     print(json.dumps(facts, sort_keys=True))
     assert facts["first_tick_msc"] >= from_msc
+    first_minute = facts["first_tick_msc"] // 60_000 * 60
+    assert facts["frame_first"] <= first_minute, facts
+    assert ranges is not None, (refusal, facts)
+    assert ranges.result.first_tick > 0
