@@ -5,7 +5,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-from ea_wire import FakeEa, answer, arguments_of, zeroed
+from ea_wire import FakeEa, answer, arguments_of, command_row, zeroed
 from hub_doubles import run_hub, verified
 from mirror_samples import BROKER_EPOCH
 
@@ -23,6 +23,7 @@ def position(ticket: int, magic: int) -> dict:
     return zeroed(
         calls.CALLS[Call.POSITIONS_GET].layout,
         ticket=ticket,
+        identifier=ticket,
         magic=magic,
         symbol="EURUSD",
         volume=VOLUME,
@@ -61,14 +62,12 @@ async def serve_orders(execution: FakeEa, held: dict[int, dict], closed: list) -
     request_id = 500
     while True:
         request = await execution.request(timeout=None)
-        order = arguments_of(request)[1]["request"]
+        call, order = arguments_of(request)
         request_id += 1
-        closed.append((order["position"], order["volume"]))
+        closed.append((call, order["position"], order["volume"]))
         del held[order["position"]]
-        sent = zeroed(
-            binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_PLACED, request_id=request_id
-        )
-        await execution.send(answer(request.request_id, Call.ORDER_SEND, sent))
+        sent = [command_row(request_id, symbol=order["symbol"], magic=order["magic"])]
+        await execution.send(answer(request.request_id, call, sent))
         await execution.send(
             binary.TradeTransaction(
                 zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
@@ -105,12 +104,11 @@ async def test_cleanup_after_a_failure_closes_every_position_by_its_verdict(monk
             symbols=1,
             rounds=1,
         )
-        burst.filling["EURUSD"] = mirror.ORDER_FILLING_FOK
 
         flat = await cleaned(burst)
 
         assert flat is True
-        assert closed == [(101, VOLUME), (102, VOLUME)]
+        assert closed == [(Call.CLOSE, 101, VOLUME), (Call.CLOSE, 102, VOLUME)]
         assert held == {}
         for task in serving:
             task.cancel()
@@ -188,7 +186,3 @@ async def test_the_burst_trades_the_first_ten_symbols_tradeable_now_whatever_the
         "SEKUSD",
     ]
     assert burst.volume == dict.fromkeys(burst.symbols, VOLUME)
-    assert burst.filling == {
-        **dict.fromkeys(["AAPL", *pairs], mirror.ORDER_FILLING_FOK),
-        "JPYUSD": mirror.ORDER_FILLING_IOC,
-    }

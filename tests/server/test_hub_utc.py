@@ -141,18 +141,49 @@ def test_an_epoch_in_the_brokers_repeated_hour_reads_as_its_first_occurrence_wit
     ]
 
 
-def test_a_requests_windows_and_a_trade_requests_expiration_reach_the_ea_at_their_own_era():
+def test_a_requests_windows_and_an_intents_expiry_reach_the_ea_at_their_own_era():
     window = calls.CALLS[Call.HISTORY_DEALS_GET]
-    order = calls.CALLS[Call.ORDER_SEND]
-    request = calls.trade_request({"symbol": "EURUSD", "expiration": WINTER_UTC})
+    modify = calls.CALLS[Call.MODIFY]
+    intent = {
+        "symbol": "EURUSD",
+        "magic": 7,
+        "ticket": 9001,
+        "kind": 1,
+        "price": 1.07,
+        "trigger": 0.0,
+        "expiry": WINTER_UTC,
+    }
 
     assert broker_arguments(
         window, {"date_from": UTC_EPOCH, "date_to": WINTER_UTC, "group": "*"}, CLOCK
     ) == {"date_from": BROKER_EPOCH, "date_to": WINTER_BROKER, "group": "*"}
-    assert broker_arguments(order, {"request": request}, CLOCK) == {
-        "request": request | {"expiration": WINTER_BROKER}
-    }
+    assert broker_arguments(modify, intent, CLOCK) == intent | {"expiry": WINTER_BROKER}
+    assert broker_arguments(modify, intent | {"expiry": 0}, CLOCK) == intent | {"expiry": 0}
     assert broker_arguments(window, {"ticket": 7}, CLOCK) == {"ticket": 7}
+
+
+def test_a_commands_rows_echo_their_requests_expiration_in_true_utc_and_zero_stays_zero():
+    row = calls.CALLS[Call.CANCEL]
+    rows = [
+        binary.CommandResult(
+            zeroed(binary.TRADE_REQUEST, symbol="EURUSD", expiration=WINTER_BROKER),
+            zeroed(binary.TRADE_RESULT, retcode=10008, request_id=1),
+            0,
+        ),
+        binary.CommandResult(
+            zeroed(binary.TRADE_REQUEST, symbol="EURUSD", expiration=0),
+            zeroed(binary.TRADE_RESULT, retcode=0),
+            4754,
+        ),
+    ]
+
+    converted = Results(row, {}, CLOCK, RepeatedHours()).part(rows)
+
+    assert [command.request["expiration"] for command in converted] == [WINTER_UTC, 0]
+    assert [(command.result, command.error) for command in converted] == [
+        (rows[0].result, 0),
+        (rows[1].result, 4754),
+    ]
 
 
 def test_a_struct_answers_epochs_reach_true_utc_and_zero_stays_zero():

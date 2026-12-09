@@ -11,7 +11,7 @@ import pytest
 from mt5connector.server import mql5gen
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.history_wire import BAR_PERIOD_S, BAR_TIMEFRAME
-from mt5connector.server.wire.push_wire import ChartRole
+from mt5connector.server.wire.push_wire import ChartRole, CommandKind, CommandSide, CommandSlot
 
 Call = calls.Call
 
@@ -52,6 +52,7 @@ _LAYOUTS = {
     for layout in (
         *(row.layout for row in calls.CALLS.values() if row.layout is not None),
         binary.TRADE_REQUEST,
+        binary.TRADE_RESULT,
         binary.TRADE_TRANSACTION,
     )
 }
@@ -73,7 +74,6 @@ _ANSWERED = re.compile(r"if \((\w+?)(Integer|Double|String)\((\w+, )?(\w+), (\w+
 _LEFT = re.compile(r"(\w+) = (\w+?)(Integer|Double|String)\((\w+, )?(\w+)\);")
 _PAIRED = re.compile(r"if \(!(\w+)\((\w+, )?(\w+), (\w+), (\w+)\)\)")
 _FAILED = re.compile(r'HubPropertyFailed\(failures, "(\w+)"\);')
-_READ = re.compile(r"request\.(\w+) = (?:\((\w+)\))?r\.(I64|F64|String)\(\);")
 
 
 @pytest.fixture(scope="module")
@@ -297,23 +297,6 @@ def test_a_symbols_greeks_are_read_by_their_price_properties():
     ]
 
 
-def test_the_trade_request_is_read_member_by_member_as_its_mql5_type(text):
-    _, parameters, body = functions(text)["ReadTradeRequest"]
-    expected = []
-    for member in binary.TRADE_REQUEST.members:
-        kind = mirror.accessor(member.declared)
-        if kind is mirror.Accessor.STRING:
-            expected.append((member.property, "", "String"))
-        elif kind is mirror.Accessor.DOUBLE:
-            expected.append((member.property, "", "F64"))
-        else:
-            expected.append((member.property, member.declared.value, "I64"))
-
-    assert parameters == "BinaryReader &r, MqlTradeRequest &request"
-    assert _READ.findall(body) == expected
-    assert len(body.strip().splitlines()) == len(expected)
-
-
 def test_the_protocols_codes_are_the_wire_packages(text):
     values = defines(text)
 
@@ -367,6 +350,24 @@ def test_the_generated_enums_are_the_protocols_closed_sets(text):
         "ENUM_HUB_CALL",
         "ENUM_CHART_ROLE",
         "ENUM_HUB_ARGUMENT",
+        "ENUM_COMMAND_SIDE",
+        "ENUM_COMMAND_KIND",
+        "ENUM_COMMAND_SLOT",
+    }
+
+
+def test_an_intents_side_kind_and_slot_are_the_wire_packages_values(text):
+    assert enum(text, "ENUM_COMMAND_SIDE") == {
+        f"COMMAND_SIDE_{side.name}": side.value for side in CommandSide
+    }
+    assert enum(text, "ENUM_COMMAND_KIND") == {
+        f"COMMAND_KIND_{kind.name}": kind.value for kind in CommandKind
+    }
+    assert enum(text, "ENUM_COMMAND_SLOT") == {
+        f"COMMAND_SLOT_{slot.name}": slot.value for slot in CommandSlot
+    }
+    assert enum(text, "ENUM_HUB_ARGUMENT") == {
+        f"HUB_ARGUMENT_{kind.name}": index for index, kind in enumerate(calls.ArgType)
     }
 
 
@@ -439,7 +440,14 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
         "RANGES",
         "HISTORY_DEALS_RECOVER",
     }
-    assert serves["ROLE_EXECUTION"] == {"ORDER_SEND", "OUTCOMES"}
+    assert serves["ROLE_EXECUTION"] == {
+        "SUBMIT",
+        "CLOSE",
+        "BRACKET",
+        "MODIFY",
+        "CANCEL",
+        "OUTCOMES",
+    }
     assert serves["ROLE_PUBLISHER"] == {
         "SYMBOL_INFO",
         "SYMBOL_INFO_TICK",

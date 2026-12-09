@@ -3,6 +3,7 @@ shape of its answer, the role of the EA that serves it — none for a call the h
 and the deadline it waits under; and the codecs of a call's arguments and of its answer's
 results."""
 
+import struct
 from collections import namedtuple
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
@@ -12,7 +13,7 @@ import numpy as np
 from . import binary, mirror
 from .binary import CodecError, Reader, Writer
 from .history_wire import BARS, TICK_TIMEFRAME, Series, bar_series
-from .push_wire import ChartRole
+from .push_wire import ChartRole, CommandKind, CommandSide, CommandSlot
 
 # The deadlines a request waits under, which bind the hub and the session alike: a read's answer, a
 # command's answer that it was sent, and the margin past a busy's bound.
@@ -35,6 +36,8 @@ _TICKS = np.dtype(list(mirror.TICKS.dtype))
 _RATES = np.dtype(list(mirror.RATES.dtype))
 _BARS = np.dtype(list(BARS.dtype))
 _U32_MAX = 0xFFFFFFFF
+_U64_MAX = 0xFFFFFFFFFFFFFFFF
+_U64 = struct.Struct("<Q")
 
 
 class Call(IntEnum):
@@ -49,7 +52,6 @@ class Call(IntEnum):
     ORDERS_GET = 9
     HISTORY_ORDERS_GET = 10
     HISTORY_DEALS_GET = 11
-    ORDER_SEND = 12
     COPY_RATES_RANGE = 13
     COPY_TICKS_RANGE = 15
     RANGES = 17
@@ -58,6 +60,11 @@ class Call(IntEnum):
     TRADING_SESSIONS = 20
     SYMBOL_MARGIN_RATE = 21
     HISTORY_DEALS_RECOVER = 22
+    SUBMIT = 23
+    CLOSE = 24
+    BRACKET = 25
+    MODIFY = 26
+    CANCEL = 27
 
 
 class ArgType(StrEnum):
@@ -67,10 +74,11 @@ class ArgType(StrEnum):
     STRING = "string"
     # An int64 of epoch seconds: true UTC from a consumer, the broker's clock to the EA.
     EPOCH = "epoch"
-    # MqlTradeRequest's field sequence.
-    TRADE_REQUEST = "trade_request"
+    DOUBLE = "double"
     # A count, then each MQL5 request id as a uint32.
     REQUEST_IDS = "request_ids"
+    # A count, then each order ticket as a uint64.
+    TICKETS = "tickets"
 
 
 _SYMBOL_ACCOUNT_CALLS = frozenset({Call.POSITIONS_GET, Call.ORDERS_GET, Call.SYMBOL_MARGIN_RATE})
@@ -97,10 +105,14 @@ class Shape(StrEnum):
     SESSIONS = "sessions"
     # Records of the three structs one OnTradeTransaction call receives, back to back.
     TRANSACTIONS = "transactions"
+    # An order intent's CommandResult per venue action.
+    COMMAND_RESULTS = "command_results"
 
 
 # The shapes of a result of rows, which alone travels in parts.
-_ROWS = frozenset({Shape.STRUCTS, Shape.TICKS, Shape.RATES, Shape.TRANSACTIONS})
+_ROWS = frozenset(
+    {Shape.STRUCTS, Shape.TICKS, Shape.RATES, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS}
+)
 
 
 class Wait(StrEnum):
@@ -116,6 +128,8 @@ class Argument:
     name: str
     type: ArgType
     required: bool
+    # The push_wire enum an integer argument's value is a member of.
+    enum: type[IntEnum] | None = None
 
 
 @dataclass(frozen=True)
@@ -171,10 +185,21 @@ _ARG_TYPES = {
     mirror.ParamKind.INT: ArgType.INTEGER,
     mirror.ParamKind.STR: ArgType.STRING,
     mirror.ParamKind.DATETIME: ArgType.EPOCH,
-    mirror.ParamKind.REQUEST: ArgType.TRADE_REQUEST,
 }
 _SYMBOL = Argument("symbol", ArgType.STRING, required=True)
 _SOURCE = Argument("source", ArgType.INTEGER, required=False)
+_MAGIC = Argument("magic", ArgType.INTEGER, required=True)
+_COMMENT = Argument("comment", ArgType.STRING, required=True)
+_SIDE = Argument("side", ArgType.INTEGER, required=True, enum=CommandSide)
+_KIND = Argument("kind", ArgType.INTEGER, required=True, enum=CommandKind)
+_VOLUME = Argument("volume", ArgType.DOUBLE, required=True)
+_PRICE = Argument("price", ArgType.DOUBLE, required=True)
+_TRIGGER = Argument("trigger", ArgType.DOUBLE, required=True)
+# True-UTC epoch seconds a pending order expires at; 0 is good till cancelled.
+_EXPIRY = Argument("expiry", ArgType.EPOCH, required=True)
+_DEVIATION = Argument("deviation", ArgType.INTEGER, required=True)
+# A position's identifier, which outlives the ticket the venue holds it under.
+_POSITION = Argument("position", ArgType.INTEGER, required=True)
 
 
 def _package(call: Call, name: mirror.FunctionName, role: ChartRole, wait: Wait) -> Row:
@@ -185,10 +210,7 @@ def _package(call: Call, name: mirror.FunctionName, role: ChartRole, wait: Wait)
         Argument(param.name, _ARG_TYPES[param.kind], param.required) for param in function.params
     )
     struct_layout = None
-    if name is mirror.FunctionName.ORDER_SEND:
-        shape = Shape.STRUCT
-        struct_layout = binary.TRADE_RESULT
-    elif name is mirror.FunctionName.SYMBOLS_GET:
+    if name is mirror.FunctionName.SYMBOLS_GET:
         shape = Shape.STRUCTS
         struct_layout = binary.SYMBOL_LISTING
     elif function.result is mirror.ResultKind.STRUCT and function.struct is mirror.StructName.TICK:
@@ -248,9 +270,6 @@ CALLS: dict[Call, Row] = {
             Wait.READ,
         ),
         _package(
-            Call.ORDER_SEND, mirror.FunctionName.ORDER_SEND, ChartRole.EXECUTION, Wait.COMMAND
-        ),
-        _package(
             Call.COPY_RATES_RANGE,
             mirror.FunctionName.COPY_RATES_RANGE,
             ChartRole.HISTORY,
@@ -298,6 +317,73 @@ CALLS: dict[Call, Row] = {
             Wait.READ,
             binary.layout(mirror.STRUCTS[mirror.StructName.TRADE_DEAL]),
         ),
+        # The order intents, the connector's own command contract: each names what it acts on by
+        # the id that identifies it exactly, and the execution EA translates it into the venue's
+        # requests, a CommandResult per venue action.
+        Row(
+            Call.SUBMIT,
+            (
+                _SYMBOL,
+                _MAGIC,
+                _COMMENT,
+                _SIDE,
+                _KIND,
+                _VOLUME,
+                _PRICE,
+                _TRIGGER,
+                _EXPIRY,
+                _DEVIATION,
+            ),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        Row(
+            Call.CLOSE,
+            (_SYMBOL, _MAGIC, _COMMENT, _POSITION, _SIDE, _VOLUME, _DEVIATION),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        # An exit's id is its position, slot and generation; sl and tp are both levels the position
+        # is set to, 0 clearing one.
+        Row(
+            Call.BRACKET,
+            (
+                _SYMBOL,
+                _MAGIC,
+                _POSITION,
+                Argument("slot", ArgType.INTEGER, required=True, enum=CommandSlot),
+                Argument("generation", ArgType.INTEGER, required=True),
+                Argument("sl", ArgType.DOUBLE, required=True),
+                Argument("tp", ArgType.DOUBLE, required=True),
+            ),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        Row(
+            Call.MODIFY,
+            (
+                _SYMBOL,
+                _MAGIC,
+                Argument("ticket", ArgType.INTEGER, required=True),
+                _KIND,
+                _PRICE,
+                _TRIGGER,
+                _EXPIRY,
+            ),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        Row(
+            Call.CANCEL,
+            (_SYMBOL, _MAGIC, Argument("tickets", ArgType.TICKETS, required=True)),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
     )
 }
 
@@ -318,30 +404,8 @@ def routed_symbol(row: Row, arguments: dict[str, object]) -> str | None:
         return arguments.get("symbol")
     elif row.role is ChartRole.ACCOUNT:
         return None
-    elif row.call is Call.ORDER_SEND:
-        return arguments["request"]["symbol"]
     else:
         return arguments["symbol"]
-
-
-def trade_request(fields: dict[str, object]) -> dict[str, object]:
-    """A whole MqlTradeRequest from the fields given, every other member zero as MQL5 initialises
-    it; raises ValueError naming a field it has no member for."""
-    unknown = sorted(set(fields) - set(binary.TRADE_REQUEST.fields))
-    if unknown:
-        raise ValueError(f"MqlTradeRequest: unknown field: {', '.join(unknown)}")
-    request = {}
-    for member in binary.TRADE_REQUEST.members:
-        kind = mirror.accessor(member.declared)
-        if member.name in fields:
-            request[member.name] = fields[member.name]
-        elif kind is mirror.Accessor.STRING:
-            request[member.name] = ""
-        elif kind is mirror.Accessor.DOUBLE:
-            request[member.name] = 0.0
-        else:
-            request[member.name] = 0
-    return request
 
 
 # ── Arguments ─────────────────────────────────────────────────────────────────
@@ -386,10 +450,16 @@ def decode_arguments(row: Row, request: binary.Request) -> dict[str, object]:
         argument = _all_arguments(row)[index]
         arguments[argument.name] = _read_argument(reader, argument)
         if argument is _SOURCE:
+            members = Source
+        else:
+            members = argument.enum
+        if members is not None:
             try:
-                arguments[argument.name] = Source(arguments[argument.name])
+                arguments[argument.name] = members(arguments[argument.name])
             except ValueError:
-                raise CodecError(f"source {arguments[argument.name]} is unknown") from None
+                raise CodecError(
+                    f"{argument.name} {arguments[argument.name]} is not a {members.__name__}"
+                ) from None
     reader.done()
     refusal = _arguments_refusal(row, set(arguments))
     if refusal is not None:
@@ -421,10 +491,16 @@ def _write_argument(writer: Writer, row: Row, argument: Argument, value: object)
         if not isinstance(value, str):
             raise ValueError(f"{where}: {value!r} is not a string")
         writer.string(value)
-    elif argument.type is ArgType.TRADE_REQUEST:
-        if not (isinstance(value, dict) and set(value) == set(binary.TRADE_REQUEST.fields)):
-            raise ValueError(f"{where}: not a whole MqlTradeRequest")
-        binary.write_record(writer, binary.TRADE_REQUEST, value)
+    elif argument.type is ArgType.DOUBLE:
+        if not isinstance(value, float):
+            raise ValueError(f"{where}: {value!r} is not a float")
+        writer.f64(value)
+    elif argument.type is ArgType.TICKETS:
+        if not all(_is_integer(item) and 0 <= item <= _U64_MAX for item in value):
+            raise ValueError(f"{where}: {value!r} are not uint64 tickets")
+        writer.u32(len(value))
+        for item in value:
+            writer.pack(_U64, item)
     else:
         if not all(_is_integer(item) and 0 <= item <= _U32_MAX for item in value):
             raise ValueError(f"{where}: {value!r} are not uint32 request ids")
@@ -438,8 +514,12 @@ def _read_argument(reader: Reader, argument: Argument) -> object:
         return reader.i64(argument.name)
     elif argument.type is ArgType.STRING:
         return reader.string(argument.name)
-    elif argument.type is ArgType.TRADE_REQUEST:
-        return binary.read_record(reader, binary.TRADE_REQUEST)
+    elif argument.type is ArgType.DOUBLE:
+        return reader.f64(argument.name)
+    elif argument.type is ArgType.TICKETS:
+        return tuple(
+            reader.unpack(_U64, argument.name)[0] for _ in range(reader.u32(argument.name))
+        )
     else:
         return tuple(reader.u32(argument.name) for _ in range(reader.u32(argument.name)))
 
@@ -504,6 +584,10 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
         count = len(value)
         for transaction in value:
             binary.write_transaction(writer, transaction)
+    elif row.shape is Shape.COMMAND_RESULTS:
+        count = len(value)
+        for command_result in value:
+            binary.write_command_result(writer, command_result)
     else:
         count = 1
         binary.write_sessions(writer, value)
@@ -513,7 +597,7 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
 def joined(row: Row, parts: list[object]) -> object:
     """A result from the values of its answer's parts, in order: the rows of every part, or the one
     part of a single-record shape."""
-    if row.shape is Shape.STRUCTS or row.shape is Shape.TRANSACTIONS:
+    if row.shape in (Shape.STRUCTS, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS):
         return tuple(record for part in parts for record in part)
     elif row.shape is Shape.TICKS or row.shape is Shape.RATES:
         return np.concatenate(parts)
@@ -570,6 +654,8 @@ def _read_value(row: Row, reader: Reader, count: int, sender: binary.Sender) -> 
         return binary.read_schedule(reader)
     elif row.shape is Shape.TRANSACTIONS:
         return [binary.read_transaction(reader) for _ in range(count)]
+    elif row.shape is Shape.COMMAND_RESULTS:
+        return [binary.read_command_result(reader) for _ in range(count)]
     else:
         _one(row, count)
         return binary.read_sessions(reader)

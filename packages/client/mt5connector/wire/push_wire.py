@@ -81,6 +81,30 @@ class MqlError(IntEnum):
 # reference names the members without their values.
 
 
+class CommandSide(IntEnum):
+    """Which way an order intent trades."""
+
+    BUY = 0
+    SELL = 1
+
+
+class CommandKind(IntEnum):
+    """What an order intent places: a market deal, or a pending order resting at its price, its
+    trigger, or its trigger with its price as the limit."""
+
+    MARKET = 0
+    LIMIT = 1
+    STOP = 2
+    STOP_LIMIT = 3
+
+
+class CommandSlot(IntEnum):
+    """The level of a position's exit bracket a bracket intent addresses."""
+
+    SL = 0
+    TP = 1
+
+
 class CommissionMode(StrEnum):
     """How a commission tier states its value: ENUM_SYMBOL_COMMISSION_MODE."""
 

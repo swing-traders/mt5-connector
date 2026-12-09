@@ -94,7 +94,7 @@ class _InFlight:
     timer: asyncio.TimerHandle
     epoch: int
     parts: list = field(default_factory=list)
-    # An order_send's symbol, under which its answer that it was sent leaves it outstanding.
+    # A command's symbol, under which each row its answer says was sent leaves it outstanding.
     symbol: str | None = None
 
 
@@ -260,13 +260,10 @@ class HubSession:
         """The answer to a call, its parts assembled; raises the HubAnswerError of the answer's
         error kind, NotSent when its connection cannot send it now, ResponseLost when no answer
         comes within the session's deadline or across a reconnect, and ValueError for arguments the
-        call does not take. An order_send's request names the MqlTradeRequest fields it sets; every
-        other member is zero."""
+        call does not take."""
         if self._ws is None:
             raise RuntimeError("hub session: not connected")
         row = calls.CALLS[call]
-        if call is calls.Call.ORDER_SEND:
-            arguments = arguments | {"request": calls.trade_request(arguments["request"])}
         count, body = calls.encode_arguments(row, arguments)
         if row.shape is calls.Shape.RATES:
             bar_series(arguments["timeframe"])
@@ -288,8 +285,8 @@ class HubSession:
             _DEADLINES[row.wait] + SESSION_MARGIN_S, self._expired, request_id
         )
         flight = _InFlight(row, self._loop.create_future(), timer, epoch)
-        if call is calls.Call.ORDER_SEND:
-            flight.symbol = arguments["request"]["symbol"]
+        if row.wait is calls.Wait.COMMAND:
+            flight.symbol = arguments["symbol"]
         self._in_flight[request_id] = flight
         try:
             failure = await self._send(
@@ -454,11 +451,11 @@ class HubSession:
                     self._end(answer.request_id)
                     # Outstanding before the next frame is taken: it may be the transaction that
                     # settles the command.
-                    if (
-                        flight.row.call is calls.Call.ORDER_SEND
-                        and answered.result.retcode == mirror.TRADE_RETCODE_PLACED
-                    ):
-                        self._outstanding[answered.result.request_id] = flight.symbol
+                    if flight.row.wait is calls.Wait.COMMAND:
+                        for command_result in answered.result:
+                            if command_result.result["retcode"] == mirror.TRADE_RETCODE_PLACED:
+                                request_id = command_result.result["request_id"]
+                                self._outstanding[request_id] = flight.symbol
                     if not flight.future.done():
                         flight.future.set_result(answered)
 

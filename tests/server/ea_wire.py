@@ -9,7 +9,7 @@ import websockets
 
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import FrameKind, Reader, Writer
-from mt5connector.server.wire.push_wire import ChartRole, Role
+from mt5connector.server.wire.push_wire import ChartRole, CommandKind, CommandSide, Role
 
 _RATES = np.dtype(list(mirror.RATES.dtype))
 _TICKS = np.dtype(list(mirror.TICKS.dtype))
@@ -228,3 +228,35 @@ def zeroed(layout: binary.Layout, **values) -> dict[str, object]:
         else:
             record[name] = 0
     return record | values
+
+
+def submit_intent(symbol="EURUSD", comment="c0ffee", **fields) -> dict[str, object]:
+    """A market buy's submit intent, as a consumer asks it, but `fields`."""
+    return {
+        "symbol": symbol,
+        "magic": 7,
+        "comment": comment,
+        "side": CommandSide.BUY,
+        "kind": CommandKind.MARKET,
+        "volume": 0.01,
+        "price": 0.0,
+        "trigger": 0.0,
+        "expiry": 0,
+        "deviation": 20,
+    } | fields
+
+
+def command_row(
+    request_id: int,
+    retcode=mirror.TRADE_RETCODE_PLACED,
+    *,
+    symbol="EURUSD",
+    error=0,
+    **request,
+) -> binary.CommandResult:
+    """One venue action the execution EA answers: the request it sent and MT5's result."""
+    return binary.CommandResult(
+        zeroed(binary.TRADE_REQUEST, symbol=symbol, **request),
+        zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id),
+        error,
+    )

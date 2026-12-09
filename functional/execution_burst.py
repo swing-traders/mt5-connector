@@ -22,7 +22,13 @@ from pathlib import Path
 from mt5connector.client.errors import HubAnswerError, HubTimeout, NotServed, ServerUnreachable
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.history_wire import Series
-from mt5connector.wire.push_wire import Stream, Subscription, TransactionType
+from mt5connector.wire.push_wire import (
+    CommandKind,
+    CommandSide,
+    Stream,
+    Subscription,
+    TransactionType,
+)
 
 from . import ROOT
 from .certify import CALL_SECONDS, SETTLE_SECONDS, FillCapability
@@ -141,7 +147,6 @@ class Burst:
         self.nodes = [Node(index, MAGIC + index) for index in range(nodes)]
         self.control = None
         self.symbols: list[str] = []
-        self.filling: dict[str, int] = {}
         self.volume: dict[str, float] = {}
         self.entries: list[Entry] = []
         self.closes = 0
@@ -249,10 +254,6 @@ class Burst:
                 if tick.bid > 0 and tick.ask > 0 and age < FRESH_QUOTE_S:
                     self.symbols.append(row.name)
                     self.volume[row.name] = row.volume_min
-                    if row.filling_mode & FillCapability.FOK:
-                        self.filling[row.name] = mirror.ORDER_FILLING_FOK
-                    else:
-                        self.filling[row.name] = mirror.ORDER_FILLING_IOC
                 else:
                     self.report(
                         f"symbol {row.name} passed over: bid {tick.bid}, ask {tick.ask}, "
@@ -271,19 +272,14 @@ class Burst:
                 f"only {len(self.symbols)} symbols are tradeable now, not {self.symbol_count}"
             )
         for symbol in self.symbols:
-            self.report(
-                f"symbol {symbol}: minimum volume {self.volume[symbol]}, filling "
-                f"{self.filling[symbol]}"
-            )
+            self.report(f"symbol {symbol}: minimum volume {self.volume[symbol]}")
 
     async def _open_execution_chart(self) -> None:
         """Has the hub request the execution chart with an order it refuses unsent, then waits
         for the execution EA's hello."""
-        probe = {"action": mirror.TRADE_ACTION_DEAL, "symbol": self.symbols[0], "volume": 0.0}
+        probe = self.submit_intent(self.symbols[0], 0.0, MAGIC, f"{self.run_id}-probe")
         try:
-            await asyncio.wait_for(
-                self.control.request(calls.Call.ORDER_SEND, request=probe), CALL_SECONDS
-            )
+            await asyncio.wait_for(self.control.request(calls.Call.SUBMIT, **probe), CALL_SECONDS)
         except NotServed:
             pass
         else:
@@ -300,32 +296,43 @@ class Burst:
 
     # ── Orders ────────────────────────────────────────────────────────────────
 
-    async def entry_request(self, entry: Entry) -> dict:
-        tick = await self.read(calls.Call.SYMBOL_INFO_TICK, symbol=entry.symbol)
+    @staticmethod
+    def submit_intent(symbol: str, volume: float, magic: int, comment: str) -> dict:
+        """A market buy's submit intent, which the execution EA prices at the send."""
         return {
-            "action": mirror.TRADE_ACTION_DEAL,
-            "symbol": entry.symbol,
-            "volume": self.volume[entry.symbol],
-            "type": mirror.ORDER_TYPE_BUY,
-            "price": tick.ask,
+            "symbol": symbol,
+            "magic": magic,
+            "comment": comment,
+            "side": CommandSide.BUY,
+            "kind": CommandKind.MARKET,
+            "volume": volume,
+            "price": 0.0,
+            "trigger": 0.0,
+            "expiry": 0,
             "deviation": DEVIATION_POINTS,
-            "type_filling": self.filling[entry.symbol],
-            "magic": self.nodes[entry.node].magic,
-            "comment": entry.comment,
         }
 
-    async def send(self, node: Node, request: dict, what: str) -> int:
-        """Sends one order once and returns its MQL5 request id; any answer but sent fails."""
+    def entry_intent(self, entry: Entry) -> dict:
+        return self.submit_intent(
+            entry.symbol, self.volume[entry.symbol], self.nodes[entry.node].magic, entry.comment
+        )
+
+    async def send(self, node: Node, call: calls.Call, intent: dict, what: str) -> int:
+        """Sends one order intent once and returns its MQL5 request id; any answer but sent
+        fails."""
         try:
-            answered = await node.session.request(calls.Call.ORDER_SEND, request=request)
+            answered = await node.session.request(call, **intent)
         except (HubAnswerError, ServerUnreachable) as failure:
             raise BurstFailure(f"{what}: unknown or refused: {failure}") from None
-        result = answered.result
-        if result.retcode == mirror.TRADE_RETCODE_TOO_MANY_REQUESTS:
+        ((_, result, error),) = ((row.request, row.result, row.error) for row in answered.result)
+        if result["retcode"] == mirror.TRADE_RETCODE_TOO_MANY_REQUESTS:
             raise BurstFailure(f"{what}: refused 10024, too many requests")
-        if result.retcode != mirror.TRADE_RETCODE_PLACED:
-            raise BurstFailure(f"{what}: refused by the terminal with retcode {result.retcode}")
-        return result.request_id
+        if result["retcode"] != mirror.TRADE_RETCODE_PLACED:
+            raise BurstFailure(
+                f"{what}: refused by the terminal with retcode {result['retcode']}, "
+                f"MQL5 error {error}"
+            )
+        return result["request_id"]
 
     async def settled(self, node: Node, request_id: int, what: str) -> None:
         verdict = await node.verdict(request_id)
@@ -335,14 +342,14 @@ class Burst:
         if retcode != mirror.TRADE_RETCODE_DONE:
             raise BurstFailure(f"{what}: the venue's verdict is retcode {retcode}, not done")
 
-    async def entered(self, entry: Entry, request: dict) -> None:
+    async def entered(self, entry: Entry, intent: dict) -> None:
         node = self.nodes[entry.node]
-        entry.request_id = await self.send(node, request, entry.comment)
+        entry.request_id = await self.send(node, calls.Call.SUBMIT, intent, entry.comment)
         await self.settled(node, entry.request_id, entry.comment)
 
     async def flatten(self) -> None:
-        """Closes every position of the test's magics by its ticket and volume from fresh account
-        reads, each attempted whatever came of the one before, then confirms the login flat;
+        """Closes every position of the test's magics by its identifier and volume from fresh
+        account reads, each attempted whatever came of the one before, then confirms the login flat;
         another magic's position or any pending order is left as found and fails."""
         magics = {node.magic: node for node in self.nodes}
         positions = await self.read(calls.Call.POSITIONS_GET)
@@ -358,22 +365,19 @@ class Burst:
         for position in positions:
             self.closes += 1
             node = magics[position.magic]
-            what = f"close of position {position.ticket}"
+            what = f"close of position {position.identifier}"
             try:
-                tick = await self.read(calls.Call.SYMBOL_INFO_TICK, symbol=position.symbol)
                 request_id = await self.send(
                     node,
+                    calls.Call.CLOSE,
                     {
-                        "action": mirror.TRADE_ACTION_DEAL,
                         "symbol": position.symbol,
-                        "position": position.ticket,
-                        "volume": position.volume,
-                        "type": mirror.ORDER_TYPE_SELL,
-                        "price": tick.bid,
-                        "deviation": DEVIATION_POINTS,
-                        "type_filling": self.filling[position.symbol],
                         "magic": position.magic,
                         "comment": f"{self.run_id}-c{self.closes}",
+                        "position": position.identifier,
+                        "side": CommandSide.SELL,
+                        "volume": position.volume,
+                        "deviation": DEVIATION_POINTS,
                     },
                     what,
                 )
@@ -419,7 +423,7 @@ class Burst:
     async def unloaded(self, round_: int, phase: Phase) -> None:
         for index in range(len(self.symbols)):
             entry = self.entry(round_, phase, (round_ + index) % self.node_count, index)
-            await self.entered(entry, await self.entry_request(entry))
+            await self.entered(entry, self.entry_intent(entry))
             await self.flatten()
 
     async def burst(self, round_: int) -> None:
@@ -428,16 +432,16 @@ class Burst:
             for node in range(self.node_count)
             for index in range(len(self.symbols))
         ]
-        requests = [await self.entry_request(entry) for entry in entries]
+        intents = [self.entry_intent(entry) for entry in entries]
         start = asyncio.Event()
 
-        async def released(entry: Entry, request: dict) -> None:
+        async def released(entry: Entry, intent: dict) -> None:
             await start.wait()
-            await self.entered(entry, request)
+            await self.entered(entry, intent)
 
         sending = [
-            asyncio.ensure_future(released(entry, request))
-            for entry, request in zip(entries, requests, strict=True)
+            asyncio.ensure_future(released(entry, intent))
+            for entry, intent in zip(entries, intents, strict=True)
         ]
         # Every sender waits on the event before any is released.
         await asyncio.sleep(0)

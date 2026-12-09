@@ -786,9 +786,10 @@ class Hub:
         symbol: str | None,
         source: calls.Source = calls.Source.SERVER_SYNCED,
     ) -> None:
-        """Sends a request to the EA serving its role and symbol, every order and outcome read to
-        the execution EA whatever the symbol's publisher; with none, has the spawner open its chart
-        and defers a read or refuses a command."""
+        """Sends a request to the EA serving its role and symbol, every order intent and outcome
+        read to the execution EA whatever the symbol's publisher; with none, has the spawner open
+        its chart and defers a read or refuses a command. A command to an EA under an EA-wide hold
+        is refused, never held."""
         if row.role is ChartRole.ACCOUNT and symbol is not None:
             key = (ChartRole.PUBLISHER, symbol)
         elif row.role is ChartRole.EXECUTION:
@@ -797,17 +798,27 @@ class Hub:
             key = (row.role, symbol)
         state = self.use_chart(key)
         ea = self._served.get(key)
-        if ea is not None and self._eas[ea].outbound.queue.qsize() < self._settings.ea_queue_bound:
+        if (
+            ea is not None
+            and row.wait is calls.Wait.COMMAND
+            and self._eas[ea].hold is not None
+            and self._eas[ea].hold.until > time.monotonic()
+        ):
+            message = f"the {key[0]} EA is busy"
+            self._error(ws, client_id, 0, ErrorKind.NOT_SERVED, message)
+        elif (
+            ea is not None and self._eas[ea].outbound.queue.qsize() < self._settings.ea_queue_bound
+        ):
             results = Results(row, arguments, self._clock, self._repeated_hours)
             pending = self._requests.add(ws, client_id, row, symbol, ea, results)
             if row.wait is calls.Wait.HISTORY and not isinstance(ws, _PassRead):
                 pending.first_download = self._resync.join_first_download(symbol)
             pending.source = source
-            if row.call is calls.Call.ORDER_SEND and self._settings.order_timing:
+            if row.wait is calls.Wait.COMMAND and self._settings.order_timing:
                 self._order_timings[pending.hub_id] = _OrderTiming(
                     pending.hub_id,
                     symbol,
-                    arguments["request"]["comment"],
+                    arguments.get("comment", ""),
                     self._frame_received_us,
                 )
             count, body = calls.encode_arguments(row, broker_arguments(row, arguments, self._clock))

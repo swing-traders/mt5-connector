@@ -567,9 +567,8 @@ async def prepare_history(server, symbol):
 async def verify_demo_holdings(server, *, baseline=False):
     from test_hub_live import MAGIC, verdict_of
 
-    from mt5connector.client.execution import SymbolFilling
     from mt5connector.wire import calls, mirror
-    from mt5connector.wire.push_wire import Stream, Subscription
+    from mt5connector.wire.push_wire import CommandSide, Stream, Subscription
 
     session, owner = await connect(server)
     facts = {"baseline": baseline, "operations": []}
@@ -588,55 +587,29 @@ async def verify_demo_holdings(server, *, baseline=False):
             await session.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
             for order in resting:
                 await asyncio.to_thread(wait_demo_gate, server.root)
-                sent = await session.order_send(
-                    {
-                        "action": mirror.TRADE_ACTION_REMOVE,
-                        "symbol": order.symbol,
-                        "order": order.ticket,
-                        "magic": MAGIC,
-                    }
+                sent = await session.cancel(
+                    symbol=order.symbol, magic=MAGIC, tickets=(order.ticket,)
                 )
-                verdict = await owner.first(verdict_of(sent.result.request_id), 30)
+                verdict = await owner.first(verdict_of(sent.result[0].result["request_id"]), 30)
                 facts["operations"].append({"remove": order.ticket, "verdict": verdict.result})
                 assert verdict.result["retcode"] == mirror.TRADE_RETCODE_DONE, verdict.result
             for position in ours:
                 await session.subscribe(Subscription(Stream.TICKS, position.symbol))
-                info = (
-                    await session.deferring(calls.Call.SYMBOL_INFO, symbol=position.symbol)
-                ).result
-                tick = (
-                    await session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=position.symbol)
-                ).result
-                filling = (
-                    mirror.ORDER_FILLING_FOK
-                    if SymbolFilling(info.filling_mode) & SymbolFilling.FOK
-                    else mirror.ORDER_FILLING_IOC
-                )
                 await asyncio.to_thread(wait_demo_gate, server.root)
                 if position.type == mirror.POSITION_TYPE_BUY:
-                    request = {
-                        "action": mirror.TRADE_ACTION_DEAL,
-                        "symbol": position.symbol,
-                        "position": position.ticket,
-                        "type": mirror.ORDER_TYPE_SELL,
-                        "volume": position.volume,
-                        "price": tick.bid,
-                        "type_filling": filling,
-                        "magic": MAGIC,
-                    }
+                    side = CommandSide.SELL
                 else:
-                    request = {
-                        "action": mirror.TRADE_ACTION_DEAL,
-                        "symbol": position.symbol,
-                        "position": position.ticket,
-                        "type": mirror.ORDER_TYPE_BUY,
-                        "volume": position.volume,
-                        "price": tick.ask,
-                        "type_filling": filling,
-                        "magic": MAGIC,
-                    }
-                sent = await session.order_send(request)
-                verdict = await owner.first(verdict_of(sent.result.request_id), 30)
+                    side = CommandSide.BUY
+                sent = await session.close(
+                    symbol=position.symbol,
+                    magic=MAGIC,
+                    comment="",
+                    position=position.identifier,
+                    side=side,
+                    volume=position.volume,
+                    deviation=0,
+                )
+                verdict = await owner.first(verdict_of(sent.result[0].result["request_id"]), 30)
                 facts["operations"].append(
                     {
                         "close": position.ticket,
