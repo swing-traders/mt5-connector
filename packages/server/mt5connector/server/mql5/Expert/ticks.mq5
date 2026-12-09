@@ -676,39 +676,10 @@ void SendError(const ulong requestId, const ENUM_HUB_ERROR kind, const string me
     Send(frame);
 }
 
-// Answers a request once: its records in parts of at most HUB_PART_BYTES result bytes, numbered
-// from 0 and the last flagged, each carrying the MQL5 error the call left; or the error it met.
-void SendAnswer(const ulong requestId, Answer &answer, const int lastError)
+// Answers the hub's cancel of a read, which ends the read at the hub.
+void SendCancelled(const ulong requestId)
 {
-    if (answer.rows.failed)
-        answer.Fail("a record holds a string too long for the protocol", 0);
-    if (answer.failed)
-    {
-        SendError(requestId, HUB_ERROR_EA_ERROR, answer.message, answer.error);
-    }
-    else
-    {
-        const int records = ArraySize(answer.ends);
-        uint part = 0;
-        // The first record of the part being gathered, and its first byte.
-        int first = 0;
-        int start = 0;
-        for (int i = 0; i < records; i++)
-        {
-            if (i > first && answer.ends[i] - start > HUB_PART_BYTES)
-            {
-                SendPart(requestId, part, false, lastError, answer.rows, start,
-                         answer.ends[i - 1], i - first);
-                part++;
-                start = answer.ends[i - 1];
-                first = i;
-            }
-        }
-        int end = 0;
-        if (records > 0)
-            end = answer.ends[records - 1];
-        SendPart(requestId, part, true, lastError, answer.rows, start, end, records - first);
-    }
+    SendError(requestId, HUB_ERROR_CANCELLED, "the read is cancelled", 0);
 }
 
 // ── The spawner's calls: the account ─────────────────────────────────────────────────────────────
@@ -958,8 +929,9 @@ void ServeAccount(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer 
     }
 }
 
-// A request answered from the timer, one part per pass after the drain: an account read, or an
-// outcomes read on the execution EA.
+// A request answered from the timer, prepared after the drain — an account read, or an outcomes
+// read on the execution EA — or one served at once whose answer runs past its first part; each part
+// after the first goes out once the hub has credited the one before it.
 class QueuedRequest
 {
 public:
@@ -970,14 +942,70 @@ public:
     bool prepared;
     int lastError;
     uint part;
+    // The first record of the next part, and its first byte.
     int first;
     int start;
+    // Whether the part sent last awaits the hub's credit.
+    bool awaiting;
 
     QueuedRequest(const ulong requestId, const ENUM_HUB_CALL requested)
         : id(requestId), call(requested), prepared(false), lastError(0), part(0),
-          first(0), start(0) {}
+          first(0), start(0), awaiting(false) {}
 };
 QueuedRequest *g_queued[];
+// Where the next pass starts looking for a queued request whose credit stands.
+int g_queuedTurn = 0;
+
+// Takes the answer a handler built, with the MQL5 error it left, as ready to send.
+void Prepared(QueuedRequest *r, const int lastError)
+{
+    r.lastError = lastError;
+    r.prepared = true;
+    if (r.answer.rows.failed)
+        r.answer.Fail("a record holds a string too long for the protocol", 0);
+}
+
+// Sends the request's next answer part: its records in parts of at most HUB_PART_BYTES result
+// bytes, numbered from 0 and the last flagged, each carrying the MQL5 error the call left; or the
+// error it met. True once the last is sent.
+bool SendAnswer(QueuedRequest *r)
+{
+    bool last = r.answer.failed;
+    if (r.answer.failed)
+    {
+        SendError(r.id, HUB_ERROR_EA_ERROR, r.answer.message, r.answer.error);
+    }
+    else
+    {
+        const int records = ArraySize(r.answer.ends);
+        int next = r.first;
+        while (next < records && (next == r.first
+               || r.answer.ends[next] - r.start <= HUB_PART_BYTES))
+            next++;
+        const int end = next == 0 ? 0 : r.answer.ends[next - 1];
+        last = next == records;
+        SendPart(r.id, r.part, last, r.lastError, r.answer.rows, r.start, end, next - r.first);
+        r.part++;
+        r.start = end;
+        r.first = next;
+    }
+    return last;
+}
+
+int QueuedIndex(const ulong requestId)
+{
+    for (int i = 0; i < ArraySize(g_queued); i++)
+        if (g_queued[i].id == requestId)
+            return i;
+    return -1;
+}
+
+void DropQueued(const int index)
+{
+    QueuedRequest *r = g_queued[index];
+    ArrayRemove(g_queued, index, 1);
+    delete r;
+}
 
 void DropAllQueued()
 {
@@ -1004,46 +1032,43 @@ void StartQueued(const ulong requestId, const ENUM_HUB_CALL call, const uint cou
     }
 }
 
+// Sends one part of the next prepared request in turn whose credit stands, then prepares the oldest
+// request not yet prepared, beside any answer awaiting its credit.
 void ServeQueue()
 {
-    if (ArraySize(g_queued) == 0)
-        return;
-    QueuedRequest *r = g_queued[0];
-    if (!r.prepared)
+    const int queued = ArraySize(g_queued);
+    for (int k = 0; k < queued; k++)
     {
-        ResetLastError();
-        if (Role == ROLE_EXECUTION)
-            AnswerOutcomes(r.arguments, r.answer);
-        else
-            ServeAccount(r.call, r.arguments, r.answer);
-        r.lastError = GetLastError();
-        r.prepared = true;
-        if (r.answer.rows.failed)
-            r.answer.Fail("a record holds a string too long for the protocol", 0);
+        const int i = (g_queuedTurn + k) % queued;
+        QueuedRequest *r = g_queued[i];
+        if (r.prepared && !r.awaiting)
+        {
+            if (SendAnswer(r))
+            {
+                DropQueued(i);
+                g_queuedTurn = i;
+            }
+            else
+            {
+                r.awaiting = true;
+                g_queuedTurn = i + 1;
+            }
+            break;
+        }
     }
-    bool last = r.answer.failed;
-    if (r.answer.failed)
+    for (int i = 0; i < ArraySize(g_queued); i++)
     {
-        SendError(r.id, HUB_ERROR_EA_ERROR, r.answer.message, r.answer.error);
-    }
-    else
-    {
-        const int records = ArraySize(r.answer.ends);
-        int next = r.first;
-        while (next < records && (next == r.first
-               || r.answer.ends[next] - r.start <= HUB_PART_BYTES))
-            next++;
-        const int end = next == 0 ? 0 : r.answer.ends[next - 1];
-        last = next == records;
-        SendPart(r.id, r.part, last, r.lastError, r.answer.rows, r.start, end, next - r.first);
-        r.part++;
-        r.start = end;
-        r.first = next;
-    }
-    if (last)
-    {
-        ArrayRemove(g_queued, 0, 1);
-        delete r;
+        QueuedRequest *r = g_queued[i];
+        if (!r.prepared)
+        {
+            ResetLastError();
+            if (Role == ROLE_EXECUTION)
+                AnswerOutcomes(r.arguments, r.answer);
+            else
+                ServeAccount(r.call, r.arguments, r.answer);
+            Prepared(r, GetLastError());
+            break;
+        }
     }
 }
 
@@ -1255,27 +1280,39 @@ void ServeDeals(const ulong requestId, const ENUM_HUB_CALL call, RequestArgument
     }
 }
 
-// Serves a call that answers at once, by its role.
+// Serves a call that answers at once, by its role: its first part now, and any after it queued for
+// their credits.
 void Serve(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &arguments)
 {
-    Answer answer;
+    QueuedRequest *r = new QueuedRequest(requestId, call);
     ResetLastError();
     switch (Role)
     {
     case ROLE_ACCOUNT:
-        ServeAccount(call, arguments, answer);
+        ServeAccount(call, arguments, r.answer);
         break;
     case ROLE_PUBLISHER:
-        ServeSymbol(call, arguments, answer);
+        ServeSymbol(call, arguments, r.answer);
         break;
     case ROLE_HISTORY:
-        ServeDeals(requestId, call, arguments, answer);
+        ServeDeals(requestId, call, arguments, r.answer);
         break;
     case ROLE_EXECUTION:
-        AnswerOrderSend(requestId, arguments, answer);
+        AnswerOrderSend(requestId, arguments, r.answer);
         break;
     }
-    SendAnswer(requestId, answer, GetLastError());
+    Prepared(r, GetLastError());
+    if (SendAnswer(r))
+    {
+        delete r;
+    }
+    else
+    {
+        r.awaiting = true;
+        const int n = ArraySize(g_queued);
+        ArrayResize(g_queued, n + 1);
+        g_queued[n] = r;
+    }
 }
 
 // Serve one request and answer it once: a history request once the symbol is measured and its reads
@@ -1398,16 +1435,24 @@ public:
     int sent;
     uint part;
     int lastError;
+    // Whether the part sent last awaits the hub's credit, and whether the hub cancelled the read.
+    bool awaiting;
+    bool cancelled;
 
     HistoryRequest(const ulong requestId, const ENUM_HUB_CALL requested)
         : id(requestId), call(requested), symbol(""), timeframe(0), period(0), from(0), to(0),
           flags(0), quoteRead(false), quoteTime(0), present(0), answering(false),
-          startedAt(0), maxbars(0), sent(0), part(0), lastError(0)
+          startedAt(0), maxbars(0), sent(0), part(0), lastError(0), awaiting(false),
+          cancelled(false)
     {
     }
 };
 
 HistoryRequest *g_history[];
+// The request being run, which a cancel read from inside its reads frees once the run unwinds.
+HistoryRequest *g_running = NULL;
+// Where the next pass starts looking for an answering request whose credit stands.
+int g_historyTurn = 0;
 
 // Tells the hub this EA is building rows, before the first row and again once the last build busy
 // falls due.
@@ -1768,7 +1813,8 @@ int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int ti
 
 // Makes the read until the terminal settles its answer, into `ticks` or `rates` by its kind; a bar
 // read's answer stands once an identical call answers it again. False, the run stopped, past its
-// bound, on the chart closing, the program stopping, the connection lost or an answer's error.
+// bound, on the chart closing, the program stopping, the connection lost, the read cancelled or an
+// answer's error.
 bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ read,
             const int timeframe, const long from, const long toOrCount, MqlTick &ticks[],
             MqlRates &rates[])
@@ -1807,6 +1853,10 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
         else if (!wss.isConnected())
         {
             run.Stop(RUN_UNPROVEN, "the hub connection is lost", 0);
+        }
+        else if (r.cancelled)
+        {
+            run.Stop(RUN_UNPROVEN, "the read is cancelled", 0);
         }
         else
         {
@@ -1929,6 +1979,8 @@ bool KeepWaiting(const HistoryRequest *r, HistoryRun &run, const string late)
         run.Stop(RUN_UNPROVEN, "the program is stopping", 0);
     else if (!wss.isConnected())
         run.Stop(RUN_UNPROVEN, "the hub connection is lost", 0);
+    else if (r.cancelled)
+        run.Stop(RUN_UNPROVEN, "the read is cancelled", 0);
     else if (now - r.startedAt >= (ulong)HUB_HISTORY_DEADLINE_S * 1000)
         run.Stop(RUN_UNPROVEN, late, ERR_HISTORY_TIMEOUT);
     return run.Going();
@@ -3421,19 +3473,16 @@ bool SendRowsPart(HistoryRequest *r)
     return last;
 }
 
-// Starts the request's answer: its first part now, and any after it one per timer pass, so no pass
-// waits on them.
+// Starts the request's answer: the read credits its first part, which a timer pass sends.
 void StartAnswer(HistoryRequest *r, const HistoryRun &run)
 {
     r.answering = true;
     r.lastError = run.lastError;
     PrintFormat("ticks: request %I64u, %s: %d rows", r.id, Described(r), RowCount(r));
-    if (SendRowsPart(r))
-        DropHistory(r);
 }
 
 // Runs the request — the symbol's measurement first, then its reads — and acts on where the run
-// ends: answers syncing or the failure, or starts the answer.
+// ends: frees a cancelled one, answers syncing or the failure, or starts the answer.
 void Evaluate(HistoryRequest *r)
 {
     HistoryRun run;
@@ -3453,19 +3502,28 @@ void Evaluate(HistoryRequest *r)
             break;
         }
     }
-    switch (run.state)
+    if (r.cancelled)
     {
-    case RUN_UNPROVEN:
-        AnswerSyncing(r, run.why, run.told, run.error);
-        break;
-    case RUN_FAILED:
-        PrintFormat("ticks: request %I64u, %s: %s", r.id, Described(r), run.why);
-        SendError(r.id, HUB_ERROR_EA_ERROR, run.why, run.error);
+        PrintFormat("ticks: request %I64u, %s: cancelled", r.id, Described(r));
+        SendCancelled(r.id);
         DropHistory(r);
-        break;
-    case RUN_GOING:
-        StartAnswer(r, run);
-        break;
+    }
+    else
+    {
+        switch (run.state)
+        {
+        case RUN_UNPROVEN:
+            AnswerSyncing(r, run.why, run.told, run.error);
+            break;
+        case RUN_FAILED:
+            PrintFormat("ticks: request %I64u, %s: %s", r.id, Described(r), run.why);
+            SendError(r.id, HUB_ERROR_EA_ERROR, run.why, run.error);
+            DropHistory(r);
+            break;
+        case RUN_GOING:
+            StartAnswer(r, run);
+            break;
+        }
     }
 }
 
@@ -3531,29 +3589,90 @@ void StartHistory(const ulong requestId, const ENUM_HUB_CALL call, RequestArgume
     }
 }
 
-// Sends each answering request's next part; once none is answering, runs the oldest request not yet
-// run, which may hold this pass for minutes under its per-call busy.
+// Sends one part of the next answering request in turn whose credit stands, then runs the oldest
+// request not yet run, beside any answer awaiting its credit; a run may hold this pass for minutes
+// under its per-call busies.
 void ServeHistory()
 {
-    for (int i = ArraySize(g_history) - 1; i >= 0; i--)
+    const int requests = ArraySize(g_history);
+    for (int k = 0; k < requests; k++)
     {
+        const int i = (g_historyTurn + k) % requests;
         HistoryRequest *r = g_history[i];
-        if (r.answering && SendRowsPart(r))
-            DropHistory(r);
+        if (r.answering && !r.awaiting)
+        {
+            if (SendRowsPart(r))
+            {
+                DropHistory(r);
+                g_historyTurn = i;
+            }
+            else
+            {
+                r.awaiting = true;
+                g_historyTurn = i + 1;
+            }
+            break;
+        }
     }
-    bool answering = false;
     HistoryRequest *next = NULL;
-    for (int i = 0; i < ArraySize(g_history); i++)
-    {
-        if (g_history[i].answering)
-            answering = true;
-        else if (next == NULL)
+    for (int i = 0; i < ArraySize(g_history) && next == NULL; i++)
+        if (!g_history[i].answering)
             next = g_history[i];
-    }
-    if (!answering && next != NULL)
+    if (next != NULL)
     {
         next.startedAt = GetTickCount64();
+        g_running = next;
         Evaluate(next);
+        g_running = NULL;
+    }
+}
+
+// Takes the hub's credit for the part after the one its consumer confirmed.
+void OnReceipt(const ulong requestId, BinaryReader &reader)
+{
+    const uint part = reader.U32();
+    const int queued = QueuedIndex(requestId);
+    HistoryRequest *history = NULL;
+    for (int i = 0; i < ArraySize(g_history) && history == NULL; i++)
+        if (g_history[i].id == requestId)
+            history = g_history[i];
+    if (!reader.Done())
+        Print("ticks: a receipt frame out of its layout");
+    else if (queued >= 0 && g_queued[queued].awaiting && part + 1 == g_queued[queued].part)
+        g_queued[queued].awaiting = false;
+    else if (history != NULL && history.awaiting && part + 1 == history.part)
+        history.awaiting = false;
+    else
+        PrintFormat("ticks: a credit for part %u of request %I64u, which awaits none", part,
+                    requestId);
+}
+
+// Frees a cancelled request and answers the cancel: at once, or for the one running once its run
+// unwinds. A request already answered in full is no longer held, and its cancel goes unanswered.
+void OnCancel(const ulong requestId, BinaryReader &reader)
+{
+    const int queued = QueuedIndex(requestId);
+    HistoryRequest *history = NULL;
+    for (int i = 0; i < ArraySize(g_history) && history == NULL; i++)
+        if (g_history[i].id == requestId)
+            history = g_history[i];
+    if (!reader.Done())
+    {
+        Print("ticks: a cancel frame out of its layout");
+    }
+    else if (queued >= 0)
+    {
+        DropQueued(queued);
+        SendCancelled(requestId);
+    }
+    else if (history != NULL && history == g_running)
+    {
+        history.cancelled = true;
+    }
+    else if (history != NULL)
+    {
+        DropHistory(history);
+        SendCancelled(requestId);
     }
 }
 
@@ -4636,6 +4755,12 @@ void OnHubFrame(const uchar &data[])
         case HUB_FRAME_REQUEST:
             OnRequest(header.correlation, header.count, reader);
             break;
+        case HUB_FRAME_RECEIPT:
+            OnReceipt(header.correlation, reader);
+            break;
+        case HUB_FRAME_CANCEL:
+            OnCancel(header.correlation, reader);
+            break;
         case HUB_FRAME_WANTED:
             OnWanted(header.count, reader);
             break;
@@ -4907,12 +5032,10 @@ void OnTimer()
             PublishBars();
             ObserveStep(PASS_BARS, barsAt);
         }
-        if (Role == ROLE_ACCOUNT || Role == ROLE_EXECUTION)
-        {
-            const ulong queueAt = GetTickCount64();
-            ServeQueue();
-            ObserveStep(PASS_QUEUE, queueAt);
-        }
+        // Every role queues the parts of an answer past its first.
+        const ulong queueAt = GetTickCount64();
+        ServeQueue();
+        ObserveStep(PASS_QUEUE, queueAt);
         if (Role == ROLE_HISTORY)
         {
             const ulong historyAt = GetTickCount64();

@@ -19,6 +19,7 @@ import prepare_live
 import pytest
 import tickgen_capture
 import tickgen_oracle as oracle
+import websockets
 from certification import SYNCED_S as SYNCED_S
 from certification import health, observed_pending
 from certification import synced as synced
@@ -56,6 +57,8 @@ HISTORY_DAYS = 90
 TICK_READ_S = 1.0
 # The sessions that command at once.
 SENDERS = 10
+# How long a paused reader holds its part while the hub is watched for a second one.
+PAUSED_S = 10
 # The symbols tried for one no publisher serves: a rerun inside the hub's idle period finds the
 # charts the last run opened still serving.
 UNSERVED_CANDIDATES = 5
@@ -874,3 +877,39 @@ async def test_sessions_commanding_at_once_each_hear_their_answer_then_their_ver
         await assert_flat(watcher)
         for sender in senders:
             await sender.disconnect()
+
+
+async def paused_part(reader) -> binary.Answer:
+    """The next answer part a raw reader receives, passing over busy frames."""
+    while True:
+        frame = binary.decode(await asyncio.wait_for(reader.recv(), ANSWERED_S), binary.Sender.HUB)
+        if isinstance(frame, binary.Answer):
+            return frame
+
+
+async def test_pacing_a_paused_read_holds_one_part_while_a_read_of_its_symbol_is_answered(
+    session,
+):
+    hub_session, _ = session
+    end = (int(time.time()) - STABLE_S) // MINUTE_S * MINUTE_S
+    start = end - 90 * DAY_S
+    whole = await m1_bars(hub_session, start, end)
+    assert len(whole) > calls.PART_BYTES // binary.RATES.size, "the window answers in one part"
+    row = calls.CALLS[Call.COPY_RATES_RANGE]
+    window = {"symbol": SYMBOL, "timeframe": mirror.TIMEFRAME_M1, "date_from": start}
+    count, body = calls.encode_arguments(row, window | {"date_to": end})
+
+    # A reader that takes the first part and never confirms it: the hub may write it nothing more.
+    async with websockets.connect(HUB_URL, max_size=None) as paused:
+        await paused.send(binary.encode(binary.AdapterHello()))
+        await paused.send(binary.encode(binary.Request(1, Call.COPY_RATES_RANGE, count, body)))
+        first = await paused_part(paused)
+        assert (first.request_id, first.part, first.last, first.error) == (1, 0, False, None)
+
+        bars = await m1_bars(hub_session, end - HOUR_S, end)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(paused_part(paused), PAUSED_S)
+        await paused.send(binary.encode(binary.Cancel(1)))
+
+    logger.info("B read %d bars while A held part 0 of a %d-bar answer", len(bars), len(whole))
+    np.testing.assert_array_equal(bars, whole[whole["time"] >= end - HOUR_S])

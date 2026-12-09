@@ -27,8 +27,9 @@ from .push_wire import (
     Subscription,
 )
 
-# The header's one accepted version; neither it nor any header byte can open a JSON text.
-VERSION = 2
+# The header's one accepted version, the paced protocol's; neither it nor any header byte can open
+# a JSON text.
+VERSION = 3
 # version, kind, flags, correlation id, count, payload length
 HEADER = struct.Struct("<BBHQII")
 
@@ -82,6 +83,8 @@ class FrameKind(IntEnum):
     ANSWER = 20
     BUSY = 21
     CHART_STATUS = 22
+    RECEIPT = 23
+    CANCEL = 24
 
 
 class ErrorKind(IntEnum):
@@ -96,12 +99,16 @@ class ErrorKind(IntEnum):
     TIMEOUT = 7
     EA_ERROR = 8
     NOT_SERVED = 9
+    # An EA's answer to the hub's cancel of a read, which reaches no consumer.
+    CANCELLED = 10
 
 
 # The kinds that defer a request: each carries the delay before asking again.
 DEFERRING = frozenset({ErrorKind.SYNCING, ErrorKind.NOT_READY, ErrorKind.NO_PUBLISHER})
 # The kinds an EA answers; the hub originates the others.
-EA_ERRORS = frozenset({ErrorKind.SYNCING, ErrorKind.INVALID_WINDOW, ErrorKind.EA_ERROR})
+EA_ERRORS = frozenset(
+    {ErrorKind.SYNCING, ErrorKind.INVALID_WINDOW, ErrorKind.EA_ERROR, ErrorKind.CANCELLED}
+)
 
 
 class Flag(IntFlag):
@@ -392,6 +399,23 @@ class Busy:
     bound_s: int
 
 
+@dataclass(frozen=True)
+class Receipt:
+    """A consumer's confirmation that it took an answer part; relayed by the hub to the EA under
+    its own request id, it is the credit for the next part."""
+
+    request_id: int
+    part: int
+
+
+@dataclass(frozen=True)
+class Cancel:
+    """A consumer's withdrawal of a read it asked; relayed by the hub to the EA under its own
+    request id."""
+
+    request_id: int
+
+
 Frame = (
     AdapterHello
     | EaHello
@@ -417,6 +441,8 @@ Frame = (
     | Request
     | Answer
     | Busy
+    | Receipt
+    | Cancel
 )
 
 # The kinds the hub and its consumers decode, by who sends them: an EA alone reads the frames the
@@ -440,7 +466,14 @@ _SENT_BY: dict[Sender, frozenset[FrameKind]] = {
         }
     ),
     Sender.ADAPTER: frozenset(
-        {FrameKind.HELLO, FrameKind.SUBSCRIBE, FrameKind.UNSUBSCRIBE, FrameKind.REQUEST}
+        {
+            FrameKind.HELLO,
+            FrameKind.SUBSCRIBE,
+            FrameKind.UNSUBSCRIBE,
+            FrameKind.REQUEST,
+            FrameKind.RECEIPT,
+            FrameKind.CANCEL,
+        }
     ),
     Sender.HUB: frozenset(
         {
@@ -807,6 +840,13 @@ def encode(frame: Frame) -> bytes:
         kind = FrameKind.BUSY
         correlation = frame.request_id
         writer.u32(frame.bound_s)
+    elif isinstance(frame, Receipt):
+        kind = FrameKind.RECEIPT
+        correlation = frame.request_id
+        writer.u32(frame.part)
+    elif isinstance(frame, Cancel):
+        kind = FrameKind.CANCEL
+        correlation = frame.request_id
     else:
         raise TypeError(f"not a frame: {frame!r}")
     payload = writer.payload()
@@ -922,6 +962,10 @@ def _payload(
         frame = Request(correlation, reader.u16("call"), count, reader.rest())
     elif kind is FrameKind.ANSWER:
         frame = _answer(reader, flags, correlation, count, sender)
+    elif kind is FrameKind.RECEIPT:
+        frame = Receipt(correlation, reader.u32("part"))
+    elif kind is FrameKind.CANCEL:
+        frame = Cancel(correlation)
     else:
         # BUSY, the one kind of any sender's left.
         frame = Busy(correlation, reader.u32("bound_s"))

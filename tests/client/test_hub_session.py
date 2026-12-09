@@ -4,10 +4,13 @@ under their correlation ids, their typed errors, its deadlines, and what a recon
 import asyncio
 import gc
 import inspect
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
+import websockets
 from hub_double import HubDouble, asked, assert_frame_equal, eventually, tick_rows, zeroed
 from send_double import FailingSend, send_error
 from websockets.asyncio.server import serve
@@ -29,6 +32,9 @@ from mt5connector.client.errors import (
     Syncing,
 )
 from mt5connector.client.hub import HubSession
+from mt5connector.server.settings import read_hub_settings
+from mt5connector.server.wire.broker_clock import BrokerClock
+from mt5connector.server.ws_server import Hub, serve_hub
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind, Sender
 from mt5connector.wire.history_wire import BARS, Series
@@ -900,7 +906,7 @@ async def cancelled_once_sent(hub, hub_session, monkeypatch, call) -> binary.Req
 @pytest.mark.parametrize(
     "error", [binary.AnswerError(ErrorKind.EA_ERROR, "failed"), None], ids=["failed", "unanswered"]
 )
-async def test_a_read_cancelled_once_sent_stays_in_flight_and_leaves_nothing_unretrieved(
+async def test_a_read_cancelled_once_sent_is_cancelled_at_the_hub_and_its_late_answer_dropped(
     hub, monkeypatch, error
 ):
     owner = Owner()
@@ -911,10 +917,10 @@ async def test_a_read_cancelled_once_sent_stays_in_flight_and_leaves_nothing_unr
 
     request = await cancelled_once_sent(hub, hub_session, monkeypatch, hub_session.account_info())
 
-    assert request.request_id in hub_session._in_flight
+    await eventually(lambda: binary.Cancel(request.request_id) in hub.received[-1])
     if error is not None:
         await hub.fail(request, error)
-        await eventually(lambda: request.request_id not in hub_session._in_flight)
+        await eventually(lambda: owner.log.debug.called)
     await hub_session.disconnect()
     await collected(loop)
     assert hub_session._in_flight == {}
@@ -939,12 +945,13 @@ async def test_a_call_unanswered_past_the_sessions_deadline_raises_and_a_late_an
         await asyncio.wait_for(read, 1)
     waited = loop.time() - started
     await hub.answer(request, account(1))
-    await eventually(lambda: owner.log.warning.called)
+    await eventually(lambda: owner.log.debug.called)
 
     assert 0.15 <= waited < 0.3
-    assert owner.log.warning.call_args.args[0] == (
-        f"hub session: dropping an answer to request {request.request_id}"
+    assert owner.log.debug.call_args.args[0] == (
+        f"hub session: dropping an answer to request {request.request_id}, no longer asked"
     )
+    assert not owner.log.warning.called
     await hub_session.disconnect()
 
 
@@ -1306,7 +1313,7 @@ async def test_a_bar_read_of_a_timeframe_no_series_serves_is_refused_before_it_i
     await hub_session.disconnect()
 
 
-def raw_header(kind, payload=b"", *, version=2, flags=0, correlation=0, count=0):
+def raw_header(kind, payload=b"", *, version=binary.VERSION, flags=0, correlation=0, count=0):
     return binary.HEADER.pack(version, kind, flags, correlation, count, len(payload)) + payload
 
 
@@ -1373,3 +1380,208 @@ async def test_an_undecodable_stream_frame_fails_nothing_and_the_session_answers
     assert owner.frames == []
     assert owner.log.error.call_args.args[0].startswith("hub session: a frame it cannot decode")
     await hub_session.disconnect()
+
+
+# ── Pacing ────────────────────────────────────────────────────────────────────
+
+
+# The header version of the release before part pacing.
+UNPACED_VERSION = 2
+
+
+def ticks_of(*msc):
+    return np.array([tuple(tick(n).values()) for n in msc], dtype=_TICKS)
+
+
+def receipts(hub) -> list:
+    return [frame for frame in hub.received[-1] if isinstance(frame, binary.Receipt)]
+
+
+async def test_each_part_is_confirmed_as_it_is_taken_and_the_caller_gets_the_joined_result(hub):
+    hub_session = session(hub, Owner())
+    await hub_session.connect()
+    read = asyncio.create_task(
+        hub_session.copy_ticks_range("EURUSD", 1_752_570_000, 1_752_570_060, 1)
+    )
+    (request,) = await asked(hub)
+
+    await hub.answer(request, ticks_of(1), last=False)
+    await eventually(lambda: len(receipts(hub)) == 1)
+    assert not read.done()
+    await hub.answer(request, ticks_of(2, 3), part=1)
+    answered = await asyncio.wait_for(read, 1)
+    await eventually(lambda: len(receipts(hub)) == 2)
+
+    assert receipts(hub) == [
+        binary.Receipt(request.request_id, 0),
+        binary.Receipt(request.request_id, 1),
+    ]
+    assert answered.result.dtype == np.dtype(list(mirror.TICKS.dtype))
+    assert answered.result["time_msc"].tolist() == [
+        1_752_570_000_001,
+        1_752_570_000_002,
+        1_752_570_000_003,
+    ]
+    await hub_session.disconnect()
+
+
+class ControlledLoop:
+    """The running loop, but for the timers a session arms, which run on a clock the test moves."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._now = 0.0
+        self._timers: list[asyncio.TimerHandle] = []
+
+    def __getattr__(self, name):
+        return getattr(self._loop, name)
+
+    def call_later(self, delay, callback, *args) -> asyncio.TimerHandle:
+        timer = asyncio.TimerHandle(self._now + delay, callback, args, self._loop)
+        self._timers.append(timer)
+        return timer
+
+    async def advance(self, seconds: float) -> None:
+        """Moves the clock on, runs every timer due by then, and lets what they woke run."""
+        self._now += seconds
+        for timer in sorted(self._timers, key=asyncio.TimerHandle.when):
+            if timer.when() <= self._now:
+                self._timers.remove(timer)
+                if not timer.cancelled():
+                    timer._run()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+
+async def test_a_reads_deadline_stands_from_each_confirmed_part_not_from_its_request(hub):
+    loop = ControlledLoop(asyncio.get_running_loop())
+    owner = Owner()
+    hub_session = HubSession(config(hub.port), loop, owner.on_frame, owner.on_reconnect, owner.log)
+    await hub_session.connect()
+    bound = calls.HISTORY_BUSY_S + hub_module.SESSION_MARGIN_S
+    read = asyncio.create_task(
+        hub_session.copy_ticks_range("EURUSD", 1_752_570_000, 1_752_570_060, 1)
+    )
+    (request,) = await asked(hub)
+
+    # Each part comes just inside the bound counted from the part before it.
+    for part in range(3):
+        await loop.advance(bound - 0.001)
+        assert not read.done()
+        await hub.answer(request, ticks_of(part), part=part, last=False)
+        await eventually(lambda part=part: len(receipts(hub)) == part + 1)
+    # Silent past the bound from its last confirmed part, the read fails then and not before.
+    await loop.advance(bound - 0.001)
+    assert not read.done()
+    await loop.advance(0.002)
+
+    with pytest.raises(ResponseLost, match="unanswered past the session's deadline"):
+        await asyncio.wait_for(read, 1)
+    await hub_session.disconnect()
+
+
+async def test_a_collecting_read_cancelled_after_a_part_releases_its_flight_and_drops_the_rest(
+    hub,
+):
+    owner = Owner()
+    hub_session = session(hub, owner)
+    await hub_session.connect()
+    loop = asyncio.get_running_loop()
+    reported = recorded(loop)
+    read = asyncio.create_task(
+        hub_session.copy_ticks_range("EURUSD", 1_752_570_000, 1_752_570_060, 1)
+    )
+    (request,) = await asked(hub)
+    await hub.answer(request, ticks_of(1), last=False)
+    await eventually(lambda: len(receipts(hub)) == 1)
+
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    await eventually(lambda: binary.Cancel(request.request_id) in hub.received[-1])
+    await hub.answer(request, ticks_of(2), part=1)
+    await eventually(lambda: owner.log.debug.called)
+    # The connection serves the next read, its answer taken and confirmed as the first's was not.
+    hub.answers[Call.ACCOUNT_INFO] = [account(7)]
+    answered = await asyncio.wait_for(hub_session.account_info(), 1)
+
+    assert answered.result.login == 7
+    assert receipts(hub) == [binary.Receipt(request.request_id, 0)]
+    assert not owner.log.warning.called
+    await hub_session.disconnect()
+    await collected(loop)
+    assert reported == []
+
+
+@pytest.mark.parametrize("never_asked", ["zero", "next"])
+async def test_every_late_part_of_a_cancelled_read_is_ignored_and_one_never_asked_fails_the_reads(
+    hub, never_asked
+):
+    owner = Owner()
+    hub_session = session(hub, owner)
+    await hub_session.connect()
+    read = asyncio.create_task(
+        hub_session.copy_ticks_range("EURUSD", 1_752_570_000, 1_752_570_060, 1)
+    )
+    (request,) = await asked(hub)
+    await hub.answer(request, ticks_of(1), last=False)
+    await eventually(lambda: len(receipts(hub)) == 1)
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await read
+    await eventually(lambda: binary.Cancel(request.request_id) in hub.received[-1])
+
+    # Two parts written before the hub took the cancel: both are ignored, unconfirmed.
+    await hub.answer(request, ticks_of(2), part=1, last=False)
+    await hub.answer(request, ticks_of(3), part=2)
+    hub.answers[Call.ACCOUNT_INFO] = [account(7)]
+    answered = await asyncio.wait_for(hub_session.account_info(), 1)
+    assert answered.result.login == 7
+    assert receipts(hub) == [binary.Receipt(request.request_id, 0)]
+    assert not owner.log.warning.called
+    assert not owner.log.error.called
+
+    # An answer to a request the session never asked fails the reads in flight.
+    pending = asyncio.create_task(hub_session.symbol_info_tick("EURUSD"))
+    *_, ticked = await asked(hub, 3)
+    if never_asked == "zero":
+        never = binary.Request(0, Call.ACCOUNT_INFO, 0, b"")
+    else:
+        never = binary.Request(ticked.request_id + 1, Call.ACCOUNT_INFO, 0, b"")
+    await hub.answer(never, account(8))
+    with pytest.raises(ProtocolError, match="never asked"):
+        await asyncio.wait_for(pending, 1)
+    await hub_session.disconnect()
+
+
+async def test_a_command_cancelled_once_sent_is_not_cancelled_at_the_hub(hub, monkeypatch):
+    hub_session = session(hub, Owner())
+    await hub_session.connect()
+
+    request = await cancelled_once_sent(
+        hub, hub_session, monkeypatch, hub_session.order_send({"symbol": "EURUSD"})
+    )
+    await hub.answer(request, sent(41))
+    await eventually(lambda: 41 in hub_session._outstanding)
+
+    assert not any(isinstance(frame, binary.Cancel) for frame in hub.received[-1])
+    await hub_session.disconnect()
+
+
+async def test_a_consumer_on_the_previous_wire_version_is_refused_at_its_hello(tmp_path):
+    clock = BrokerClock(ZoneInfo("America/New_York"), timedelta(hours=7))
+    hub = Hub(clock, read_hub_settings({"MT5_HISTORY_STORE": str(tmp_path)}))
+    server = await serve_hub(hub, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    hello = binary.encode(binary.AdapterHello())
+    previous = bytes([UNPACED_VERSION]) + hello[1:]
+
+    async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+        await ws.send(previous)
+        refusal = binary.decode(await asyncio.wait_for(ws.recv(), 1), Sender.HUB)
+        with pytest.raises(websockets.ConnectionClosed) as closed:
+            await asyncio.wait_for(ws.recv(), 1)
+
+    assert refusal == binary.Refusal(f"offset 0: version {UNPACED_VERSION} is not {binary.VERSION}")
+    assert closed.value.rcvd.code == 1002
+    server.close()

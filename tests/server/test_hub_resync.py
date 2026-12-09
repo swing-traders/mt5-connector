@@ -2025,6 +2025,47 @@ async def test_a_first_download_without_a_result_releases_the_store(
             await ea.close()
 
 
+async def test_a_first_download_whose_read_its_ea_answers_cancelled_releases_the_store_at_once(
+    tmp_path, clock, run_server, first_months_listed
+):
+    async with (
+        run_server(history_store=tmp_path, resync_reopen_seconds=20) as port,
+        verified(port) as spawner,
+    ):
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        consumer = await Consumer.connect(port)
+        try:
+            await consumer.ask(1, calls.Call.RANGES, symbol="EURUSD")
+            request = await ea.request()
+            october = month_file(tmp_path, "202610")
+            november = month_file(tmp_path)
+            await asyncio.wait_for(first_months_listed.wait(), SWEEP_BOUND_S)
+            await consumer.send(binary.Cancel(1))
+            assert await ea.received() == binary.Cancel(request.request_id)
+
+            await ea.send(
+                binary.Answer(
+                    request.request_id,
+                    0,
+                    True,
+                    0,
+                    error=binary.AnswerError(binary.ErrorKind.CANCELLED, "the read is cancelled"),
+                )
+            )
+
+            # The store is the re-sync's at once, its EA still serving the chart until closed.
+            assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.CloseChart(
+                ChartRole.HISTORY, "EURUSD"
+            )
+            assert ea.ws.local_address not in run_server.closed
+            await chart_closed(ea, run_server)
+            await eventually(lambda: not october.exists() and not november.exists())
+            assert not (tmp_path / ".mt5-connector/resync.json").exists()
+        finally:
+            await consumer.close()
+            await ea.close()
+
+
 async def test_a_consumer_leaving_first_download_does_not_lose_its_end(
     tmp_path, clock, run_server, first_months_listed
 ):
@@ -2779,6 +2820,36 @@ async def test_a_chart_failure_during_a_pending_pass_read_fails_its_attempt(
             assert stored(tmp_path)["outcome"] == "downloaded"
             assert caplog.text.count("attempt 1 of 3 failed") == 1
             assert "attempt 2 of 3 failed" not in caplog.text
+        finally:
+            await ea.close()
+
+
+async def test_a_pass_reads_answer_in_parts_is_credited_part_by_part(tmp_path, clock, run_server):
+    path = month_file(tmp_path)
+    record(tmp_path, {})
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+        clock[1] += 600
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        try:
+            path.write_bytes(b"downloaded")
+            await measured(ea)
+            request = await ea.request(timeout=SWEEP_BOUND_S)
+            assert arguments_of(request)[0] is calls.Call.COPY_RATES_RANGE
+            empty = np.zeros(0, dtype=np.dtype(list(mirror.RATES.dtype)))
+
+            await ea.send(
+                answer(request.request_id, calls.Call.COPY_RATES_RANGE, empty, last=False)
+            )
+
+            # The re-sync's taking of the part is its receipt: the credit follows at once.
+            assert await ea.received() == binary.Receipt(request.request_id, 0)
+            await ea.send(answer(request.request_id, calls.Call.COPY_RATES_RANGE, empty, part=1))
+            await eventually(lambda: bool(stored(tmp_path)["months"]), timeout=SWEEP_BOUND_S)
+            assert stored(tmp_path)["outcome"] == "downloaded"
         finally:
             await ea.close()
 

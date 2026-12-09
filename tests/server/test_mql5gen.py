@@ -324,7 +324,7 @@ def test_the_protocols_codes_are_the_wire_packages(text):
         f"HUB_ERROR_{kind.name}": kind.value for kind in binary.EA_ERRORS
     }
     assert enum(text, "ENUM_HUB_CALL") == {f"HUB_CALL_{call.name}": call.value for call in Call}
-    assert (values["HUB_VERSION"], values["HUB_HEADER_SIZE"]) == ("2", "20")
+    assert (values["HUB_VERSION"], values["HUB_HEADER_SIZE"]) == ("3", "20")
     assert (values["HUB_FLAG_OK"], values["HUB_FLAG_LAST"]) == ("1", "2")
     assert (values["HUB_TICK_SIZE"], values["HUB_RATES_SIZE"]) == ("60", "60")
     assert values["HUB_PART_BYTES"] == "1000000"

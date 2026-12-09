@@ -169,7 +169,7 @@ def zeroed(layout: binary.Layout, **values) -> dict:
     return record | values
 
 
-def header(kind, payload=b"", *, version=2, flags=0, correlation=0, count=0, length=None):
+def header(kind, payload=b"", *, version=3, flags=0, correlation=0, count=0, length=None):
     if length is None:
         length = len(payload)
     return binary.HEADER.pack(version, kind, flags, correlation, count, length) + payload
@@ -182,7 +182,7 @@ def test_the_header_is_twenty_bytes_and_no_frame_opens_as_json():
     raw = binary.encode(binary.Ack(7))
 
     assert binary.HEADER.size == 20
-    assert raw[0] == binary.VERSION == 2
+    assert raw[0] == binary.VERSION == 3
     assert chr(raw[0]) not in ' \t\r\n{["-0123456789tfn'
     with pytest.raises(ValueError):
         json.loads(raw)
@@ -458,7 +458,7 @@ def test_a_string_past_its_length_prefix_is_refused():
     ("raw", "sender", "message"),
     [
         (b"\x02\x04\x00", Sender.HUB, "offset 0: 3 bytes hold no header"),
-        (header(FrameKind.ACK, version=1), Sender.HUB, "offset 0: version 1 is not 2"),
+        (header(FrameKind.ACK, version=1), Sender.HUB, "offset 0: version 1 is not 3"),
         (header(FrameKind.ACK, length=4), Sender.HUB, "offset 16: a payload of 4 bytes"),
         (header(FrameKind.HELLO), Sender.HUB, "offset 1: a hello frame from the hub"),
         (header(FrameKind.ACK, flags=1), Sender.HUB, "offset 2: flags 0x1 on a ack frame"),
