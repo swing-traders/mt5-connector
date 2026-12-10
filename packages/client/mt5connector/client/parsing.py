@@ -213,6 +213,14 @@ def _member(value: int, members: dict, field: str):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def instrument_type_for_symbol(info) -> type[InstrumentAny] | None:
+    """The instrument class for a registry entry, or None when its calc mode cannot be typed."""
+    kind = _CALC_MODES.get(getattr(info, "trade_calc_mode", None))
+    if kind in _ASSET_CLASSES:
+        return Cfd
+    return None
+
+
 def parse_symbol_info(
     info,
     venue: Venue,
@@ -225,8 +233,9 @@ def parse_symbol_info(
 ) -> InstrumentAny:
     """Build a Cfd from the terminal's definition, account, margin rates and relayed sessions."""
     kind = calc_mode(info)
-    if kind in _ASSET_CLASSES:
-        return Cfd(
+    instrument_type = instrument_type_for_symbol(info)
+    if instrument_type is not None:
+        return instrument_type(
             asset_class=_ASSET_CLASSES[kind],
             **_definition(info, kind, venue, account, fee, fee_stamp, sessions, ts, margin_rates),
         )

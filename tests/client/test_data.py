@@ -446,11 +446,10 @@ async def test_warmup_reads_take_anything_the_terminal_holds(recorded):
         patch("mt5connector.client.history.bars", return_value=rate_rows()) as bars,
         patch("mt5connector.client.history.ticks", return_value=tick_rows()) as ticks,
     ):
-        await recorded._missed_bars(request.bar_type, c0, c1)
         await recorded._request_bars(request)
         await recorded._request_quote_ticks(ticks_request(c0, c1))
-    assert len(bars.await_args_list) == 2
-    assert all(call.kwargs["source"] is calls.Source.TERMINAL for call in bars.await_args_list)
+    assert bars.await_count == 1
+    assert bars.await_args.kwargs["source"] is calls.Source.TERMINAL
     assert ticks.await_args.kwargs["source"] is calls.Source.TERMINAL
 
 

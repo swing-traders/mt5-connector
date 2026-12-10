@@ -9,6 +9,11 @@ name: publish-index
 
 on:
   workflow_call:
+    inputs:
+      publish:
+        description: Deploy the generated index to GitHub Pages.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -16,7 +21,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: ${{ inputs.publish && 'pages' || format('pages-dry-run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
@@ -65,3 +70,4 @@ jobs:
           path: site
 
       - uses: actions/deploy-pages@v4
+        if: inputs.publish

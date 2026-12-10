@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from exec_harness import STRATEGY_ID, TRADER_ID, RecordedExecClient, ours_deal
 from hub_double import HubDouble, eventually, zeroed
+from nautilus_trader.common import SocketState, SocketStateChanged
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.common.factories import OrderFactory
 from nautilus_trader.config import InstrumentProviderConfig
@@ -19,7 +20,7 @@ from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.data.engine import DataEngine
 from nautilus_trader.data.messages import RequestBars, SubscribeBars, SubscribeQuoteTicks
 from nautilus_trader.execution.messages import SubmitOrder
-from nautilus_trader.model.data import BarType
+from nautilus_trader.model.data import Bar, BarType, MarkPriceUpdate, QuoteTick
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.identifiers import ClientId, InstrumentId
 from nautilus_trader.model.objects import Price, Quantity
@@ -679,7 +680,7 @@ async def test_a_prewrite_recovery_refusal_publishes_nothing_and_leaves_placed_o
     assert len(node.hub.asked(Call.SUBMIT)) == 1
 
 
-async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_asks_outcomes_once(
+async def test_one_reconnect_resends_the_wanted_set_publishes_and_asks_outcomes_once(
     node,
     monkeypatch,
 ):
@@ -699,6 +700,10 @@ async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_
     await _subscribe_minute_bars(node)
     await node.stop_placed()
     await asyncio.wait_for(order_received.wait(), timeout=calls.COMMAND_DEADLINE_S)
+    reconnected = []
+    node.data._msgbus.subscribe(
+        topic="events.system.SocketStateChanged.*", handler=reconnected.append
+    )
     node.hub.unanswered.add(Call.ACCOUNT_INFO)
     loop = asyncio.get_running_loop()
     refresh_id = node.conn.session._next_request_id
@@ -716,13 +721,68 @@ async def test_one_reconnect_resends_the_wanted_set_starts_the_bar_recovery_and_
     assert sorted(node.hub.subscribed(1), key=str) == sorted(
         [TICKS, TRANSACTIONS, MINUTES], key=str
     )
-    assert MINUTE_BARS in node.data._recoveries
+    assert len(reconnected) == 1
+    assert reconnected[0].state == SocketState.CONNECTED
+    assert reconnected[0].endpoint == node.data._config.ws_url
     (outcomes,) = node.hub.asked(Call.OUTCOMES, connection=1)
     asked = calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)
     assert asked["request_ids"] == (STOP_REQUEST,)
 
     node.hub.unanswered.discard(Call.ACCOUNT_INFO)
     await eventually(lambda: not node.exec._account_owed, timeout=10)
+
+
+async def test_shared_session_publishes_each_reconnect_before_its_first_live_bar_and_tick(
+    node, monkeypatch
+):
+    await _subscribe_minute_bars(node)
+    handed = []
+    node.data._msgbus.subscribe(topic="events.system.SocketStateChanged.*", handler=handed.append)
+    handle_data = node.data._handle_data
+
+    def recorded(data):
+        handed.append(data)
+        handle_data(data)
+
+    monkeypatch.setattr(node.data, "_handle_data", recorded)
+    assert handed == []
+    # The subscription clock is live; these pushed bars close in the future relative to it.
+    first_close = node.data._clock.timestamp_ns() // 1_000_000_000 + 60
+    for connection in (1, 2):
+        await drop(node.hub)
+        await eventually(
+            lambda connection=connection: len(node.hub.connections) == connection + 1
+            and len(node.hub.subscribed(connection)) == 3,
+            timeout=10,
+        )
+        closed = first_close + connection * 60
+        await node.hub.push(
+            binary.Bar(
+                "EURUSD",
+                MINUTES.timeframe,
+                {
+                    "time": closed - 60,
+                    "open": 1.085,
+                    "high": 1.09,
+                    "low": 1.08,
+                    "close": 1.088,
+                    "tick_volume": 10,
+                    "spread": 2,
+                    "real_volume": 0,
+                    "time_close": closed,
+                },
+            )
+        )
+        await node.ticks()
+        await eventually(lambda connection=connection: len(handed) == connection * 4)
+        assert [type(item) for item in handed] == [
+            SocketStateChanged,
+            Bar,
+            QuoteTick,
+            MarkPriceUpdate,
+        ] * connection
+        assert handed[(connection - 1) * 4].endpoint == node.data._config.ws_url
+    assert node.hub.asked(Call.COPY_RATES_RANGE) == []
 
 
 # ── The execution client away ────────────────────────────────────────────────
