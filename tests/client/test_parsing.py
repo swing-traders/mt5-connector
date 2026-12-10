@@ -6,11 +6,7 @@ from decimal import Decimal
 import numpy as np
 import pytest
 from nautilus_trader.model.data import Bar, BarType, QuoteTick
-from nautilus_trader.model.enums import (
-    BarAggregation,
-    MarketStatusAction,
-    market_status_action_to_str,
-)
+from nautilus_trader.model.enums import BarAggregation
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 from nautilus_trader.model.instruments import Cfd
 from nautilus_trader.model.objects import Price, Quantity
@@ -98,26 +94,23 @@ class TestParseSymbolInfo:
         assert instrument(name="EURUSD").id == InstrumentId.from_str("EURUSD.MT5")
 
     @pytest.mark.parametrize(
-        ("raw_mode", "mode", "action"),
+        ("raw_mode", "mode", "tradeable"),
         [
-            (mirror.SYMBOL_TRADE_MODE_FULL, TradeMode.FULL, MarketStatusAction.TRADING),
-            (
-                mirror.SYMBOL_TRADE_MODE_DISABLED,
-                TradeMode.DISABLED,
-                MarketStatusAction.NOT_AVAILABLE_FOR_TRADING,
-            ),
-            (mirror.SYMBOL_TRADE_MODE_CLOSEONLY, TradeMode.CLOSEONLY, MarketStatusAction.PRE_CLOSE),
-            (mirror.SYMBOL_TRADE_MODE_LONGONLY, TradeMode.LONGONLY, MarketStatusAction.HALT),
-            (mirror.SYMBOL_TRADE_MODE_SHORTONLY, TradeMode.SHORTONLY, MarketStatusAction.HALT),
+            (mirror.SYMBOL_TRADE_MODE_FULL, TradeMode.FULL, True),
+            (mirror.SYMBOL_TRADE_MODE_DISABLED, TradeMode.DISABLED, False),
+            (mirror.SYMBOL_TRADE_MODE_CLOSEONLY, TradeMode.CLOSEONLY, False),
+            (mirror.SYMBOL_TRADE_MODE_LONGONLY, TradeMode.LONGONLY, False),
+            (mirror.SYMBOL_TRADE_MODE_SHORTONLY, TradeMode.SHORTONLY, False),
         ],
     )
-    def test_each_trade_mode_states_its_trading_action_beside_the_mode(
-        self, raw_mode, mode, action
+    def test_each_trade_mode_states_whether_it_is_tradeable_beside_the_mode(
+        self, raw_mode, mode, tradeable
     ):
         result = instrument(trade_mode=raw_mode)
 
         assert result.info["trade_mode"] == mode.value
-        assert result.info["trading"] == {"action": market_status_action_to_str(action)}
+        assert result.info["trading"] == {"tradeable": tradeable}
+        assert result.info["trading"]["tradeable"] is tradeable
 
     def test_an_unknown_trade_mode_is_still_refused(self):
         with pytest.raises(MT5InstrumentError, match="trade_mode 99999 is unknown"):

@@ -10,13 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, assert_never
 
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, MarkPriceUpdate, QuoteTick
-from nautilus_trader.model.enums import (
-    AssetClass,
-    BarAggregation,
-    MarketStatusAction,
-    PriceType,
-    market_status_action_to_str,
-)
+from nautilus_trader.model.enums import AssetClass, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue
 from nautilus_trader.model.instruments import Cfd
 from nautilus_trader.model.objects import Price, Quantity
@@ -203,20 +197,6 @@ def trade_mode(info) -> TradeMode:
     return _member(info.trade_mode, _TRADE_MODES, "trade_mode")
 
 
-def _trading_action(mode: TradeMode) -> MarketStatusAction:
-    match mode:
-        case TradeMode.FULL:
-            return MarketStatusAction.TRADING
-        case TradeMode.DISABLED:
-            return MarketStatusAction.NOT_AVAILABLE_FOR_TRADING
-        case TradeMode.CLOSEONLY:
-            return MarketStatusAction.PRE_CLOSE
-        case TradeMode.LONGONLY | TradeMode.SHORTONLY:
-            return MarketStatusAction.HALT
-        case unreachable:
-            assert_never(unreachable)
-
-
 def chart_mode(info) -> ChartMode:
     """The symbol's chart mode; raises MT5InstrumentError for a value the package lacks."""
     return _member(info.chart_mode, _CHART_MODES, "chart_mode")
@@ -319,7 +299,7 @@ def _definition(
             "filling_mode": info.filling_mode,
             "trade_calc_mode": kind.value,
             "trade_mode": trade_mode(info).value,
-            "trading": {"action": market_status_action_to_str(_trading_action(trade_mode(info)))},
+            "trading": {"tradeable": trade_mode(info) == TradeMode.FULL},
             "trade_stops_level": info.trade_stops_level,
             "trade_freeze_level": info.trade_freeze_level,
             "volume_limit": info.volume_limit,
