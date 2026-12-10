@@ -1,6 +1,5 @@
 """The one owned spawner terminal every spawner live case of a run shares."""
 
-import asyncio
 import os
 import subprocess
 import uuid
@@ -20,7 +19,7 @@ from certification import (
 
 from functional.__main__ import confirm_flat
 from functional.pytest_gate import pytest_configure as pytest_configure
-from functional.runtime import BASES, Runtime
+from functional.runtime import BASES, Runtime, run_sync
 from functional.settings import Redactor, load, write
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,7 +94,7 @@ def shared_spawner_terminal(directory):
         port = int(runtime.command("podman", "port", name, "9000/tcp").strip().rsplit(":", 1)[1])
         runtime.authorized(name, values["MT5_SERVER"])
         runtime.healthy(name, port)
-        asyncio.run(confirm_flat(runtime, port))
+        run_sync(confirm_flat(runtime, port))
         for source in (
             ROOT / "tests/live/chart_probe.mq5",
             ROOT / "tools/cert_chart_map.mq5",
@@ -193,7 +192,7 @@ def shared_spawner_terminal(directory):
                         if probe:
                             (directory / "probe.tsv").write_text(probe)
                 finally:
-                    asyncio.run(confirm_flat(runtime, port))
+                    run_sync(confirm_flat(runtime, port))
         finally:
             try:
                 try:
