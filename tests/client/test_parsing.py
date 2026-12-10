@@ -6,7 +6,11 @@ from decimal import Decimal
 import numpy as np
 import pytest
 from nautilus_trader.model.data import Bar, BarType, QuoteTick
-from nautilus_trader.model.enums import BarAggregation
+from nautilus_trader.model.enums import (
+    BarAggregation,
+    MarketStatusAction,
+    market_status_action_to_str,
+)
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 from nautilus_trader.model.instruments import Cfd
 from nautilus_trader.model.objects import Price, Quantity
@@ -14,8 +18,10 @@ from venue_doubles import account_info, relayed_sessions, symbol_info, symbol_ma
 
 from mt5connector.client.connection import AccountSnapshot
 from mt5connector.client.constants import MT5_VENUE
+from mt5connector.client.errors import MT5InstrumentError
 from mt5connector.client.parsing import (
     _MT5_TIMEFRAME_MAP,
+    TradeMode,
     parse_quote_tick,
     parse_symbol_info,
     venue_bar,
@@ -90,6 +96,32 @@ class TestParseSymbolInfo:
 
     def test_the_default_venue_builds_the_symbol_at_mt5(self):
         assert instrument(name="EURUSD").id == InstrumentId.from_str("EURUSD.MT5")
+
+    @pytest.mark.parametrize(
+        ("raw_mode", "mode", "action"),
+        [
+            (mirror.SYMBOL_TRADE_MODE_FULL, TradeMode.FULL, MarketStatusAction.TRADING),
+            (
+                mirror.SYMBOL_TRADE_MODE_DISABLED,
+                TradeMode.DISABLED,
+                MarketStatusAction.NOT_AVAILABLE_FOR_TRADING,
+            ),
+            (mirror.SYMBOL_TRADE_MODE_CLOSEONLY, TradeMode.CLOSEONLY, MarketStatusAction.PRE_CLOSE),
+            (mirror.SYMBOL_TRADE_MODE_LONGONLY, TradeMode.LONGONLY, MarketStatusAction.HALT),
+            (mirror.SYMBOL_TRADE_MODE_SHORTONLY, TradeMode.SHORTONLY, MarketStatusAction.HALT),
+        ],
+    )
+    def test_each_trade_mode_states_its_trading_action_beside_the_mode(
+        self, raw_mode, mode, action
+    ):
+        result = instrument(trade_mode=raw_mode)
+
+        assert result.info["trade_mode"] == mode.value
+        assert result.info["trading"] == {"action": market_status_action_to_str(action)}
+
+    def test_an_unknown_trade_mode_is_still_refused(self):
+        with pytest.raises(MT5InstrumentError, match="trade_mode 99999 is unknown"):
+            instrument(trade_mode=99999)
 
 
 # ═════════════════════════════════════════════════════════════════════════════

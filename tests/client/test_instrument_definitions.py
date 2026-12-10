@@ -329,6 +329,7 @@ async def test_the_info_carries_the_venue_facts_and_bar_calendar(venue):
         "filling_mode": 3,
         "trade_calc_mode": "FOREX",
         "trade_mode": "FULL",
+        "trading": {"action": "TRADING"},
         "trade_stops_level": 10,
         "trade_freeze_level": 5,
         "volume_limit": 50.0,
