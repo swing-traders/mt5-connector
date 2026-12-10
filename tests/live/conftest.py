@@ -62,6 +62,8 @@ def shared_spawner_terminal(directory):
     port = None
     control = None
     network_created = False
+    logs_saved = False
+    stop_failure = None
     try:
         runtime.command("podman", "network", "create", network)
         network_created = True
@@ -191,22 +193,40 @@ def shared_spawner_terminal(directory):
                         if probe:
                             (directory / "probe.tsv").write_text(probe)
                 finally:
-                    try:
-                        asyncio.run(confirm_flat(runtime, port))
-                    finally:
-                        with (directory / "terminal-hub.log").open("w") as output:
-                            subprocess.run(
-                                ["podman", "logs", name],
-                                stdout=output,
-                                stderr=subprocess.STDOUT,
-                                check=True,
-                            )
+                    asyncio.run(confirm_flat(runtime, port))
         finally:
             try:
-                runtime.cleanup()
+                try:
+                    if name in runtime.containers:
+                        try:
+                            runtime.stop(name)
+                        except (RuntimeError, subprocess.TimeoutExpired) as failure:
+                            stop_failure = failure
+                        try:
+                            with (directory / "terminal-hub.log").open("w") as output:
+                                subprocess.run(
+                                    ["podman", "logs", name],
+                                    stdout=output,
+                                    stderr=subprocess.STDOUT,
+                                    check=True,
+                                )
+                        except (OSError, subprocess.SubprocessError) as failure:
+                            if stop_failure is None:
+                                raise RuntimeError(
+                                    f"{name}: container log save failed; stopped container kept"
+                                ) from failure
+                        else:
+                            logs_saved = True
+                finally:
+                    if logs_saved or stop_failure is not None:
+                        try:
+                            runtime.cleanup()
+                        finally:
+                            if stop_failure is not None:
+                                raise stop_failure
             finally:
                 try:
-                    if network_created:
+                    if network_created and (stop_failure is not None or not runtime.containers):
                         runtime.command("podman", "network", "rm", network)
                 finally:
                     try:

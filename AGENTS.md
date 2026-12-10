@@ -399,6 +399,7 @@ Measured on IC Markets and Bybit MT5 terminals, and none of it in the vendor's d
 
 ### Charts
 
+- **Chart property reads wait on the target chart's queue without a bound** (MQL5 reference, `ChartGetString`/`ChartGetInteger`). The spawner identifies charts from the EAs' temporary terminal-global markers and reads no chart property. A chart it closed stays out of identification until the terminal no longer lists it.
 - **At most `CHARTS_MAX` (100) charts are open at once** (MQL5 reference), the spawner's included; `ChartOpen` past it returns 0. A symbol in use holds two charts, the publisher's and, while its history is read, the history chart; the symbols in use at once stay below half of it.
 - **A chart open that fails is reported at once.** The spawner serves one open and one close per pass and answers `chart_opened` or `chart_failed` with the failing call's error. A read needing the failed chart is refused `ea_error` carrying that MQL error, and a command is refused `not_served`; a refusal never starts a consumer's deferral loop.
 - **An EA answered `duplicate` closes its own chart; the spawner first outlasts a stale connection**: it says hello again every `ReconnectIntervalSec` and closes its chart only when still refused `HubPingTimeoutSec`, the longest the hub takes to drop a dead connection while its writes to it drain, after its first refusal.

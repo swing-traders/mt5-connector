@@ -1,5 +1,7 @@
 #property strict
 
+#include <hub_wire.mqh>
+
 void OnStart()
 {
     const int file = FileOpen("certification-chart-map.tsv",
@@ -12,8 +14,21 @@ void OnStart()
     }
     FileWrite(file, "chart", "symbol", "role", "window");
     for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
-        FileWrite(file, chart, ChartSymbol(chart), ChartGetString(chart, CHART_COMMENT),
-                  ChartGetInteger(chart, CHART_WINDOW_HANDLE));
+    {
+        const string prefix = "mt5c|" + (string)chart + "|";
+        const int total = GlobalVariablesTotal();
+        for (int i = 0; i < total; i++)
+        {
+            const string name = GlobalVariableName(i);
+            double role;
+            if (StringFind(name, prefix) == 0 && GlobalVariableGet(name, role))
+            {
+                FileWrite(file, chart, StringSubstr(name, StringLen(prefix)),
+                          "ticks " + ChartRoleName((ENUM_CHART_ROLE)(int)role),
+                          ChartGetInteger(chart, CHART_WINDOW_HANDLE));
+            }
+        }
+    }
     FileFlush(file);
     FileClose(file);
 }

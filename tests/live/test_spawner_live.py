@@ -228,6 +228,19 @@ async def test_loaded_spawner_passes(scenario):
         print(json.dumps({"stray": stray_symbol, "chart_samples": evidence}), flush=True)
         assert set(held) <= set(listed_charts(rows).values()), log
         assert stray.chart not in listed_charts(rows), log
+        released_at = time.time()
+    await with_chart_service(
+        url,
+        until(
+            control.observations,
+            lambda rows: len(listed_charts(rows)) == 3,
+            SAFETY_TIMEOUT_S,
+            "the loaded terminal's publisher cleanup",
+        ),
+    )
+    await chart_service(url)
+    log = await control.caught_up_log(released_at)
+    assert "pong is overdue" not in log, log
 
 
 @pytest.mark.category(Category.CHART_CEILING)
