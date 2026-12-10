@@ -9,6 +9,8 @@ import sys
 import prepare_tickgen
 import pytest
 
+pytestmark = pytest.mark.unit
+
 
 class Started(Exception):
     """A container command the driver reached."""

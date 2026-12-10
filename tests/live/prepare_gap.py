@@ -11,6 +11,7 @@ from pathlib import Path
 import prepare_tickgen
 import tickgen_gap
 
+from functional.__main__ import confirm_flat
 from functional.runtime import BASES, Runtime
 from functional.session import connected
 from functional.settings import Redactor, load, write
@@ -166,30 +167,37 @@ def prepare(arguments, runtime, values):
         prepare_tickgen.start_candidate(
             arguments.image, arguments.name, env_file, volume, arguments.port
         )
-        runtime.healthy(arguments.name, arguments.port)
-        completion = asyncio.run(completed(runtime, arguments.port, symbol))
-        deadline = time.monotonic() + 60
-        persisted = record(runtime, arguments.name, symbol)
-        while persisted is None or Outcome(persisted["outcome"]) is not Outcome.DOWNLOADED:
-            if time.monotonic() > deadline:
-                raise TimeoutError("hub did not persist its completed gap re-sync")
-            time.sleep(0.1)
+        try:
+            asyncio.run(confirm_flat(runtime, arguments.port))
+            runtime.healthy(arguments.name, arguments.port)
+            completion = asyncio.run(completed(runtime, arguments.port, symbol))
+            deadline = time.monotonic() + 60
             persisted = record(runtime, arguments.name, symbol)
-        (output / "completed-resync.json").write_text(json.dumps(persisted, indent=2) + "\n")
-        (output / "initial-hub.log").write_text(logs(runtime, arguments.name))
-        print("GAP_HUB_RESYNC_COMPLETED " + json.dumps(completion), flush=True)
-        prepare_tickgen.podman("stop", "--time", "190", arguments.name)
-        prepare_tickgen.podman("rm", arguments.name)
-        snapshot = native(
-            runtime, arguments.image, arguments.name, env_file, volume, output, Mode.RELOAD
-        )
-        prepare_tickgen.start_candidate(
-            arguments.image, arguments.name, env_file, volume, arguments.port
-        )
-        runtime.healthy(arguments.name, arguments.port)
-        tickgen_gap.no_repeat_resync(logs(runtime, arguments.name), symbol)
-        if record(runtime, arguments.name, symbol) != persisted:
-            raise RuntimeError("hub changed its completed re-sync record after native tick reload")
+            while persisted is None or Outcome(persisted["outcome"]) is not Outcome.DOWNLOADED:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("hub did not persist its completed gap re-sync")
+                time.sleep(0.1)
+                persisted = record(runtime, arguments.name, symbol)
+            (output / "completed-resync.json").write_text(json.dumps(persisted, indent=2) + "\n")
+            (output / "initial-hub.log").write_text(logs(runtime, arguments.name))
+            print("GAP_HUB_RESYNC_COMPLETED " + json.dumps(completion), flush=True)
+            prepare_tickgen.podman("stop", "--time", "190", arguments.name)
+            prepare_tickgen.podman("rm", arguments.name)
+            snapshot = native(
+                runtime, arguments.image, arguments.name, env_file, volume, output, Mode.RELOAD
+            )
+            prepare_tickgen.start_candidate(
+                arguments.image, arguments.name, env_file, volume, arguments.port
+            )
+            runtime.healthy(arguments.name, arguments.port)
+            tickgen_gap.no_repeat_resync(logs(runtime, arguments.name), symbol)
+            if record(runtime, arguments.name, symbol) != persisted:
+                raise RuntimeError(
+                    "hub changed its completed re-sync record after native tick reload"
+                )
+        except BaseException:
+            asyncio.run(confirm_flat(runtime, arguments.port))
+            raise
     reference = output / "reference"
     reference.mkdir()
     for target, source in (("gap-ticks.csv", "native-ticks.csv"), ("gap-bars.csv", "bars.csv")):

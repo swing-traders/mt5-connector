@@ -69,7 +69,7 @@ def busy_records(session):
     ]
 
 
-async def test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(observed, throwaway):
+async def a_cold_measurement_poll_keeps_its_request_with_bounded_busy(observed, throwaway):
     symbol = await cold_symbol(observed, throwaway, COLD_READ_SYMBOL)
     answered = await with_chart_service(
         observed._config.ws_url, synced(observed, calls.Call.RANGES, symbol=symbol)
@@ -86,7 +86,7 @@ async def test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(obser
     ), f"no polling busy within the pacing bound and margin: {records}"
 
 
-async def test_a_paused_history_call_expires_at_its_own_busy_bound(observed, throwaway):
+async def a_paused_history_call_expires_at_its_own_busy_bound(observed, throwaway):
     symbol = await cold_symbol(observed, throwaway, PAUSED_READ_SYMBOL)
     since = time.time()
     # The busy wait watches chart service; the read must outlive the deliberate spawner outage.

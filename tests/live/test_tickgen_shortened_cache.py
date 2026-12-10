@@ -13,10 +13,13 @@ import pytest
 from certification import with_chart_service
 from tickgen_reference import REFERENCE
 
+from functional.categories import Category
 from mt5connector.client.config import MT5Config
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import calls, mirror
 from mt5connector.wire.history_wire import Series
+
+pytestmark = pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 
 CHECKOUT = Path(__file__).resolve().parents[2]
 SYMBOL = os.environ.get("MT5_LIVE_HUB_SYMBOL")

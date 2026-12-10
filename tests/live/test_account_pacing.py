@@ -5,11 +5,13 @@ import time
 from contextlib import asynccontextmanager
 
 import numpy as np
+import pytest
 import websockets
 from certification import COLD_READ_SYMBOL, SAFETY_TIMEOUT_S, synced, until, with_chart_service
 from test_hub_live import DAY_S, MAGIC, SYMBOL, verdict_of
 from test_spawner_live import scenario as scenario
 
+from functional.categories import Category
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import (
     ChartRole,
@@ -19,6 +21,8 @@ from mt5connector.wire.push_wire import (
     Stream,
     Subscription,
 )
+
+pytestmark = pytest.mark.category(Category.COLD_HISTORY, order=3)
 
 
 async def answer(reader, request_id):

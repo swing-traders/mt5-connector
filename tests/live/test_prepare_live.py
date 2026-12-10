@@ -10,6 +10,8 @@ import pytest
 
 from mt5connector.wire.broker_clock import BrokerClock
 
+pytestmark = pytest.mark.unit
+
 FIRST = int(datetime(2026, 11, 20, tzinfo=UTC).timestamp())
 START = int(datetime(2026, 11, 25, 9, 45, tzinfo=UTC).timestamp())
 END = int(datetime(2026, 11, 30, 9, 45, tzinfo=UTC).timestamp())

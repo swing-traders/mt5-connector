@@ -1,5 +1,6 @@
 """The worked native doji retains a direction-sensitive path."""
 
+import pytest
 from test_tickgen_history import (
     CLOCK,
     WEEKS,
@@ -12,6 +13,8 @@ from test_tickgen_history import (
 )
 
 from functional.history import materialize
+
+pytestmark = pytest.mark.unit
 
 
 def test_registered_worked_doji_is_rising_and_matches_native_ticks(tmp_path):

@@ -16,6 +16,7 @@ from test_hub_live import refused_order
 from test_spawner_live import never_charted
 from test_spawner_live import scenario as scenario
 
+from functional.categories import Category
 from functional.execution_burst import (
     ALLOWANCE_US,
     Burst,
@@ -47,6 +48,7 @@ def burst_for(control, url, *, nodes, symbols, rounds):
     )
 
 
+@pytest.mark.category(Category.EXECUTION)
 async def test_execution_burst_five_nodes_ten_symbols_three_rounds(spawner_terminal):
     url, control = spawner_terminal
     burst = burst_for(control, url, nodes=5, symbols=10, rounds=3)
@@ -63,6 +65,7 @@ async def test_execution_burst_five_nodes_ten_symbols_three_rounds(spawner_termi
             await burst.disconnect()
 
 
+@pytest.mark.category(Category.EXECUTION)
 async def test_execution_market_submit_while_another_node_adds_a_timeframe(spawner_terminal):
     url, control = spawner_terminal
     burst = burst_for(control, url, nodes=2, symbols=1, rounds=1)
@@ -91,6 +94,7 @@ async def test_execution_market_submit_while_another_node_adds_a_timeframe(spawn
             await burst.disconnect()
 
 
+@pytest.mark.category(Category.TERMINAL_DISRUPTIONS)
 async def test_execution_refuses_after_its_keepalive_expires_then_recovers(scenario):
     session, _, control, url = scenario
     symbol = (await symbols_for(session, 1, control))[0]
@@ -123,6 +127,7 @@ async def test_execution_refuses_after_its_keepalive_expires_then_recovers(scena
     assert (await session.deferring(calls.Call.ACCOUNT_INFO)).result.trade_allowed
 
 
+@pytest.mark.category(Category.EXECUTION)
 async def test_execution_submit_is_served_during_a_publishers_cold_count(scenario):
     session, owner, control, url = scenario
     symbol = await never_charted(session, control)
@@ -167,6 +172,7 @@ async def test_execution_submit_is_served_during_a_publishers_cold_count(scenari
         await session.unsubscribe(Subscription(Stream.TICKS, symbol))
 
 
+@pytest.mark.category(Category.TERMINAL_DISRUPTIONS)
 async def test_execution_refuses_while_the_broker_clock_is_unverified(scenario):
     session, _, control, url = scenario
     symbol = (await symbols_for(session, 1, control))[0]
@@ -206,6 +212,7 @@ async def test_execution_refuses_while_the_broker_clock_is_unverified(scenario):
         await connection.disconnect()
 
 
+@pytest.mark.category(Category.EXECUTION)
 async def test_execution_missing_tickets_return_the_terminals_verdict(scenario):
     session, _, _, _ = scenario
     cancelled = await session.cancel(symbol="BTCUSD.a", magic=0, tickets=(2**63 - 1,))
@@ -224,6 +231,7 @@ async def test_execution_missing_tickets_return_the_terminals_verdict(scenario):
         assert row.error != 0 or row.result["retcode"] > 0, row
 
 
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_waits_deferred_chart_read_and_failed_chart_are_answered(scenario):
     session, _, control, url = scenario
     symbol = "__connector_missing_symbol__"
@@ -258,6 +266,7 @@ async def test_waits_deferred_chart_read_and_failed_chart_are_answered(scenario)
     assert f"cannot open the publisher chart of {symbol}" in log, log
 
 
+@pytest.mark.category(Category.EXECUTION)
 async def test_waits_client_connects_as_a_fresh_hub_starts():
     image = os.environ.get("MT5_IMAGE_TEST")
     private = os.environ.get("MT5_FUNCTIONAL_ENV_FILE")

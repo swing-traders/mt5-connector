@@ -29,3 +29,19 @@ module.exports = async function approvedHead(github, context, expected) {
   if (expected && sha !== expected) throw new Error("The approved commit is no longer current");
   return sha;
 };
+
+module.exports.result = function categoryResult(selected, all, jobs, certification) {
+  const latest = new Map();
+  for (const job of jobs) {
+    if (!latest.has(job.name) || latest.get(job.name).id < job.id) latest.set(job.name, job);
+  }
+  const failed = selected.filter(
+    category => latest.get(`functional (${category})`)?.conclusion !== "success",
+  );
+  const missing = all.filter(category => !selected.includes(category));
+  return {
+    passed: certification === "success" && failed.length === 0 && missing.length === 0,
+    failed,
+    missing,
+  };
+};

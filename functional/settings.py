@@ -52,3 +52,12 @@ class Redactor:
         for value in sorted(self._hidden, key=len, reverse=True):
             text = text.replace(value, "[redacted]")
         return text
+
+    def directory(self, directory: Path) -> None:
+        for path in directory.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                for value in sorted(self._hidden, key=len, reverse=True):
+                    for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+                        data = data.replace(value.encode(encoding), "[redacted]".encode(encoding))
+                path.write_bytes(data)

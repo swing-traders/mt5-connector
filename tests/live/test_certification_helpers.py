@@ -44,6 +44,8 @@ from test_hub_certification import (
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import ChartRole
 
+pytestmark = pytest.mark.unit
+
 
 @pytest.fixture
 def probe_control(monkeypatch, tmp_path):
@@ -98,7 +100,7 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     async def flat(owner, port):
         assert owner is runtime and port == 9000
         events.append("flat")
-        if flat_failure:
+        if flat_failure and len(events) == 2:
             raise RuntimeError("account is not flat")
 
     monkeypatch.setattr(live_fixtures, "confirm_flat", flat)
@@ -109,7 +111,7 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     log_bytes = b"terminal line\nhub line\n" * 1024
 
     def save_logs(arguments, *, stdout, stderr, check):
-        assert events == ["flat"]
+        assert events == ["flat", "flat"]
         assert arguments == ["podman", "logs", runtime.containers[0]]
         assert stderr is subprocess.STDOUT and check
         stdout.buffer.write(log_bytes)
@@ -129,11 +131,29 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     else:
         with pytest.raises(StopIteration):
             next(terminal)
-    assert events == ["flat", "logs"]
+    assert events == ["flat", "flat", "logs"]
     assert (tmp_path / "terminal-hub.log").read_bytes() == log_bytes
     assert (tmp_path / "probe.tsv").read_text() == "probe rows\n"
     assert not (tmp_path / "private.env").exists()
     runtime.cleanup.assert_called_once_with()
+
+
+@pytest.mark.parametrize("spawner_terminal_category", [False, True])
+def test_a_spawner_terminal_category_takes_the_shared_terminal_whatever_its_narrowing(
+    monkeypatch, spawner_terminal_category
+):
+    requested = []
+    if spawner_terminal_category:
+        monkeypatch.setenv("MT5_FUNCTIONAL_SPAWNER_TERMINAL", "1")
+    else:
+        monkeypatch.delenv("MT5_FUNCTIONAL_SPAWNER_TERMINAL", raising=False)
+    live_fixtures.shared_terminal_flatten.__wrapped__(
+        SimpleNamespace(getfixturevalue=requested.append)
+    )
+    if spawner_terminal_category:
+        assert requested == ["spawner_terminal"]
+    else:
+        assert requested == []
 
 
 @pytest.fixture(
@@ -1088,7 +1108,7 @@ async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypa
     elif case == "re-sync":
         reading = hub_certification.fresh_publisher_after_history_read((session, object()), control)
     else:
-        reading = first_tick.test_the_stores_first_tick_is_measured_against_the_m1_frame(
+        reading = first_tick.the_stores_first_tick_is_measured_against_the_m1_frame(
             (session, object()), control
         )
     with pytest.raises(AssertionError, match="reads history only on ACX.MAD, ARM.NAS.a"):
@@ -1267,7 +1287,7 @@ async def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(
         "synced",
         AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(first_tick=1))),
     )
-    reading = history_busy.test_a_cold_measurement_poll_keeps_its_request_with_bounded_busy(
+    reading = history_busy.a_cold_measurement_poll_keeps_its_request_with_bounded_busy(
         session, object()
     )
     if accepted:

@@ -24,6 +24,7 @@ from certification import health, observed_pending, with_chart_service
 from certification import synced as history_answer
 from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
+from functional.categories import Category
 from mt5connector.client.config import MT5Config
 from mt5connector.client.errors import InvalidWindow
 from mt5connector.client.hub import Answered, HubSession
@@ -43,7 +44,10 @@ HUB_URL = os.environ.get("MT5_LIVE_HUB_URL", "ws://127.0.0.1:9000")
 CAPPED_HUB_URL = os.environ.get("MT5_LIVE_CAPPED_HUB_URL", "ws://127.0.0.1:9001")
 SYMBOL = os.environ.get("MT5_LIVE_HUB_SYMBOL")
 
-pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
+pytestmark = [
+    pytest.mark.category(Category.HUB_READS),
+    pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set"),
+]
 
 Call = calls.Call
 # How long a call may stay deferred while the clock verifies or a chart opens.
