@@ -310,6 +310,7 @@ class Job:
             else:
                 matched = selects(arguments, environment)
             if matched:
+                (self.output / category / stage).mkdir(parents=True, exist_ok=True)
                 ran_pytest = True
                 self.runtime.stream(
                     [

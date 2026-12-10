@@ -2,6 +2,7 @@
 before any case and again at its end, its containers removed whatever failed."""
 
 import importlib.util
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 from functional import __main__ as functional
 from functional.categories import Category
+from functional.runtime import Runtime
 
 MAIN_PORT = 9000
 GAP_PORT = 9100
@@ -206,6 +208,39 @@ def test_test_ids_narrow_only_the_stage_whose_files_hold_them(monkeypatch, tmp_p
     assert SHORTENED not in arguments
     assert arguments[arguments.index("--category") + 1] == Category.HISTORY_ACCEPTANCE
     assert "-x" in arguments
+
+
+def test_a_pytest_stage_provides_a_working_nested_basetemp(tmp_path):
+    source = tmp_path / "test_nested.py"
+    source.write_text(
+        "import pytest\n"
+        "from functional.categories import Category\n\n"
+        "@pytest.mark.category(Category.CHART_LOAD)\n"
+        "def test_temporary_directory(tmp_path_factory):\n"
+        "    directory = tmp_path_factory.mktemp('nested')\n"
+        "    (directory / 'proof.txt').write_text('fixture ran')\n"
+    )
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(functional.ROOT),
+        "PYTEST_PLUGINS": "functional.pytest_gate",
+    }
+    output = tmp_path / "run"
+    job = functional.Job(
+        values={},
+        runtime=Runtime(lambda text: text),
+        image="unused",
+        stem="unused",
+        output=output,
+        environment=environment,
+        env_file=tmp_path / "unused",
+        pytest_args=(),
+    )
+
+    job.pytest(Category.CHART_LOAD, "live", (str(source),), environment)
+
+    assert job.tested
+    assert (output / "chart-load/live/pytest/nested0/proof.txt").read_text() == "fixture ran"
 
 
 @pytest.mark.parametrize(
