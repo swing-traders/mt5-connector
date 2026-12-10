@@ -18,5 +18,9 @@ extend-exclude = "scripts/"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q -ra"
+addopts = "-q -ra --strict-markers"
+markers = [
+    "category(name, order=0): functional job and run order",
+    "unit: terminal-free helper test",
+]
 asyncio_mode = "auto"
