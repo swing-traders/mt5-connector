@@ -1,11 +1,13 @@
 """Owned Podman containers, redacted process output, and authenticated boot checks."""
 
+import asyncio
 import json
 import re
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import ROOT
@@ -13,6 +15,12 @@ from . import ROOT
 BASES = "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5/Bases"
 PERMISSIONS = "trading allowed: terminal=true, expert=true"
 SERVER_SELECTED = "the Login server dropdown selected the requested trade server"
+
+
+def run_sync(coroutine):
+    """Complete a coroutine on a worker's fresh loop, even when the caller has a loop."""
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return worker.submit(asyncio.run, coroutine).result()
 
 
 class Runtime:

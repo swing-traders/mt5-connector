@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -87,6 +88,48 @@ def owned_terminal(monkeypatch, tmp_path):
         MagicMock(return_value=(HTTPStatus.OK, {"result": {"spawner": True}})),
     )
     return runtime, SimpleNamespace(mktemp=lambda name: tmp_path)
+
+
+async def test_shared_terminal_flattens_and_cleans_up_inside_a_running_loop(
+    monkeypatch, tmp_path, owned_terminal
+):
+    runtime, _factory = owned_terminal
+    caller_thread = threading.get_ident()
+    caller_loop = asyncio.get_running_loop()
+    loops = []
+    events = []
+
+    async def flat(owner, port):
+        assert owner is runtime and port == 9000
+        assert threading.get_ident() != caller_thread
+        loop = asyncio.get_running_loop()
+        assert loop is not caller_loop
+        loops.append(loop)
+        await asyncio.sleep(0)
+        events.append("flat")
+
+    def save_logs(arguments, *, stdout, stderr, check):
+        stdout.write("terminal log\n")
+        events.append("logs")
+
+    def cleanup():
+        events.append("cleanup")
+        runtime.containers.clear()
+
+    monkeypatch.setattr(live_fixtures, "confirm_flat", flat)
+    monkeypatch.setattr(live_fixtures.subprocess, "run", save_logs)
+    runtime.cleanup.side_effect = cleanup
+    with live_fixtures.shared_spawner_terminal(tmp_path) as (url, _control):
+        assert url == "ws://127.0.0.1:9000"
+        assert events == ["flat"]
+        events.append("case")
+    assert events == ["flat", "case", "flat", "logs", "cleanup"]
+    assert len(loops) == 2 and loops[0] is not loops[1]
+    assert all(loop.is_closed() for loop in loops)
+    assert not (tmp_path / "private.env").exists()
+    assert (tmp_path / "terminal-hub.log").read_text() == "terminal log\n"
+    assert any(call.args[1:3] == ("network", "rm") for call in runtime.command.call_args_list)
+    assert asyncio.get_running_loop() is caller_loop
 
 
 @pytest.mark.parametrize("log_failure", [None, "read-error", "timeout"])
