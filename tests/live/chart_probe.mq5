@@ -1,6 +1,8 @@
 #property script_show_inputs
 #property strict
 
+#include <hub_wire.mqh>
+
 input string OutputFile = "connector-chart-probe.tsv";
 input string CommandsFile = "connector-chart-probe.commands.tsv";
 input uint SampleMilliseconds = 10;
@@ -397,10 +399,9 @@ void Commands()
         int count = 0;
         for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
         {
-            string expert;
-            if (ChartSymbol(chart) == symbol
-                && ChartGetString(chart, CHART_EXPERT_NAME, expert) && expert != ""
-                && ChartGetString(chart, CHART_COMMENT) == expert + " publisher")
+            double role;
+            const string marker = "mt5c|" + (string)chart + "|" + symbol;
+            if (GlobalVariableGet(marker, role) && role == ROLE_PUBLISHER)
             {
                 opened = chart;
                 count++;

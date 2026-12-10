@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import statistics
+import subprocess
 import tempfile
 import time
 import uuid
@@ -736,26 +737,44 @@ def main() -> None:
                 flat = asyncio.run(cleaned(burst))
                 print_decisive(burst)
         finally:
+            stop_failure = None
             if burst is not None:
-                log = runtime.redact(burst.logs())
-                sources = [line for line in log.splitlines() if "transaction from:" in line]
-                print("\n".join(sources), flush=True)
-                kept = ROOT / "scripts" / stem / "container.log"
-                kept.parent.mkdir(parents=True, exist_ok=True)
-                kept.write_text(log)
-                print(f"The container's log is kept at {kept}", flush=True)
+                try:
+                    runtime.stop(container)
+                except (RuntimeError, subprocess.TimeoutExpired) as failure:
+                    stop_failure = failure
+                try:
+                    log = runtime.redact(burst.logs())
+                    sources = [line for line in log.splitlines() if "transaction from:" in line]
+                    print("\n".join(sources), flush=True)
+                    kept = ROOT / "scripts" / stem / "container.log"
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    kept.write_text(log)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+                    if stop_failure is None:
+                        raise RuntimeError(
+                            f"{container}: container log save failed; stopped container kept"
+                        ) from failure
+                else:
+                    print(f"The container's log is kept at {kept}", flush=True)
             if flat:
                 try:
-                    runtime.cleanup()
+                    try:
+                        runtime.cleanup()
+                    finally:
+                        if built:
+                            runtime.command("podman", "image", "rm", *reversed(built))
                 finally:
-                    if built:
-                        runtime.command("podman", "image", "rm", *reversed(built))
+                    if stop_failure is not None:
+                        raise stop_failure
             else:
                 print(
                     f"The login may hold the test's exposure: {container} and its logs are kept "
                     "for the operator; run nothing further on the login.",
                     flush=True,
                 )
+                if stop_failure is not None:
+                    raise stop_failure
     if not passed:
         raise SystemExit(1)
     print("Burst test passed: every loaded entry within its unloaded baseline + 32 ms.")

@@ -44,10 +44,7 @@ input bool TimeOrders = false;
 // Service bound beyond the documented wait of a timeseries read (CopyRates, iTime, iBarShift):
 // https://www.mql5.com/en/docs/series/timeseries_access.
 #define BUSY_COPY_RATES_S 180
-// A chart property read (ChartGetString, ChartSymbol) waits on the chart's queued commands:
-// https://www.mql5.com/en/docs/chart_operations/chartgetstring.
-#define BUSY_CHART_READ_S 60
-// ChartOpen, ChartClose and SymbolSelect, which no MT5 page bounds: well past the slowest seen.
+// ChartOpen, ChartSymbol, ChartClose and SymbolSelect: service bound for terminal chart calls.
 #define BUSY_TERMINAL_CALL_S 30
 // Service bound; no wait is specified: https://www.mql5.com/en/docs/trading/historyselect.
 #define BUSY_HISTORY_SELECT_S 180
@@ -186,12 +183,12 @@ string g_chartFrameSymbols[];
 int g_chartFrameRounds[];
 
 // The charts the spawner closed that the terminal may still list, each with its symbol and when it
-// was closed, by GetTickCount64. A synchronous chart call on a chart being torn down blocks the
-// EA's thread, so no chart of the list is searched for its comment, and no frame of its symbol is
-// served while it is listed.
+// was closed, by GetTickCount64. A closing chart stays out of the cursor until it is unlisted;
+// only the symbol's open gate expires.
 long g_closingCharts[];
 string g_closingSymbols[];
 ulong g_closingSince[];
+bool g_closingGateReleased[];
 
 // Charts unallocated on the preceding cleanup round; a second sighting permits their close.
 long g_unallocatedSeen[];
@@ -225,6 +222,9 @@ long g_unallocatedThisRound[];
 // Last observed chart symbols, updated by opens and completed teardowns between cursor rounds.
 long g_knownCharts[];
 string g_knownSymbols[];
+struct ChartMarker { long chart; ENUM_CHART_ROLE role; string symbol; string name; };
+ChartMarker g_chartMarkers[];
+string g_chartMarker;
 long g_strayCharts[];
 long g_unreadCharts[];
 int g_identifyFailures = 0;
@@ -4081,10 +4081,43 @@ void ApplyWanted(const bool wantTicks, const ENUM_TIMEFRAMES &timeframes[])
 
 // ── The spawner's charts ─────────────────────────────────────────────────────────────────────────
 
-// The comment an EA sets on its chart, by which the spawner finds the chart of a role and symbol.
+// The chart comment is for the terminal GUI; identification reads terminal globals.
 string Marker(const ENUM_CHART_ROLE role)
 {
     return MQLInfoString(MQL_PROGRAM_NAME) + " " + ChartRoleName(role);
+}
+
+void ReadChartMarkers()
+{
+    ArrayResize(g_chartMarkers, 0);
+    const int total = GlobalVariablesTotal();
+    for (int i = 0; i < total; i++)
+    {
+        const string name = GlobalVariableName(i);
+        if (StringFind(name, "mt5c|") != 0)
+            continue;
+        const int separator = StringFind(name, "|", 5);
+        if (separator < 0)
+            continue;
+        double role;
+        if (GlobalVariableGet(name, role))
+        {
+            const int n = ArraySize(g_chartMarkers);
+            ArrayResize(g_chartMarkers, n + 1);
+            g_chartMarkers[n].chart = StringToInteger(StringSubstr(name, 5, separator - 5));
+            g_chartMarkers[n].role = (ENUM_CHART_ROLE)(int)role;
+            g_chartMarkers[n].symbol = StringSubstr(name, separator + 1);
+            g_chartMarkers[n].name = name;
+        }
+    }
+}
+
+int ChartMarkerIndex(const long chart)
+{
+    for (int i = 0; i < ArraySize(g_chartMarkers); i++)
+        if (g_chartMarkers[i].chart == chart)
+            return i;
+    return -1;
 }
 
 // The open positions and pending orders the account holds on the symbol.
@@ -4184,9 +4217,11 @@ void RememberClosing(const long chart, const string symbol)
     ArrayResize(g_closingCharts, n + 1);
     ArrayResize(g_closingSymbols, n + 1);
     ArrayResize(g_closingSince, n + 1);
+    ArrayResize(g_closingGateReleased, n + 1);
     g_closingCharts[n] = chart;
     g_closingSymbols[n] = symbol;
     g_closingSince[n] = GetTickCount64();
+    g_closingGateReleased[n] = false;
 }
 
 bool IsClosing(const long chart)
@@ -4201,7 +4236,7 @@ bool IsClosing(const long chart)
 bool HasClosingChart(const string symbol)
 {
     for (int i = 0; i < ArraySize(g_closingSymbols); i++)
-        if (g_closingSymbols[i] == symbol)
+        if (g_closingSymbols[i] == symbol && !g_closingGateReleased[i])
             return true;
     return false;
 }
@@ -4223,10 +4258,10 @@ void ForgetClosing(const int index)
     ArrayRemove(g_closingCharts, index, 1);
     ArrayRemove(g_closingSymbols, index, 1);
     ArrayRemove(g_closingSince, index, 1);
+    ArrayRemove(g_closingGateReleased, index, 1);
 }
 
-// Forget each chart the spawner closed once the terminal no longer lists it, or, still listed,
-// CHART_CLOSE_GONE_SECONDS after its close
+// A slow teardown releases its symbol's open gate without making the chart inspectable.
 void ForgetGoneClosing()
 {
     const ulong now = GetTickCount64();
@@ -4239,11 +4274,12 @@ void ForgetGoneClosing()
                 Push(g_goneSymbols, g_closingSymbols[i]);
             ForgetClosing(i);
         }
-        else if (now - g_closingSince[i] >= (ulong)CHART_CLOSE_GONE_SECONDS * 1000)
+        else if (!g_closingGateReleased[i]
+                 && now - g_closingSince[i] >= (ulong)CHART_CLOSE_GONE_SECONDS * 1000)
         {
             PrintFormat("ticks: chart %I64d of '%s' is still listed %d s after its close",
                         g_closingCharts[i], g_closingSymbols[i], CHART_CLOSE_GONE_SECONDS);
-            ForgetClosing(i);
+            g_closingGateReleased[i] = true;
         }
     }
 }
@@ -4289,22 +4325,13 @@ long UnallocatedChart(const string symbol)
 
 bool IdentifyChart(const long chart, const string symbol)
 {
-    string marker;
-    SendBusy(BUSY_CHART_READ_S);
-    ResetLastError();
-    if (!ChartGetString(chart, CHART_COMMENT, marker))
-        return false;
-    ENUM_CHART_ROLE roles[] = {ROLE_SPAWNER, ROLE_ACCOUNT, ROLE_PUBLISHER, ROLE_HISTORY,
-                               ROLE_EXECUTION};
-    for (int i = 0; i < ArraySize(roles); i++)
+    const int marker = ChartMarkerIndex(chart);
+    if (marker >= 0)
     {
-        if (marker == Marker(roles[i]))
-        {
-            RememberOpened(chart, roles[i], symbol);
-            PrintFormat("ticks: chart %I64d identified as the %s chart of '%s'", chart,
-                        ChartRoleName(roles[i]), symbol);
-            return true;
-        }
+        RememberOpened(chart, g_chartMarkers[marker].role, g_chartMarkers[marker].symbol);
+        PrintFormat("ticks: chart %I64d identified as the %s chart of '%s'", chart,
+                    ChartRoleName(g_chartMarkers[marker].role), g_chartMarkers[marker].symbol);
+        return true;
     }
     Push(g_strayCharts, chart);
     PrintFormat("ticks: chart %I64d identified as the unallocated chart of '%s'", chart, symbol);
@@ -4345,6 +4372,14 @@ void Push(string &values[], const string value)
 // Forgets the swept charts the terminal no longer lists, since it may reuse an id.
 void KeepListed(const long &listed[])
 {
+    for (int i = 0; i < ArraySize(g_chartMarkers); i++)
+    {
+        bool found = false;
+        for (int j = 0; j < ArraySize(listed) && !found; j++)
+            found = listed[j] == g_chartMarkers[i].chart;
+        if (!found)
+            GlobalVariableDel(g_chartMarkers[i].name);
+    }
     for (int i = ArraySize(g_sweptCharts) - 1; i >= 0; i--)
     {
         bool found = false;
@@ -4439,7 +4474,7 @@ void CleanupSymbol(const string symbol)
     }
 }
 
-// Finds an owned chart with no EA after a full cursor round has elapsed since its template apply.
+// A full round begun after the template apply must finish before an absent marker warrants retry.
 int CursorTemplateRetry()
 {
     if (g_cleanupPhase != CLEANUP_CHARTS || !g_cleanupStarted || g_cleanupChart == -1
@@ -4451,18 +4486,7 @@ int CursorTemplateRetry()
             && g_openedRoles[i] != ROLE_SPAWNER
             && g_openedTemplateRounds[i] + 1 < g_cleanupRound)
         {
-            SendBusy(BUSY_CHART_READ_S);
-            ResetLastError();
-            const string expert = ChartGetString(g_cleanupChart, CHART_EXPERT_NAME);
-            const int error = GetLastError();
-            if (error != 0)
-            {
-                Push(g_unreadCharts, g_cleanupChart);
-                g_cleanupReportRound = true;
-                PrintFormat("ticks: leaving chart %I64d unread after an expert name read failed: %d",
-                            g_cleanupChart, error);
-            }
-            else if (expert == "")
+            if (ChartMarkerIndex(g_cleanupChart) < 0)
                 return i;
         }
     }
@@ -4486,7 +4510,7 @@ bool InspectChart(const long chart)
     {
         if (known < 0)
         {
-            SendBusy(BUSY_CHART_READ_S);
+            SendBusy(BUSY_TERMINAL_CALL_S);
             ResetLastError();
             const string symbol = ChartSymbol(chart);
             if (symbol != "")
@@ -4536,6 +4560,7 @@ void Sweep()
         if (!g_cleanupStarted)
         {
             g_cleanupRound++;
+            ReadChartMarkers();
             g_cleanupChart = ChartFirst();
             g_cleanupStarted = true;
             g_cleanupListed = 0;
@@ -5257,6 +5282,19 @@ int OnInit()
     }
     if (!PodsPackToTheProtocol())
         return INIT_FAILED;
+    g_chartMarker = "mt5c|" + (string)ChartID() + "|" + _Symbol;
+    if (StringLen(g_chartMarker) > 63)
+    {
+        PrintFormat("ticks: terminal-global chart marker exceeds 63 characters: %d",
+                    StringLen(g_chartMarker));
+        return INIT_FAILED;
+    }
+    ResetLastError();
+    if (!GlobalVariableTemp(g_chartMarker) || GlobalVariableSet(g_chartMarker, (double)Role) == 0)
+    {
+        PrintFormat("ticks: terminal-global chart marker is not set: %d", GetLastError());
+        return INIT_FAILED;
+    }
     if (!ChartSetString(0, CHART_COMMENT, Marker(Role)))
         PrintFormat("ticks: the chart's role marker is not set: %d", GetLastError());
     if (Role == ROLE_SPAWNER)
@@ -5285,6 +5323,8 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+    if (g_chartMarker != "")
+        GlobalVariableDel(g_chartMarker);
     EventKillTimer();
     DropAllHistory();
     DropAllQueued();

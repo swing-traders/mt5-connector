@@ -1,10 +1,231 @@
+import importlib.util
 import json
+import subprocess
+import sys
+from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from functional.runtime import PERMISSIONS, SERVER_SELECTED, Runtime
 from functional.settings import Redactor
+
+
+@pytest.fixture(
+    params=[None, RuntimeError, subprocess.TimeoutExpired], ids=["stopped", "missing", "timeout"]
+)
+def stop_failure(request):
+    if request.param is RuntimeError:
+        return RuntimeError("container never started")
+    if request.param is subprocess.TimeoutExpired:
+        return subprocess.TimeoutExpired("podman stop", 210)
+    return None
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_burst_log_is_saved_before_removal(monkeypatch, tmp_path, save_fails, stop_failure):
+    from functional import execution_burst
+
+    runtime = Runtime(lambda text: text)
+    events = []
+    removed_images = []
+    monkeypatch.setattr(execution_burst, "ROOT", tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(execution_burst, "load", lambda path: {"MT5_SERVER": "test-server"})
+    monkeypatch.setattr(execution_burst, "write", lambda *args: None)
+    monkeypatch.setattr(execution_burst, "Redactor", lambda values: runtime.redact)
+    monkeypatch.setattr(execution_burst, "Runtime", lambda redactor: runtime)
+    monkeypatch.setattr(execution_burst.shutil, "which", lambda program: program)
+    monkeypatch.setattr(runtime, "stream", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, "authorized", lambda *args: None)
+    monkeypatch.setattr(runtime, "healthy", lambda *args: None)
+    monkeypatch.setattr(runtime, "permissions", lambda *args: None)
+
+    def boot(image, name, env_file, **kwargs):
+        runtime.containers.append(name)
+        return 9000
+
+    def command(*arguments, **kwargs):
+        if arguments[1] == "inspect":
+            return json.dumps({"RestartCount": 0, "State": {"Running": True}})
+        if arguments[1] in ("stop", "rm"):
+            events.append(arguments[1])
+        if arguments[1] == "stop" and stop_failure is not None:
+            raise stop_failure
+        if arguments[1] == "rm":
+            assert arguments[2:4] == ("-f", "-v")
+        if arguments[1:3] == ("image", "rm"):
+            removed_images.extend(arguments[3:])
+        return ""
+
+    def logs(name):
+        events.append("save")
+        if save_fails:
+            raise RuntimeError("container log read failed")
+        return "final burst container log\n"
+
+    monkeypatch.setattr(runtime, "boot", boot)
+    monkeypatch.setattr(runtime, "command", command)
+    monkeypatch.setattr(runtime, "logs", logs)
+    monkeypatch.setattr(
+        execution_burst,
+        "Burst",
+        lambda owner, name, *args, **kwargs: SimpleNamespace(logs=lambda: owner.logs(name)),
+    )
+    monkeypatch.setattr(execution_burst, "measured", AsyncMock(return_value=True))
+    monkeypatch.setattr(sys, "argv", ["burst", "--nodes", "1", "--symbols", "1", "--rounds", "1"])
+    if stop_failure is not None:
+        with pytest.raises(type(stop_failure)) as raised:
+            execution_burst.main()
+        assert raised.value is stop_failure
+        assert runtime.containers == []
+        assert events == ["stop", "save", "stop", "rm"]
+        assert len(removed_images) == 2
+    elif save_fails:
+        with pytest.raises(RuntimeError, match="mt5-burst-.*stopped container kept"):
+            execution_burst.main()
+        assert len(runtime.containers) == 1
+        assert events == ["stop", "save"]
+    else:
+        execution_burst.main()
+        assert runtime.containers == []
+        assert events == ["stop", "save", "stop", "rm"]
+        assert next((tmp_path / "scripts").glob("*/container.log")).read_text() == (
+            "final burst container log\n"
+        )
+
+
+def test_burst_keeps_unconfirmed_exposure_for_the_operator(
+    monkeypatch, tmp_path, capsys, stop_failure
+):
+    from functional import execution_burst
+
+    runtime = MagicMock()
+    runtime.program = "podman"
+    runtime.containers = []
+    runtime.redact.side_effect = lambda text: text
+    runtime.stop.side_effect = stop_failure
+    monkeypatch.setattr(execution_burst, "ROOT", tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(execution_burst, "load", lambda path: {"MT5_SERVER": "test-server"})
+    monkeypatch.setattr(execution_burst, "write", lambda *args: None)
+    monkeypatch.setattr(execution_burst, "Redactor", lambda values: runtime.redact)
+    monkeypatch.setattr(execution_burst, "Runtime", lambda redactor: runtime)
+    monkeypatch.setattr(execution_burst.shutil, "which", lambda program: program)
+
+    def boot(image, name, env_file, **kwargs):
+        runtime.containers.append(name)
+        return 9000
+
+    runtime.boot.side_effect = boot
+    monkeypatch.setattr(
+        execution_burst,
+        "Burst",
+        lambda *args, **kwargs: SimpleNamespace(logs=lambda: "final exposure container log\n"),
+    )
+    monkeypatch.setattr(
+        execution_burst, "measured", AsyncMock(side_effect=RuntimeError("burst interrupted"))
+    )
+    monkeypatch.setattr(execution_burst, "cleaned", AsyncMock(return_value=False))
+    monkeypatch.setattr(execution_burst, "print_decisive", lambda burst: None)
+    monkeypatch.setattr(sys, "argv", ["burst", "--nodes", "1", "--symbols", "1", "--rounds", "1"])
+    if stop_failure is None:
+        with pytest.raises(SystemExit) as raised:
+            execution_burst.main()
+        assert raised.value.code == 1
+    else:
+        with pytest.raises(type(stop_failure)) as raised:
+            execution_burst.main()
+        assert raised.value is stop_failure
+    assert len(runtime.containers) == 1
+    name = runtime.containers[0]
+    runtime.stop.assert_called_once_with(name)
+    runtime.cleanup.assert_not_called()
+    runtime.command.assert_not_called()
+    assert next((tmp_path / "scripts").glob("*/container.log")).read_text() == (
+        "final exposure container log\n"
+    )
+    assert (
+        f"The login may hold the test's exposure: {name} and its logs are kept "
+        "for the operator; run nothing further on the login."
+    ) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_terminal_log_is_saved_before_removal(monkeypatch, tmp_path, save_fails, stop_failure):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "tests/live"))
+    spec = importlib.util.spec_from_file_location(
+        "runtime_live_fixtures", root / "tests/live/conftest.py"
+    )
+    fixtures = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixtures)
+    monkeypatch.setenv("MT5_IMAGE_TEST", "test-image")
+    monkeypatch.setenv("MT5_FUNCTIONAL_ENV_FILE", "unused-settings")
+    monkeypatch.setattr(fixtures, "load", lambda path: {"MT5_SERVER": "test-server"})
+    monkeypatch.setattr(fixtures, "write", lambda path, values: path.touch())
+    runtime = Runtime(MagicMock(side_effect=lambda text: text))
+    monkeypatch.setattr(fixtures, "Redactor", lambda values: runtime.redact)
+    events = []
+    removed_networks = []
+    tearing_down = False
+
+    def command(*arguments, **kwargs):
+        if arguments[1] == "port":
+            return "127.0.0.1:9000\n"
+        if arguments[1] == "inspect":
+            return json.dumps({"RestartCount": 0, "State": {"Running": True}})
+        if arguments[1] in ("stop", "rm"):
+            events.append(arguments[1])
+        if arguments[1] == "stop" and tearing_down and stop_failure is not None:
+            raise stop_failure
+        if arguments[1] == "rm":
+            assert arguments[2:4] == ("-f", "-v")
+        if arguments[1:3] == ("network", "rm"):
+            removed_networks.append(arguments[3])
+        return ""
+
+    monkeypatch.setattr(runtime, "command", command)
+    monkeypatch.setattr(fixtures, "Runtime", lambda redactor: runtime)
+    monkeypatch.setattr(runtime, "authorized", lambda *args: None)
+    monkeypatch.setattr(runtime, "healthy", lambda *args: None)
+    monkeypatch.setattr(fixtures, "confirm_flat", AsyncMock())
+    monkeypatch.setattr(fixtures, "Throwaway", lambda: SimpleNamespace(probe_file="/probe"))
+    monkeypatch.setattr(
+        fixtures, "read_health", lambda url: (HTTPStatus.OK, {"result": {"spawner": True}})
+    )
+
+    def save_logs(arguments, *, stdout, stderr, check):
+        events.append("save")
+        if save_fails:
+            raise subprocess.CalledProcessError(1, arguments)
+        stdout.write("final container log\n")
+
+    monkeypatch.setattr(fixtures.subprocess, "run", save_logs)
+    terminal = fixtures.shared_spawner_terminal(tmp_path)
+    terminal.__enter__()
+    name = runtime.containers[0]
+    events.clear()
+    tearing_down = True
+    if stop_failure is not None:
+        with pytest.raises(type(stop_failure)) as raised:
+            terminal.__exit__(None, None, None)
+        assert raised.value is stop_failure
+        assert events == ["stop", "save", "stop", "rm"]
+        assert runtime.containers == []
+        assert removed_networks == [name + "-network"]
+    elif save_fails:
+        with pytest.raises(RuntimeError, match=name):
+            terminal.__exit__(None, None, None)
+        assert events == ["stop", "save"]
+        assert runtime.containers == [name]
+    else:
+        terminal.__exit__(None, None, None)
+        assert events == ["stop", "save", "stop", "rm"]
+        assert runtime.containers == []
+        assert (tmp_path / "terminal-hub.log").read_text() == "final container log\n"
 
 
 class Response:

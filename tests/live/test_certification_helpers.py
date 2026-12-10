@@ -123,7 +123,7 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     terminal = live_fixtures.spawner_terminal.__wrapped__(factory)
     next(terminal)
     if log_failure is not None:
-        with pytest.raises(type(log_errors[log_failure])):
+        with pytest.raises(RuntimeError, match=runtime.containers[0]):
             next(terminal)
     elif flat_failure:
         with pytest.raises(RuntimeError, match="account is not flat"):
@@ -135,7 +135,10 @@ def test_session_teardown_confirms_flat_before_saving_logs(
     assert (tmp_path / "terminal-hub.log").read_bytes() == log_bytes
     assert (tmp_path / "probe.tsv").read_text() == "probe rows\n"
     assert not (tmp_path / "private.env").exists()
-    runtime.cleanup.assert_called_once_with()
+    if log_failure is None:
+        runtime.cleanup.assert_called_once_with()
+    else:
+        runtime.cleanup.assert_not_called()
 
 
 @pytest.mark.parametrize("spawner_terminal_category", [False, True])
