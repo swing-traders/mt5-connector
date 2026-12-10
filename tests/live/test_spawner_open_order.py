@@ -7,9 +7,12 @@ from certification import HISTORY_SYMBOLS, SAFETY_TIMEOUT_S, ProbeCommand, until
 from test_hub_certification import symbols_for, unsubscribe
 from test_spawner_live import scenario as scenario
 
+from functional.categories import Category
 from mt5connector.client.errors import NoPublisher
 from mt5connector.wire import calls
 from mt5connector.wire.push_wire import Stream, Subscription
+
+pytestmark = pytest.mark.category(Category.COLD_HISTORY, order=2)
 
 
 async def test_publisher_open_precedes_queued_history_opens(scenario):

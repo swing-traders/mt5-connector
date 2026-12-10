@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.unit
+
 
 def stamp(value):
     return int(datetime.fromisoformat(value).replace(tzinfo=UTC).timestamp())

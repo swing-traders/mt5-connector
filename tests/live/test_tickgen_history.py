@@ -24,6 +24,7 @@ import tickgen_oracle as oracle
 from certification import with_chart_service
 from tickgen_reference import REFERENCE
 
+from functional.categories import Category
 from mt5connector.client.config import MT5Config
 from mt5connector.client.errors import EaError
 from mt5connector.client.hub import HubSession
@@ -346,6 +347,7 @@ def bid_points(rows: list[tuple], digits: int) -> list[int]:
     return [tickgen_capture.points(row[2], digits) for row in rows]
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_the_terminals_m1_bars_equal_each_exports_inputs_field_for_field(weeks):
     for export, read in weeks:
         exported = {bar[0]: bar for bar in export.bars}
@@ -356,6 +358,7 @@ def test_the_terminals_m1_bars_equal_each_exports_inputs_field_for_field(weeks):
         assert held == exported
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_every_exported_minute_emits_the_fitted_rules_count_and_bids(weeks):
     for export, read in weeks:
         deficits = 0
@@ -378,6 +381,7 @@ def embeds(points: list[int], path: list[int]) -> bool:
     return all(any(price == point for price in remaining) for point in points)
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_full_volume_minutes_meet_the_export_within_a_point_and_embed_its_scaffold(weeks):
     for export, read in weeks:
         scored = 0
@@ -405,6 +409,7 @@ def test_full_volume_minutes_meet_the_export_within_a_point_and_embed_its_scaffo
             assert within >= export.week.within_one_point
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_every_minute_follows_its_emitted_count_schedule_and_meets_equal_count_export_stamps(
     weeks,
 ):
@@ -429,6 +434,7 @@ def test_every_minute_follows_its_emitted_count_schedule_and_meets_equal_count_e
         assert compared > 0
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_the_worked_rising_doji_minute_emits_its_registered_path(weeks):
     export, read = weeks[0]
     bar, direction = next((bar, d) for bar, d in fitted(export, read) if bar[0] == WORKED_MINUTE)
@@ -441,6 +447,7 @@ def test_the_worked_rising_doji_minute_emits_its_registered_path(weeks):
     assert bid_points(candidate_minute(read, WORKED_MINUTE), export.digits) == WORKED_PATH
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_every_emitted_ask_is_its_bid_plus_the_bars_spread_at_the_symbols_digits(weeks):
     for export, read in weeks:
         point = 10.0**-export.digits
@@ -454,6 +461,7 @@ def test_every_emitted_ask_is_its_bid_plus_the_bars_spread_at_the_symbols_digits
                 ), f"{export.week.job} minute {bar[0]}"
 
 
+@pytest.mark.category(Category.HISTORY_ACCEPTANCE)
 def test_a_doji_read_alone_goes_opposite_the_rising_bar_before_its_window(weeks):
     export, _read = weeks[0]
     selected = None
@@ -489,6 +497,7 @@ def test_a_doji_read_alone_goes_opposite_the_rising_bar_before_its_window(weeks)
     assert bid_points(narrow, export.digits) == oracle.bids(*doji[1:6], -1)
 
 
+@pytest.mark.category(Category.HISTORY_GAP)
 def test_a_tick_era_gap_fails_and_the_preceding_real_minutes_answer_the_venues_ticks(
     gap_provenance,
 ):

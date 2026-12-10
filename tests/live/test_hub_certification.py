@@ -44,6 +44,7 @@ from test_hub_live import (
     verdict_of,
 )
 
+from functional.categories import Category
 from mt5connector.client.errors import NotSent, ResponseLost
 from mt5connector.server.ws_server import _CLOSE_BOUND_S
 from mt5connector.wire import binary, calls, mirror
@@ -182,6 +183,7 @@ async def retire_publisher(control, symbol, since, last_used):
     raise AssertionError("the held symbol's replacement publisher did not retire")
 
 
+@pytest.mark.category(Category.SCHEDULING)
 async def test_account_load_keeps_health_and_two_publishers_responsive(live, throwaway):
     observer, _ = live
     await subscribe(observer, [SYMBOL])
@@ -255,6 +257,7 @@ async def test_account_load_keeps_health_and_two_publishers_responsive(live, thr
     assert statuses and all(status is HTTPStatus.OK for status in statuses)
 
 
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_symbol_account_calls_have_publisher_pending_labels(live):
     session, _ = live
     await ask(session, Call.SYMBOL_INFO_TICK, symbol=SYMBOL)
@@ -271,6 +274,7 @@ async def test_symbol_account_calls_have_publisher_pending_labels(live):
     assert ChartRole.SPAWNER not in roles and ChartRole.ACCOUNT not in roles
 
 
+@pytest.mark.category(Category.EXECUTION)
 async def test_execution_serves_a_command_without_a_publisher(live, throwaway):
     session, _ = live
     candidates = await symbols_for(session, 1, throwaway)
@@ -295,6 +299,7 @@ async def test_execution_serves_a_command_without_a_publisher(live, throwaway):
 
 
 @pytest.mark.parametrize("stray", [False, True], ids=["fresh", "same-symbol-stray"])
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
     session, _ = live
     symbols = await symbols_for(session, 16, throwaway)
@@ -458,6 +463,7 @@ async def fresh_publisher_after_history_read(live, throwaway):
         assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
 
 
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_market_watch_drops_a_symbol_only_after_its_chart_is_gone(live, throwaway):
     session, _ = live
     symbol = (await symbols_for(session, 1, throwaway))[0]
@@ -494,6 +500,7 @@ async def market_watch_removal(session, throwaway, symbol):
     await no_hidden_removal(throwaway, before)
 
 
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_hidden_conversion_symbols_stay_selected_through_a_cursor_round(live, throwaway):
     session, _ = live
     before = await throwaway.observations()
@@ -510,6 +517,7 @@ async def test_hidden_conversion_symbols_stay_selected_through_a_cursor_round(li
     await no_hidden_removal(throwaway, len(before))
 
 
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
     session, owner = live
     account = (await ask(session, Call.ACCOUNT_INFO)).result
@@ -616,6 +624,7 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         )
 
 
+@pytest.mark.category(Category.TERMINAL_DISRUPTIONS)
 async def test_reconnect_readd_is_removed_after_its_readd_never_while_its_chart_is_listed(
     live, throwaway
 ):
@@ -686,6 +695,7 @@ async def test_reconnect_readd_is_removed_after_its_readd_never_while_its_chart_
     await no_hidden_removal(throwaway, before)
 
 
+@pytest.mark.category(Category.CHART_CEILING)
 async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwaway):
     session, _ = live
     if os.environ.get("MT5_CERT_CEILING") != "1":

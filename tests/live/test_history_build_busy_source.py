@@ -3,6 +3,8 @@
 import pytest
 from test_history_build_busy import instrument
 
+pytestmark = pytest.mark.unit
+
 SOURCE = """void SendBusy(
 #property script_show_inputs
 input int size;

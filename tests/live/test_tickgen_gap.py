@@ -9,6 +9,8 @@ import shutil
 import pytest
 import tickgen_gap
 
+pytestmark = pytest.mark.unit
+
 
 @pytest.fixture(scope="module")
 def fixture():

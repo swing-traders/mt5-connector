@@ -27,6 +27,7 @@ from certification import (
     with_chart_service,
 )
 
+from functional.categories import Category
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
@@ -191,6 +192,7 @@ def samples_at_99(rows, after):
     ]
 
 
+@pytest.mark.category(Category.CHART_LOAD)
 async def test_loaded_spawner_passes(scenario):
     session, _, control, url = scenario
     async with publishers(session, control, 95) as (held, _):
@@ -228,13 +230,7 @@ async def test_loaded_spawner_passes(scenario):
         assert stray.chart not in listed_charts(rows), log
 
 
-async def test_market_watch_quiet(scenario):
-    session, owner, control, _ = scenario
-    await certification_cases.test_market_watch_drops_a_symbol_only_after_its_chart_is_gone(
-        (session, owner), control
-    )
-
-
+@pytest.mark.category(Category.CHART_CEILING)
 async def test_market_watch_loaded(scenario):
     session, _, control, url = scenario
     async with publishers(session, control, 95) as (held, _):
@@ -253,6 +249,7 @@ async def test_market_watch_loaded(scenario):
         await certification_cases.market_watch_removal(session, control, held[-1])
 
 
+@pytest.mark.category(Category.CHART_CEILING)
 async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
     session, _, control, _ = scenario
     async with publishers(session, control, 30) as (_, candidates):
@@ -338,14 +335,7 @@ async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
                 await certification_cases.unsubscribe(session, [candidates[0]])
 
 
-@pytest.mark.parametrize("stray", [False, True], ids=["fresh", "same-symbol-stray"])
-async def test_fifteen_closes_and_fresh_open(scenario, stray):
-    session, owner, control, _ = scenario
-    await certification_cases.test_fifteen_closes_do_not_delay_a_fresh_open(
-        (session, owner), control, stray
-    )
-
-
+@pytest.mark.category(Category.CHART_LIFECYCLE)
 async def test_duplicate_publisher_closes_its_stray(scenario):
     session, _, control, url = scenario
     symbol = (await certification_cases.symbols_for(session, 1, control))[0]
@@ -372,6 +362,7 @@ async def test_duplicate_publisher_closes_its_stray(scenario):
         await certification_cases.unsubscribe(session, [symbol])
 
 
+@pytest.mark.category(Category.CHART_CAPACITY)
 async def test_publisher_capacity_refuses_at_the_limit_and_opens_once_released(scenario):
     session, _, control, url = scenario
     names = await certification_cases.symbols_for(session, 100, control)
@@ -504,10 +495,3 @@ async def test_publisher_capacity_refuses_at_the_limit_and_opens_once_released(s
         assert closed < opened, log
     finally:
         await certification_cases.unsubscribe(session, wanted)
-
-
-async def test_ceiling_case(scenario):
-    session, owner, control, _ = scenario
-    await certification_cases.test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(
-        (session, owner), control
-    )

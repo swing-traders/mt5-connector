@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import uuid
+from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from certification import (
 )
 
 from functional.__main__ import confirm_flat
+from functional.pytest_gate import pytest_configure as pytest_configure
 from functional.runtime import BASES, Runtime
 from functional.settings import Redactor, load, write
 
@@ -26,13 +28,24 @@ TERMINAL = "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5"
 COMMON = "/home/mt5/.wine/drive_c/users/mt5/AppData/Roaming/MetaQuotes/Terminal/Common/Files"
 
 
+@pytest.fixture(autouse=True)
+def shared_terminal_flatten(request):
+    if os.environ.get("MT5_FUNCTIONAL_SPAWNER_TERMINAL") == "1":
+        request.getfixturevalue("spawner_terminal")
+
+
 @pytest.fixture(scope="session")
 def spawner_terminal(tmp_path_factory):
+    with shared_spawner_terminal(tmp_path_factory.mktemp("spawner-terminal")) as terminal:
+        yield terminal
+
+
+@contextmanager
+def shared_spawner_terminal(directory):
     image = os.environ.get("MT5_IMAGE_TEST")
     private = os.environ.get("MT5_FUNCTIONAL_ENV_FILE")
     if image is None or private is None:
         pytest.skip("functional certification supplies the native probe image and settings")
-    directory = tmp_path_factory.mktemp("spawner-terminal")
     values = load(Path(private))
     runtime = Runtime(Redactor(values))
     name = "mt5-spawner-terminal-" + uuid.uuid4().hex[:12]
@@ -80,6 +93,7 @@ def spawner_terminal(tmp_path_factory):
         port = int(runtime.command("podman", "port", name, "9000/tcp").strip().rsplit(":", 1)[1])
         runtime.authorized(name, values["MT5_SERVER"])
         runtime.healthy(name, port)
+        asyncio.run(confirm_flat(runtime, port))
         for source in (
             ROOT / "tests/live/chart_probe.mq5",
             ROOT / "tools/cert_chart_map.mq5",
@@ -195,7 +209,10 @@ def spawner_terminal(tmp_path_factory):
                     if network_created:
                         runtime.command("podman", "network", "rm", network)
                 finally:
-                    settings.unlink()
+                    try:
+                        runtime.redact.directory(directory)
+                    finally:
+                        settings.unlink()
 
 
 @pytest.fixture(autouse=True)

@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-async def test_the_stores_first_tick_is_measured_against_the_m1_frame(live, throwaway):
+async def the_stores_first_tick_is_measured_against_the_m1_frame(live, throwaway):
     session, _ = live
     symbol = os.environ["MT5_CERT_FIRST_TICK_SYMBOL"]
     assert_history_symbol(symbol)

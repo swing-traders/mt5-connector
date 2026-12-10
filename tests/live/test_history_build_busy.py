@@ -12,9 +12,12 @@ from types import SimpleNamespace
 import prepare_tickgen as native
 import pytest
 
+from functional.categories import Category
 from functional.settings import load, write
 from mt5connector.server import hub_requests
 from mt5connector.server.wire import calls
+
+pytestmark = pytest.mark.category(Category.HUB_READS)
 
 HERE = Path(__file__).parent
 ROOT = HERE.parents[1]

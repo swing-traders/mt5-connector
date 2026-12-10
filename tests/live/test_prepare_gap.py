@@ -2,9 +2,40 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import prepare_gap
 import pytest
+
+pytestmark = pytest.mark.unit
+
+
+def test_the_gap_candidate_flattens_before_its_first_read_and_on_a_preparation_failure(
+    monkeypatch, tmp_path
+):
+    events = []
+    fixture = SimpleNamespace(provenance={"symbol": "BTCUSD.a.GAPTEST"})
+    monkeypatch.setattr(prepare_gap.tickgen_gap, "load", lambda: fixture)
+    monkeypatch.setattr(prepare_gap, "write", lambda *args: None)
+    monkeypatch.setattr(prepare_gap, "native", lambda *args: events.append("native"))
+    monkeypatch.setattr(
+        prepare_gap.prepare_tickgen, "start_candidate", lambda *args: events.append("candidate")
+    )
+
+    async def flat(runtime, port):
+        events.append("flat")
+
+    async def completed(runtime, port, symbol):
+        events.append("read")
+        raise RuntimeError("preparation failed")
+
+    monkeypatch.setattr(prepare_gap, "confirm_flat", flat)
+    monkeypatch.setattr(prepare_gap, "completed", completed)
+    runtime = MagicMock()
+    arguments = SimpleNamespace(output=tmp_path / "gap", image="image", name="gap", port=12345)
+    with pytest.raises(RuntimeError, match="preparation failed"):
+        prepare_gap.prepare(arguments, runtime, {})
+    assert events == ["native", "candidate", "flat", "read", "flat"]
 
 
 def test_gap_setup_waits_for_the_hubs_ranges_completion(monkeypatch):

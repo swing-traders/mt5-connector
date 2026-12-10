@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import urlopen
 
+from functional.pytest_gate import ChartServiceLost
 from mt5connector.wire import calls
 from mt5connector.wire.push_wire import ChartRole
 
@@ -73,7 +74,8 @@ async def wait_chart_service(url):
         status, body = await health(url)
         if status is HTTPStatus.OK and body["result"]["spawner"]:
             return body
-        assert time.monotonic() < deadline, body
+        if time.monotonic() >= deadline:
+            raise ChartServiceLost(body)
         await asyncio.sleep(1)
 
 

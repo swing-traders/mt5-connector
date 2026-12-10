@@ -32,6 +32,7 @@ from test_hub_live import (
     verdict_of,
 )
 
+from functional.categories import Category
 from mt5connector.client.errors import EaError
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import binary, calls
@@ -101,6 +102,7 @@ async def loaded_charts(session, control, publishers):
         await unsubscribe(session, held)
 
 
+@pytest.mark.category(Category.CHART_LOAD)
 async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live, throwaway):
     session, _ = live
     async with loaded_charts(session, throwaway, 96) as (old, candidates):
@@ -136,6 +138,7 @@ async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live
             await unsubscribe(session, fresh)
 
 
+@pytest.mark.category(Category.CHART_CAPACITY)
 async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
     session, _ = live
     async with loaded_charts(session, throwaway, 96) as (old, candidates):
@@ -235,6 +238,7 @@ async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
             await unsubscribe(session, [last_slot, fresh])
 
 
+@pytest.mark.category(Category.SCHEDULING)
 async def test_account_queue_streams_its_first_part_and_keeps_a_publisher_responsive(
     live, throwaway
 ):
@@ -279,6 +283,7 @@ async def test_account_queue_streams_its_first_part_and_keeps_a_publisher_respon
 
 @pytest.mark.parametrize("cold_sibling", [False, True], ids=["alone", "cold-sibling"])
 @pytest.mark.parametrize("reads_ahead", [0, 50], ids=["no-reads-ahead", "fifty-reads"])
+@pytest.mark.category(Category.SCHEDULING)
 async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
     live, observed, throwaway, cold_sibling, reads_ahead
 ):
@@ -337,6 +342,7 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
         await observed.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
 
 
+@pytest.mark.category(Category.SCHEDULING)
 async def test_a_five_thousand_tick_burst_keeps_reads_ahead_of_the_remaining_pushes(
     observed, throwaway
 ):

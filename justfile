@@ -31,3 +31,6 @@ test:
 
 functional env_file=".env":
     python -m functional --env-file "$1"
+
+functional-category category env_file=".env":
+    python -m functional --env-file "$2" --category "$1"
