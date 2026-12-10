@@ -1,4 +1,4 @@
-# Publishing is called by the tag's successful functional certification.
+# Publishing is called by the tag's successful functional result.
 name: build-wheel
 
 on:
@@ -11,6 +11,11 @@ on:
         type: boolean
         required: true
   workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Run the release jobs without publishing.
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -55,18 +60,18 @@ jobs:
             dist/mt5_connector_server-*
 
   image:
-    if: inputs.publish && startsWith(github.ref, 'refs/tags/')
+    if: inputs.publish || inputs.dry-run
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/image.yml
     with:
-      push: true
-      ref: ${{ inputs.ref }}
+      push: ${{ inputs.publish && startsWith(github.ref, 'refs/tags/') }}
+      ref: ${{ inputs.ref || github.sha }}
 
   release:
     needs: [build, image]
-    if: inputs.publish && startsWith(github.ref, 'refs/tags/')
+    if: inputs.publish || inputs.dry-run
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -77,6 +82,7 @@ jobs:
           path: dist
 
       - uses: softprops/action-gh-release@v2
+        if: inputs.publish && startsWith(github.ref, 'refs/tags/')
         with:
           files: |
             dist/mt5_connector_client-*
@@ -87,9 +93,11 @@ jobs:
   # `release` triggers, so the index is published from here instead.
   publish-index:
     needs: release
-    if: inputs.publish && startsWith(github.ref, 'refs/tags/')
+    if: inputs.publish || inputs.dry-run
     permissions:
       contents: read
       pages: write
       id-token: write
     uses: ./.github/workflows/publish-index.yml
+    with:
+      publish: ${{ inputs.publish && startsWith(github.ref, 'refs/tags/') }}

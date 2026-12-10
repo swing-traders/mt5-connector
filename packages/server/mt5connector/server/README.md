@@ -155,7 +155,7 @@ The terminal answers a history request with whatever it has synced, substitutes 
 
 Every history request states its source requirement through the optional int64 `source`: `0`, `SERVER_SYNCED`, is the default when absent; `1`, `TERMINAL`, accepts anything the terminal holds, including its live recording. It occupies argument index 4 on both window reads and index 1 on `ranges`, and is removed before the request reaches the EA. Unknown values refuse the frame.
 
-A server-synced read receives `syncing` while its symbol's re-sync is due and unfinished. A terminal read starts no re-sync and is routed except from the re-sync's chart-close decision until the pass's measurement confirms the months present again; it can read while the pass awaits running reads or verifies restored data. While the re-sync owns the close, both sources receive `syncing`, without sending a read to the closing EA or requesting a chart reopen. Both sources answer the same rows and ranges fields. Catalog writers use the default and claim only certified whole days; the data client's warmup and reconnect read-back explicitly use `TERMINAL`.
+A server-synced read receives `syncing` while its symbol's re-sync is due and unfinished. A terminal read starts no re-sync and is routed except from the re-sync's chart-close decision until the pass's measurement confirms the months present again; it can read while the pass awaits running reads or verifies restored data. While the re-sync owns the close, both sources receive `syncing`, without sending a read to the closing EA or requesting a chart reopen. Both sources answer the same rows and ranges fields. Catalog writers use the default and claim only certified whole days; the data client's history requests explicitly use `TERMINAL`.
 
 - **The full picture first.** The first history request a history EA serves — `ranges`, a bar read or a tick read — brings the terminal to its symbol's full picture before anything is answered: the bar store downloaded to the server's first date, the whole tick history synced and its first real tick held, every bar series' floor measured, and the spread floor read. On a fresh volume that request waits for the bar store and the whole tick history, minutes for a CFD and possibly hours for a symbol with a long tick history, answered `syncing` at each bound and asked again while the measurement goes on.
 - **One measurement per series.** A bar series is measured once its frame reaches the first real tick's minute or the terminal's `MaxBars` (the store's first date when no real tick exists), so a frame cache cut short never floors it; a frame the terminal will not build that far fails the request. Its floor is the first of its first two rows one period apart, whatever rows lie before them; a daily or weekly series' floor is its first row. A series holding no such pair is empty history: answered with no rows, without a read, and in no `ranges`. A floor stands for the history EA's life, but a capped series' — one holding more bars than the terminal's `MaxBars`, whose oldest bars the terminal trims as new ones form — is measured at every request, and may answer from one period after its floor when a minute turns between the two.
@@ -351,7 +351,7 @@ The credentials reach the processes as environment variables at start; the image
 
 - The Linux Python installs the one wheel of `mt5-connector-server` the build makes from the checkout. Nothing of this repository's runs under the Windows Python but the dialogs' driver, `image/terminal_gui.py`, on its standard library alone.
 - The hub's `/health` answers HTTP 200 while its spawner, account and execution EAs are connected and its verification of the clock stands with a fresh sample, and 503 otherwise; the hub never exits on its clock.
-- The image's `HEALTHCHECK` runs `/opt/mt5/healthcheck.py` under the Linux Python every 30 s under a 5 s timeout: it asks `/health`, passes on HTTP 200 alone and otherwise prints what it got. The container is marked unhealthy after 3 failures in a row; failures within its first 360 s, which cover a cold boot of the terminal and the clock's first verification, do not count.
+- The image's `HEALTHCHECK` runs `/opt/mt5/healthcheck.py` under the Linux Python every 30 s under a 5 s timeout: it asks `/health`, then the terminal's `terminal_info` through the hub as a consumer, passes when `/health` answers HTTP 200 and the terminal reports itself connected to its trade server, printing its last ping as `ping_ms=<value>`, and otherwise prints what failed. The container is marked unhealthy after 3 failures in a row; failures within its first 360 s, which cover a cold boot of the terminal and the clock's first verification, do not count.
 
 ### Boot
 
@@ -685,7 +685,7 @@ It pins that:
 
 GUI and baked-state cases run the image's terminal bootstrap without a hub or startup script. Supervisor and GUI-failure cases pair a native startup-result double with a stubbed hub; authenticated spawner startup is certified by the functional tier.
 
-Its tests of the driver's menu and tab lookups, of the log tail — following the journal onto the next day's file, each line written verbatim as UTF-8 under its prefix, a restarted tail skipping what the logs hold at its first read, a half-written character at a restart or a stop — and of the health probe, passing on HTTP 200 alone and naming a 503 or a hub not listening, run without an image.
+Its tests of the driver's menu and tab lookups, of the log tail — following the journal onto the next day's file, each line written verbatim as UTF-8 under its prefix, a restarted tail skipping what the logs hold at its first read, a half-written character at a restart or a stop — and of the health probe naming a 503 or a hub not listening, run without an image. The health probe's tests against a real hub and doubles of its spawner, account and execution EAs (`tests/server/test_health_probe.py`) pin it passing with `ping_ms=` for a connected terminal, and failing, naming why, for a terminal not connected, an answer carrying an error and one never given within the healthcheck timeout.
 
 ### Functional certification
 
@@ -708,6 +708,8 @@ The `functional` Action derives a matrix from the tests' category declarations a
 The `head` job posts the one pending `functional` status. The `result` job combines the category results and posts success only when the full category set passes; a subset run cannot open the publish gate. GitHub's "Re-run failed jobs" repeats the failed categories and their dependent jobs while retaining the passed categories' results. Each category uploads its redacted evidence with seven-day retention.
 
 A `v*` tag push certifies that tag's commit and calls the wheel and image publishing workflow only after `result` passes. Image publication requires the image tier, and the release requires both wheels and that image.
+
+A manual `build-wheel` run with `dry-run` enabled rehearses the same jobs, skipping the image push, release creation, and index deployment.
 
 ### The live hub tier
 

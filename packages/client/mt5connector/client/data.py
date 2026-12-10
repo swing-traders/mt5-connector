@@ -2,19 +2,18 @@
 venue bars pushed over the hub, and its history read, all on its connection's one hub session.
 
 State: the symbols whose quotes and whose marks NT subscribes, which share one tick stream; per
-venue bar type, the earliest close the next bar handed to NT may have, and from a reconnect until
-the bars it missed are read back, the bars pushed since; and while connected, the instrument refresh
-the config times."""
+venue bar type, the earliest close the next bar handed to NT may have; and while connected, the
+instrument refresh the config times."""
 
 from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from nautilus_trader.cache.cache import Cache
+from nautilus_trader.common import SocketState
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.data.messages import (
     RequestBars,
@@ -58,14 +57,6 @@ if TYPE_CHECKING:
 _CONSTRUCTION_BATCH = 10_000
 
 
-@dataclass(eq=False)
-class _Recovery:
-    """A venue bar type's recovery from a reconnect."""
-
-    held: list[dict] = field(default_factory=list)
-    reading: bool = False
-
-
 class MT5DataClient(LiveMarketDataClient):
     """Streams an MT5 terminal's market data into NautilusTrader over its connection's session."""
 
@@ -94,8 +85,6 @@ class MT5DataClient(LiveMarketDataClient):
         self._quote_symbols: set[str] = set()
         self._mark_symbols: set[str] = set()
         self._next_closes: dict[BarType, int] = {}
-        self._recoveries: dict[BarType, _Recovery] = {}
-        self._read_backs: set[asyncio.Task] = set()
         # The task NT runs `_connect` as, while it runs, for a disconnect to end.
         self._connecting: asyncio.Task | None = None
         # Whether the connection hands this client its frames: from a completed connect on.
@@ -139,9 +128,6 @@ class MT5DataClient(LiveMarketDataClient):
         session and stops taking its frames, the session itself staying connected; what NT
         subscribes stays wanted for the next connect. Raises RuntimeError on a client never
         connected."""
-        for task in self._read_backs:
-            task.cancel()
-        self._recoveries.clear()
         if self._update_instruments_task is not None:
             self._update_instruments_task.cancel()
             self._update_instruments_task = None
@@ -229,7 +215,6 @@ class MT5DataClient(LiveMarketDataClient):
     async def _unsubscribe_bars(self, command: UnsubscribeBars) -> None:
         subscription = _bar_subscription(command.bar_type)
         self._next_closes.pop(command.bar_type, None)
-        self._recoveries.pop(command.bar_type, None)
         if subscription not in {_bar_subscription(bar_type) for bar_type in self._next_closes}:
             await self._conn.session.unsubscribe(subscription)
 
@@ -247,25 +232,9 @@ class MT5DataClient(LiveMarketDataClient):
             pushed = Subscription(Stream.BARS, frame.symbol, frame.series)
             for bar_type in list(self._next_closes):
                 if _bar_subscription(bar_type) == pushed:
-                    self._on_pushed_bar(bar_type, frame.bar)
+                    self._emit_bar(bar_type, frame.bar)
         else:
             raise ValueError(f"a {type(frame).__name__} frame on the data channel")
-
-    def _on_pushed_bar(self, bar_type: BarType, frame: dict) -> None:
-        """Hands NT a pushed bar, or holds it while the bar type recovers from a reconnect; the
-        first bar pushed after the reconnect starts the read of the bars missed before it."""
-        recovery = self._recoveries.get(bar_type)
-        if recovery is None:
-            self._emit_bar(bar_type, frame)
-        else:
-            recovery.held.append(frame)
-            if not recovery.reading:
-                recovery.reading = True
-                task = self._loop.create_task(
-                    self._read_back(bar_type, recovery, int(frame["time"]))
-                )
-                self._read_backs.add(task)
-                task.add_done_callback(self._read_backs.discard)
 
     def _emit_bar(self, bar_type: BarType, rates) -> None:
         """Hands NT a venue bar of `bar_type` unless one closing at or after its close was handed
@@ -278,59 +247,8 @@ class MT5DataClient(LiveMarketDataClient):
             self._next_closes[bar_type] = closed + 1
 
     def _on_push_reconnect(self) -> None:
-        """Starts every venue bar type's recovery before the channel subscribes it again, keeping
-        the bars an earlier recovery still holds: the hub may restore a subscription only after a
-        bar has closed, so the first bar pushed afterwards is what bounds the bars missed."""
-        for bar_type in self._next_closes:
-            earlier = self._recoveries.get(bar_type)
-            if earlier is None:
-                self._recoveries[bar_type] = _Recovery()
-            else:
-                self._recoveries[bar_type] = _Recovery(held=earlier.held)
-
-    async def _read_back(self, bar_type: BarType, recovery: _Recovery, pushed_open: int) -> None:
-        """Reads once the bars of `bar_type` closing from the next one owed until `pushed_open`, the
-        open of the first pushed after the reconnect, and hands NT them and then the bars the
-        recovery holds — unless a later reconnect superseded the recovery, whose own read covers
-        them all."""
-        # None once NT unsubscribes the bar type.
-        first_close = self._next_closes.get(bar_type)
-        rows = ()
-        try:
-            if first_close is not None and first_close <= pushed_open:
-                rows = await self._missed_bars(bar_type, first_close, pushed_open)
-        finally:
-            if self._recoveries.get(bar_type) is recovery:
-                del self._recoveries[bar_type]
-                for row in rows:
-                    self._emit_bar(bar_type, row)
-                for frame in recovery.held:
-                    self._emit_bar(bar_type, frame)
-
-    async def _missed_bars(self, bar_type: BarType, first_close: int, last_close: int):
-        """The bars of `bar_type` closing from `first_close` through `last_close` as the history
-        serves them; none, with an error logged, when the hub fails the read or its answer is lost
-        or undecodable."""
-        series = _bar_subscription(bar_type).timeframe
-        symbol = bar_type.instrument_id.symbol.value
-        first_open, last_open = history.opens_closing(series, first_close, last_close)
-        try:
-            rows = await history.bars(
-                self._conn.session,
-                symbol,
-                series,
-                first_open,
-                last_open,
-                source=calls.Source.TERMINAL,
-            )
-        except (HubAnswerError, ServerUnreachable) as exc:
-            self._log.error(
-                f"MT5DataClient: {bar_type} bars closing {_iso(first_close)}..{_iso(last_close)} "
-                f"not read back: {exc}"
-            )
-            return ()
-        else:
-            return history.closing(rows, first_close, last_close)
+        """Publishes the reconnect before the session restores its subscriptions."""
+        self._handle_socket_state(self._config.ws_url, SocketState.CONNECTED)
 
     def _instrument(self, symbol: str) -> InstrumentAny:
         """The loaded instrument of a venue symbol; raises MT5InstrumentError for one the provider
