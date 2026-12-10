@@ -600,6 +600,65 @@ async def test_chart_preparation_waits_until_closing_slots_are_no_longer_counted
         await asyncio.gather(pending)
 
 
+async def test_loaded_fresh_publishers_wait_for_all_hellos_after_capacity_refusal(
+    monkeypatch, healthy_chart_service
+):
+    fresh = [f"FRESH{i}" for i in range(10)]
+    session = SimpleNamespace(subscribe=AsyncMock(), deferring=AsyncMock())
+    observations = asyncio.Queue()
+    logs = asyncio.Queue()
+    refusal = "cannot open 'FRESH0': ChartOpen failed: 4105 (the terminal's chart limit is 100)"
+
+    @asynccontextmanager
+    async def loaded(session, control, publishers):
+        yield [f"OLD{i}" for i in range(publishers)], fresh
+
+    async def log(since):
+        value = await logs.get()
+        observations.put_nowait(value)
+        return value
+
+    control = SimpleNamespace(logs=log)
+    monkeypatch.setattr(scheduling, "loaded_charts", loaded)
+    monkeypatch.setattr(scheduling, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(scheduling, "STARVATION_S", 0)
+    monkeypatch.setattr(
+        scheduling,
+        "health",
+        AsyncMock(return_value=(HTTPStatus.OK, {"result": {"spawner": True}})),
+    )
+    pending = asyncio.create_task(
+        scheduling.test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(
+            (session, None), control
+        )
+    )
+    try:
+        logs.put_nowait(refusal)
+        assert await asyncio.wait_for(observations.get(), 1) == refusal
+        assert not pending.done()
+        assert session.subscribe.await_count == 10
+        session.deferring.assert_not_awaited()
+        nine = (
+            refusal
+            + "\n"
+            + "\n".join(f"publisher EA for {symbol} connected:" for symbol in fresh[:-1])
+        )
+        logs.put_nowait(nine)
+        assert await asyncio.wait_for(observations.get(), 1) == nine
+        assert not pending.done()
+        session.deferring.assert_not_awaited()
+        ready = nine + f"\npublisher EA for {fresh[-1]} connected:"
+        logs.put_nowait(ready)
+        logs.put_nowait(ready)
+        await asyncio.wait_for(pending, 1)
+        assert session.deferring.await_args_list == [
+            ((calls.Call.SYMBOL_INFO_TICK,), {"symbol": symbol}) for symbol in fresh
+        ]
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
 async def test_publisher_preparation_keeps_the_sessions_deferral_lifetime(monkeypatch):
     entered = asyncio.Event()
     released = asyncio.Event()

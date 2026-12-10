@@ -120,6 +120,17 @@ async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live
                 await asyncio.sleep(1)
             await with_chart_service(
                 HUB_URL,
+                until(
+                    lambda: throwaway.logs(since),
+                    lambda log: all(
+                        f"publisher EA for {symbol} connected:" in log for symbol in fresh
+                    ),
+                    SAFETY_TIMEOUT_S,
+                    "all ten fresh publishers' hellos",
+                ),
+            )
+            await with_chart_service(
+                HUB_URL,
                 asyncio.wait_for(
                     asyncio.gather(
                         *(
