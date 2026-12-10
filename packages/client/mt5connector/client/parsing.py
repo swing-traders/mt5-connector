@@ -192,9 +192,9 @@ def calc_mode(info) -> CalcMode:
     return _member(info.trade_calc_mode, _CALC_MODES, "trade_calc_mode")
 
 
-def trade_mode(info) -> TradeMode:
-    """The symbol's trade mode; raises MT5InstrumentError for a value the package lacks."""
-    return _member(info.trade_mode, _TRADE_MODES, "trade_mode")
+def trade_mode(info) -> TradeMode | int:
+    """The symbol's known trade mode, or the venue's raw value for an unknown mode."""
+    return _TRADE_MODES.get(info.trade_mode, info.trade_mode)
 
 
 def chart_mode(info) -> ChartMode:
@@ -277,6 +277,7 @@ def _definition(
             currency = info.currency_profit
         case unreachable:
             assert_never(unreachable)
+    mode = trade_mode(info)
     return {
         "instrument_id": InstrumentId(Symbol(info.name), venue),
         "raw_symbol": Symbol(info.name),
@@ -298,8 +299,8 @@ def _definition(
             "chart_mode": chart_mode(info).value,
             "filling_mode": info.filling_mode,
             "trade_calc_mode": kind.value,
-            "trade_mode": trade_mode(info).value,
-            "trading": {"tradeable": trade_mode(info) == TradeMode.FULL},
+            "trade_mode": mode.value if isinstance(mode, TradeMode) else mode,
+            "trading": {"tradeable": info.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL},
             "trade_stops_level": info.trade_stops_level,
             "trade_freeze_level": info.trade_freeze_level,
             "volume_limit": info.volume_limit,

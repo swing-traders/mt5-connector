@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 # The venue symbol quoting each (base, profit) currency pair.
 _Pairs = dict[tuple[str, str], str]
 # The FOREX symbols listed for each (base, profit) currency pair, alphabetically, by trade mode.
-_Listed = dict[tuple[str, str], list[tuple[str, TradeMode]]]
+_Listed = dict[tuple[str, str], list[tuple[str, TradeMode | int]]]
 # A symbol's definition as the hub answers it, and its commission rule.
 _Definition = tuple[Any, CommissionRule | None]
 
@@ -309,7 +309,7 @@ async def _select_quoted_pairs(
 
 
 async def _select_quoting_symbol(
-    session: HubSession, candidates: list[tuple[str, TradeMode]], loaded: set[str]
+    session: HubSession, candidates: list[tuple[str, TradeMode | int]], loaded: set[str]
 ) -> str | None:
     for symbol, _ in candidates:
         if symbol in loaded:

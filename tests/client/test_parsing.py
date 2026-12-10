@@ -14,7 +14,6 @@ from venue_doubles import account_info, relayed_sessions, symbol_info, symbol_ma
 
 from mt5connector.client.connection import AccountSnapshot
 from mt5connector.client.constants import MT5_VENUE
-from mt5connector.client.errors import MT5InstrumentError
 from mt5connector.client.parsing import (
     _MT5_TIMEFRAME_MAP,
     TradeMode,
@@ -112,9 +111,12 @@ class TestParseSymbolInfo:
         assert result.info["trading"] == {"tradeable": tradeable}
         assert result.info["trading"]["tradeable"] is tradeable
 
-    def test_an_unknown_trade_mode_is_still_refused(self):
-        with pytest.raises(MT5InstrumentError, match="trade_mode 99999 is unknown"):
-            instrument(trade_mode=99999)
+    def test_an_unknown_trade_mode_loads_as_not_tradeable(self):
+        result = instrument(trade_mode=99999)
+
+        assert result.info["trade_mode"] == 99999
+        assert result.info["trading"] == {"tradeable": False}
+        assert result.info["trading"]["tradeable"] is False
 
 
 # ═════════════════════════════════════════════════════════════════════════════
