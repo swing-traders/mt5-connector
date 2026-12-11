@@ -10,6 +10,9 @@ SOURCE = """void SendBusy(
 input int size;
 ArraySize(rows)
 ArraySize(g_history)
+ArraySize(g_queued)
+ArraySize(g_outcomeRings)
+ArraySize(g_floorSeries)
 k < na + nb;
 """
 
@@ -22,6 +25,8 @@ k < na + nb;
         "\ninput ",
         "ArraySize(",
         "ArraySize(g_history)",
+        "ArraySize(g_queued)",
+        "ArraySize(g_outcomeRings)",
         "k < na + nb;",
     ],
 )
@@ -39,11 +44,14 @@ def test_an_ambiguous_unique_probe_edit_fails_at_instrumentation(anchor):
         instrument(SOURCE + anchor)
 
 
-def test_probe_edits_leave_the_request_registry_on_the_native_array_size():
+def test_probe_edits_exempt_only_the_three_object_pointer_arrays():
     assert instrument(SOURCE) == """void UnusedSendBusy(
 
 int size;
 BuildSize(rows)
 ArraySize(g_history)
+ArraySize(g_queued)
+ArraySize(g_outcomeRings)
+BuildSize(g_floorSeries)
 k < na + nb && BuildStep();
 """

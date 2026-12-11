@@ -10,7 +10,9 @@ from certification import (
     SAFETY_TIMEOUT_S,
     ProbeCommand,
     health,
+    synced,
     until,
+    with_chart_service,
 )
 from test_hub_certification import live as live
 from test_hub_certification import subscribe, symbols_for, unsubscribe
@@ -30,6 +32,7 @@ from test_hub_live import (
 from functional.categories import Category
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import binary, calls
+from mt5connector.wire.history_wire import Series
 from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
@@ -172,11 +175,17 @@ async def test_a_five_thousand_tick_burst_keeps_reads_ahead_of_the_remaining_pus
     observed, throwaway
 ):
     symbol = f"CB{time.monotonic_ns():x}"
-    await throwaway.command(ProbeCommand.CREATE_TICKS, symbol)
+    await throwaway.command(ProbeCommand.CREATE_EMPTY_HISTORY, symbol)
+    holding = Subscription(Stream.BARS, symbol, Series.M1)
     reading = None
     paused = False
     try:
+        # Hold the chart before seeding: deselecting a custom symbol discards its current quote.
+        await observed.subscribe(holding)
+        await with_chart_service(HUB_URL, synced(observed, calls.Call.SYMBOL_INFO, symbol=symbol))
+        await throwaway.command(ProbeCommand.SEED_TICK, symbol)
         await subscribe(observed, [symbol])
+        await observed.unsubscribe(holding)
         await throwaway.command(ProbeCommand.BURST_TICKS, symbol, pause_terminal=True)
         paused = True
         reading = asyncio.create_task(observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=symbol))
@@ -226,3 +235,4 @@ async def test_a_five_thousand_tick_burst_keeps_reads_ahead_of_the_remaining_pus
             reading.cancel()
             await asyncio.gather(reading, return_exceptions=True)
         await unsubscribe(observed, [symbol])
+        await observed.unsubscribe(holding)

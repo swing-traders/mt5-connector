@@ -211,6 +211,7 @@ class ProbeCommand(IntEnum):
     APPLY_PUBLISHER = 13
     OPEN_PUBLISHER = 14
     CREATE_EMPTY_HISTORY = 15
+    SEED_TICK = 16
 
 
 @dataclass(frozen=True)
@@ -288,16 +289,13 @@ class Throwaway:
         self.control_file = str(
             PurePosixPath(self.probe_file).with_name("connector-chart-probe.commands.tsv")
         )
-        self.idle_seconds = float(os.environ["MT5_CERT_IDLE_SECONDS"])
         self.resync_symbol = os.environ["MT5_CERT_RESYNC_SYMBOL"]
         self.runtime = (
             os.environ.get("MT5_CERT_RUNTIME") or shutil.which("docker") or shutil.which("podman")
         )
         if self.runtime is None:
             raise RuntimeError("certification needs docker or podman")
-        if not 0 < self.idle_seconds <= 10:
-            raise ValueError("MT5_CERT_IDLE_SECONDS must be in (0, 10]")
-        self.network_attached = True
+        self.network_cut = False
         self._observation_lock = asyncio.Lock()
         self._probe_start = ""
         self._probe_offset = 0
@@ -559,13 +557,33 @@ class Throwaway:
         )
 
     async def cut_network(self):
-        await self.run("network", "disconnect", self.network, self.container)
-        self.network_attached = False
+        if Path(self.runtime).name == "podman":
+            # Disconnect reloads rootless port forwarding and drops consumer sockets.
+            await self._broker_route("add", "unreachable", "default", "metric", "0")
+        else:
+            await self.run("network", "disconnect", self.network, self.container)
+        self.network_cut = True
 
     async def restore_network(self):
-        if not self.network_attached:
-            await self.run("network", "connect", self.network, self.container)
-            self.network_attached = True
+        if self.network_cut:
+            if Path(self.runtime).name == "podman":
+                await self._broker_route("del", "unreachable", "default", "metric", "0")
+            else:
+                await self.run("network", "connect", self.network, self.container)
+            self.network_cut = False
+
+    async def _broker_route(self, *arguments):
+        pid = (await self.run("inspect", "--format", "{{.State.Pid}}", self.container)).strip()
+        await self.run(
+            "unshare",
+            "nsenter",
+            "--target",
+            pid,
+            "--net",
+            "ip",
+            "route",
+            *arguments,
+        )
 
     async def start(self):
         await self.run("start", self.container)

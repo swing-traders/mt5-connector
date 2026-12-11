@@ -54,7 +54,6 @@ def probe_control(monkeypatch, tmp_path):
         "MT5_CERT_CONTAINER": "owned-test",
         "MT5_CERT_NETWORK": "owned-network",
         "MT5_CERT_PROBE_FILE": str(tmp_path / "probe.tsv"),
-        "MT5_CERT_IDLE_SECONDS": "10",
         "MT5_CERT_RESYNC_SYMBOL": "",
         "MT5_CERT_RUNTIME": "podman",
     }.items():
@@ -147,11 +146,67 @@ def test_broker_egress_is_separate_from_the_published_control_route(
             "podman",
             "network",
             "create",
-            "--opt",
-            "no_default_route=1",
+            "--internal",
             name + "-control",
         ) in commands
         assert ("podman", "network", "connect", name + "-network", name) in commands
+
+
+async def test_podman_broker_outage_preserves_the_published_control_interfaces(
+    monkeypatch, probe_control
+):
+    run = AsyncMock(return_value="1234\n")
+    monkeypatch.setattr(probe_control, "run", run)
+    await probe_control.cut_network()
+    await probe_control.restore_network()
+    await probe_control.restore_network()
+    assert [call.args for call in run.call_args_list] == [
+        ("inspect", "--format", "{{.State.Pid}}", "owned-test"),
+        (
+            "unshare",
+            "nsenter",
+            "--target",
+            "1234",
+            "--net",
+            "ip",
+            "route",
+            "add",
+            "unreachable",
+            "default",
+            "metric",
+            "0",
+        ),
+        ("inspect", "--format", "{{.State.Pid}}", "owned-test"),
+        (
+            "unshare",
+            "nsenter",
+            "--target",
+            "1234",
+            "--net",
+            "ip",
+            "route",
+            "del",
+            "unreachable",
+            "default",
+            "metric",
+            "0",
+        ),
+    ]
+
+
+async def test_docker_broker_outage_detaches_and_restores_the_dedicated_network(
+    monkeypatch, probe_control
+):
+    monkeypatch.setattr(probe_control, "runtime", "/usr/bin/docker")
+    run = AsyncMock()
+    monkeypatch.setattr(probe_control, "run", run)
+    await probe_control.cut_network()
+    await probe_control.restore_network()
+    await probe_control.restore_network()
+    assert [call.args for call in run.call_args_list] == [
+        ("network", "disconnect", "owned-network", "owned-test"),
+        ("network", "connect", "owned-network", "owned-test"),
+    ]
 
 
 @pytest.mark.parametrize("log_failure", [None, "read-error", "timeout"])
@@ -878,6 +933,101 @@ def test_close_backlog_does_not_treat_a_renewal_as_a_new_idle_close():
     assert close_backlog(log, ["RETAINED"]) == (set(), set())
 
 
+async def test_a_held_report_completes_with_a_retained_replacement_publisher():
+    log = (
+        "2026-01-01T00:00:00Z INFO: the spawner keeps the publisher chart of HELD open: "
+        "1 positions, 0 pending orders\n"
+        "2026-01-01T00:00:00Z experts: AA\t0\t00:00:00.000\t"
+        "ticks (SPAWNER,M1)\tticks: 'HELD' stays in Market Watch: "
+        "1 open positions, 0 pending orders"
+    )
+
+    async def command(operation, symbol):
+        if operation is ProbeCommand.FIND_PUBLISHER:
+            return SimpleNamespace(chart=42)
+        raise AssertionError("the reported held symbol's replacement must not be closed again")
+
+    control = SimpleNamespace(
+        logs=AsyncMock(return_value=log),
+        command=command,
+        caught_up_log=AsyncMock(return_value=log),
+    )
+    await hub_certification.held_symbol_report(control, "HELD", 0)
+
+
+async def test_a_held_report_forwarded_one_read_late_never_closes_its_replacement():
+    control = object.__new__(Throwaway)
+    forwarded = False
+    closes_after_report = []
+    report = (
+        "ticks: 'HELD' stays in Market Watch: 1 open positions, 0 pending orders\n"
+        "chart probe: log boundary held-boundary"
+    )
+
+    async def logs(since):
+        nonlocal forwarded
+        if not forwarded:
+            forwarded = True
+            return ""
+        return report
+
+    async def command(operation, symbol):
+        if operation is ProbeCommand.FIND_PUBLISHER:
+            return SimpleNamespace(chart=43)
+        elif operation is ProbeCommand.LOG_BOUNDARY:
+            return SimpleNamespace(token="held-boundary")
+        else:
+            assert operation is ProbeCommand.CLOSE_SYMBOL
+            closes_after_report.append(43)
+
+    control.logs = logs
+    control.command = command
+    control.observations = AsyncMock(return_value=[])
+    await hub_certification.held_symbol_report(control, "HELD", 0)
+    assert closes_after_report == []
+
+
+async def test_a_held_report_waits_for_the_probe_closed_chart_to_disappear():
+    listing_read = asyncio.Event()
+    gone = asyncio.Event()
+    closed = False
+    report = ""
+    added = SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=41, symbol="HELD")
+    replacement = SimpleNamespace(event=ProbeEvent.CHART_ADDED, chart=42, symbol="HELD")
+
+    async def logs(since):
+        return report
+
+    async def command(operation, symbol):
+        nonlocal closed
+        if operation is ProbeCommand.FIND_PUBLISHER:
+            return SimpleNamespace(chart=41)
+        assert operation is ProbeCommand.CLOSE_SYMBOL
+        assert not closed, "the chart must disappear before another close"
+        closed = True
+
+    async def observations():
+        nonlocal report
+        listing_read.set()
+        await gone.wait()
+        report = "ticks: 'HELD' stays in Market Watch: 1 open positions, 0 pending orders"
+        return [added, SimpleNamespace(event=ProbeEvent.CHART_GONE, chart=41), replacement]
+
+    control = SimpleNamespace(
+        logs=logs, command=command, observations=observations, caught_up_log=logs
+    )
+    pending = asyncio.create_task(hub_certification.held_symbol_report(control, "HELD", 0))
+    try:
+        await asyncio.wait_for(listing_read.wait(), SAFETY_TIMEOUT_S)
+        assert closed
+        assert not pending.done()
+        gone.set()
+        await asyncio.wait_for(pending, SAFETY_TIMEOUT_S)
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
 def test_log_time_refuses_a_timestamp_without_its_timezone():
     with pytest.raises(ValueError, match="timestamp has no timezone"):
         container_log_time("2026-11-19T19:54:26 INFO: a hub event")
@@ -1028,7 +1178,6 @@ async def test_same_symbol_backlog_is_held_until_the_fresh_open_is_acknowledged(
         rows.extend([*closes, gone])
 
     control = SimpleNamespace(
-        idle_seconds=10,
         command=command,
         observations=AsyncMock(side_effect=lambda: list(rows)),
         logs=AsyncMock(side_effect=lambda _: finished if resumed else requested),

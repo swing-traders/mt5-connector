@@ -402,7 +402,7 @@ class Resync:
                             "its due months were written back during the wait",
                         )
                     else:
-                        self._ask(machine)
+                        self._ask(machine, now)
             if machine.stage in (Stage.WAITING, Stage.MEASURING, Stage.VERIFYING):
                 answers, machine.answers = machine.answers, []
                 for frame in answers:
@@ -415,7 +415,7 @@ class Resync:
                     and not machine.asked
                     and self._monotonic() >= machine.retry_at
                 ):
-                    self._ask(machine)
+                    self._ask(machine, now)
         if self._dirty:
             records = {}
             for symbol, record in self._records.items():
@@ -471,7 +471,7 @@ class Resync:
                 due.append(month)
         return due
 
-    def _ask(self, download: _Machine) -> None:
+    def _ask(self, download: _Machine, now: int) -> None:
         if download.stage is Stage.WAITING and not download.opening:
             download.present = set(self._listing.get(download.symbol, set()))
             download.opening = True
@@ -483,6 +483,11 @@ class Resync:
             call = calls.Call.COPY_TICKS_RANGE
             if download.read is _Read.MONTH:
                 lo, end = _month_bounds(download.months[download.month_index])
+                broker = self._clock.to_broker(now)
+                end = min(end, broker - broker % _DAY_S)
+                if end <= lo:
+                    self._month_restored(download, now)
+                    return
                 download.arguments = {
                     "date_from": self._clock.to_utc(lo),
                     "date_to": self._clock.to_utc(end - 1),
@@ -522,34 +527,8 @@ class Resync:
             download.read = _Read.MONTH
             download.asked = False
         elif download.read is _Read.MONTH:
-            if not frame.last:
-                return
-            missing = [
-                month
-                for month in download.months[: download.month_index + 1]
-                if month not in self._listing.get(download.symbol, set())
-            ]
-            if missing:
-                self._failed(download, f"the month read did not restore {', '.join(missing)}", now)
-            elif download.month_index + 1 < len(download.months):
-                download.month_index += 1
-                download.asked = False
-            else:
-                download.needs_confirmation = False
-                lo, end = _month_bounds(download.months[-1])
-                broker = self._clock.to_broker(now)
-                hi = min(end, broker - broker % _DAY_S) - 60
-                if hi < lo:
-                    self._downloaded(download, now)
-                else:
-                    download.read = _Read.BARS
-                    download.arguments = {
-                        "timeframe": mirror.TIMEFRAME_M1,
-                        "date_from": self._clock.to_utc(lo),
-                        "date_to": self._clock.to_utc(hi),
-                    }
-                    download.asked = False
-                    self._transition(download, Stage.VERIFYING, "measured; checking ended bars")
+            if frame.last:
+                self._month_restored(download, now)
         else:
             call = (
                 calls.Call.COPY_RATES_RANGE
@@ -577,6 +556,34 @@ class Resync:
                     self._failed(download, "the ended bar's minute answered no tick", now)
                 else:
                     self._downloaded(download, now)
+
+    def _month_restored(self, download: _Machine, now: int) -> None:
+        missing = [
+            month
+            for month in download.months[: download.month_index + 1]
+            if month not in self._listing.get(download.symbol, set())
+        ]
+        if missing:
+            self._failed(download, f"the month read did not restore {', '.join(missing)}", now)
+        elif download.month_index + 1 < len(download.months):
+            download.month_index += 1
+            download.asked = False
+        else:
+            download.needs_confirmation = False
+            lo, end = _month_bounds(download.months[-1])
+            broker = self._clock.to_broker(now)
+            hi = min(end, broker - broker % _DAY_S) - 60
+            if hi < lo:
+                self._downloaded(download, now)
+            else:
+                download.read = _Read.BARS
+                download.arguments = {
+                    "timeframe": mirror.TIMEFRAME_M1,
+                    "date_from": self._clock.to_utc(lo),
+                    "date_to": self._clock.to_utc(hi),
+                }
+                download.asked = False
+                self._transition(download, Stage.VERIFYING, "measured; checking ended bars")
 
     def _failed(self, download: _Machine, reason: str, now: int) -> None:
         download.answers = []

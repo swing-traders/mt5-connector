@@ -18,7 +18,7 @@ enum ProbeCommand
     OPEN_STRAY = 1, CLOSE_SYMBOL = 2, SELECT_SYMBOL = 3, FIND_PUBLISHER = 4,
     CREATE_TICKS = 5, BURST_TICKS = 6, TRADE_SESSION = 7, LOG_BOUNDARY = 8, FIRST_TICK_READ = 9,
     SETTLE_STORE = 10, FIRST_TICK_WINDOWS = 11, RELOAD_SPAWNER = 12, APPLY_PUBLISHER = 13,
-    OPEN_PUBLISHER = 14, CREATE_EMPTY_HISTORY = 15
+    OPEN_PUBLISHER = 14, CREATE_EMPTY_HISTORY = 15, SEED_TICK = 16
 };
 struct ChartState { long id; string symbol; };
 struct WatchState { string symbol; bool visible; int positions; int orders; };
@@ -409,12 +409,17 @@ void Commands()
         }
         ok = count <= 1;
     }
-    else if (operation == CREATE_TICKS || operation == CREATE_EMPTY_HISTORY)
+    else if (operation == CREATE_TICKS || operation == CREATE_EMPTY_HISTORY
+             || operation == SEED_TICK)
     {
-        ok = CustomSymbolCreate(symbol, "ConnectorProbe", _Symbol)
-             && CustomSymbolSetInteger(symbol, SYMBOL_TRADE_MODE, SYMBOL_TRADE_MODE_DISABLED)
-             && SymbolSelect(symbol, true);
-        if (ok && operation == CREATE_TICKS)
+        if (operation == SEED_TICK)
+            ok = (bool)SymbolInfoInteger(symbol, SYMBOL_CUSTOM)
+                 && (bool)SymbolInfoInteger(symbol, SYMBOL_SELECT);
+        else
+            ok = CustomSymbolCreate(symbol, "ConnectorProbe", _Symbol)
+                 && CustomSymbolSetInteger(symbol, SYMBOL_TRADE_MODE, SYMBOL_TRADE_MODE_DISABLED)
+                 && SymbolSelect(symbol, true);
+        if (ok && operation != CREATE_EMPTY_HISTORY)
         {
             MqlTick seed[];
             ArrayResize(seed, 1);
@@ -425,6 +430,14 @@ void Commands()
             seed[0].ask = 1.0001;
             seed[0].flags = TICK_FLAG_BID | TICK_FLAG_ASK;
             ok = CustomTicksAdd(symbol, seed) == 1;
+            if (ok && operation == SEED_TICK)
+            {
+                MqlTick quote;
+                while (!IsStopped()
+                       && (!SymbolInfoTick(symbol, quote) || quote.time_msc != seed[0].time_msc))
+                    Sleep(1);
+                ok = !IsStopped();
+            }
         }
         else if (ok)
         {

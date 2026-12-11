@@ -26,7 +26,7 @@ int BuildSize(const T &values[])
     return ArraySize(values);
 }
 
-void SendBusy(const ulong requestId, const uint boundSeconds);
+void SendBusy(const uint boundSeconds);
 
 #define GetTickCount64 BuildClock
 #define OnInit UnusedOnInit
@@ -42,7 +42,7 @@ void SendBusy(const ulong requestId, const uint boundSeconds);
 #undef OnTick
 #undef OnTradeTransaction
 
-void SendBusy(const ulong requestId, const uint boundSeconds)
+void SendBusy(const uint boundSeconds)
 {
     FileWrite(probeFile, probePhase, "busy", probeClock, boundSeconds);
 }

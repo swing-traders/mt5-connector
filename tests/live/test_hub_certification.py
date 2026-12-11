@@ -142,37 +142,23 @@ async def no_hidden_removal(control, before):
     assert not any(row.event is ProbeEvent.WATCH_GONE and not row.visible for row in rows[before:])
 
 
-async def retire_publisher(control, symbol, since, last_used):
-    # Retained close bookkeeping + idle grace + the next sweep.
+async def held_symbol_report(control, symbol, since):
     deadline = time.monotonic() + SAFETY_TIMEOUT_S
     while time.monotonic() < deadline:
-        log = await control.logs(since)
-        for line in log.splitlines():
-            if (
-                f"publisher EA for {symbol} connected:" in line
-                or f"the spawner keeps the publisher chart of {symbol} open:" in line
-            ):
-                last_used = max(last_used, container_log_time(line))
-        grace = last_used + control.idle_seconds - time.time()
-        if grace > 0:
-            await asyncio.sleep(grace)
-        else:
-            current = await control.command(ProbeCommand.FIND_PUBLISHER, symbol)
-            if current.chart:
-                await control.command(ProbeCommand.CLOSE_SYMBOL, symbol)
-            await control.caught_up_log(since)
-            if symbol not in listed_charts(await control.observations()).values():
-                latest = await control.logs(since)
-                touched = [
-                    container_log_time(line)
-                    for line in latest.splitlines()
-                    if f"publisher EA for {symbol} connected:" in line
-                    or f"the spawner keeps the publisher chart of {symbol} open:" in line
-                ]
-                if not touched or max(touched) + control.idle_seconds <= time.time():
-                    return
-            await asyncio.sleep(0.02)
-    raise AssertionError("the held symbol's replacement publisher did not retire")
+        current = await control.command(ProbeCommand.FIND_PUBLISHER, symbol)
+        # A replacement may follow a report the terminal journal tail has not forwarded yet.
+        log = await control.caught_up_log(since)
+        if f"'{symbol}' stays in Market Watch:" in log:
+            return
+        if current.chart:
+            await control.command(ProbeCommand.CLOSE_SYMBOL, symbol)
+            await until(
+                control.observations,
+                lambda rows, chart=current.chart: chart not in listed_charts(rows),
+                SAFETY_TIMEOUT_S,
+                "the probe-closed publisher's disappearance",
+            )
+    raise AssertionError("the held-symbol report was not observed")
 
 
 @pytest.mark.category(Category.SCHEDULING)
@@ -540,7 +526,6 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
     try:
         current = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert current.chart > 0, "the prepared publisher is not listed"
-        sent_at = time.time()
         sent = await session.submit(**order)
         assert sent.result[0].result["retcode"] == mirror.TRADE_RETCODE_PLACED, sent
         verdict = await owner.first(
@@ -555,16 +540,7 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         filled_at = deals[0].time_msc / 1000
         await unsubscribe(session, [symbol])
         await throwaway.command(ProbeCommand.CLOSE_SYMBOL, symbol)
-        await with_chart_service(HUB_URL, retire_publisher(throwaway, symbol, since, sent_at))
-        await with_chart_service(
-            HUB_URL,
-            until(
-                lambda: throwaway.logs(since),
-                lambda log: f"'{symbol}' stays in Market Watch:" in log,
-                SAFETY_TIMEOUT_S,
-                "the held-symbol report",
-            ),
-        )
+        await with_chart_service(HUB_URL, held_symbol_report(throwaway, symbol, since))
         log = "\n".join(journal_after(await throwaway.caught_up_log(since), filled_at))
         assert log.count(f"'{symbol}' stays in Market Watch:") == 1
         assert f"took '{symbol}' out of Market Watch" not in log

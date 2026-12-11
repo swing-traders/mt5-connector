@@ -65,9 +65,7 @@ def shared_spawner_terminal(directory):
     logs_saved = False
     stop_failure = None
     try:
-        runtime.command(
-            "podman", "network", "create", "--opt", "no_default_route=1", control_network
-        )
+        runtime.command("podman", "network", "create", "--internal", control_network)
         networks.append(control_network)
         runtime.command("podman", "network", "create", network)
         networks.append(network)
@@ -170,7 +168,6 @@ def shared_spawner_terminal(directory):
                 "MT5_CERT_CONTAINER": name,
                 "MT5_CERT_NETWORK": network,
                 "MT5_CERT_PROBE_FILE": COMMON + "/connector-chart-probe.tsv",
-                "MT5_CERT_IDLE_SECONDS": "10",
                 "MT5_CERT_RESYNC_SYMBOL": COLD_READ_SYMBOL,
                 "MT5_CERT_RUNTIME": "podman",
             }.items():
