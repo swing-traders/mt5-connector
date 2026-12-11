@@ -37,6 +37,8 @@ input bool TimeOrders = false;
 #define HISTORY_CALL_SPACING_MS 1000
 // Scheduling margin on https://www.mql5.com/en/docs/series/timeseries_access.
 #define BUSY_MARGIN_S 15
+// EA startup may wait five seconds: https://www.mql5.com/en/docs/runtime/running.
+#define CHART_EA_STARTUP_S (5 + BUSY_MARGIN_S)
 // One-second poll plus scheduling margin: https://www.mql5.com/en/docs/common/sleep.
 #define BUSY_PAUSE_S (1 + BUSY_MARGIN_S)
 // Service bound beyond the documented wait: https://www.mql5.com/en/docs/series/copyticks.
@@ -172,6 +174,7 @@ long g_openedCharts[];
 ENUM_CHART_ROLE g_openedRoles[];
 string g_openedSymbols[];
 ulong g_openedTemplateRounds[];
+ulong g_openedTemplateAt[];
 // The chart count at the terminal's last 4105 refusal, 0 once cleared; reported, it gates no open.
 uint g_limitRefusedAt = 0;
 
@@ -4173,7 +4176,7 @@ void ForgetKnownChart(const long chart)
 }
 
 void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string symbol,
-                    const ulong templateRound = 0)
+                    const ulong templateRound = 0, const ulong templateAt = 0)
 {
     RememberKnownChart(chart, symbol);
     if (g_cleanupPhase == CLEANUP_CHARTS)
@@ -4183,6 +4186,7 @@ void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string s
         if (g_openedCharts[i] == chart)
         {
             g_openedTemplateRounds[i] = templateRound;
+            g_openedTemplateAt[i] = templateAt;
             return;
         }
     }
@@ -4191,10 +4195,12 @@ void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string s
     ArrayResize(g_openedRoles, n + 1);
     ArrayResize(g_openedSymbols, n + 1);
     ArrayResize(g_openedTemplateRounds, n + 1);
+    ArrayResize(g_openedTemplateAt, n + 1);
     g_openedCharts[n] = chart;
     g_openedRoles[n] = role;
     g_openedSymbols[n] = symbol;
     g_openedTemplateRounds[n] = templateRound;
+    g_openedTemplateAt[n] = templateAt;
 }
 
 void ForgetOpened(const long chart)
@@ -4207,6 +4213,7 @@ void ForgetOpened(const long chart)
             ArrayRemove(g_openedRoles, i, 1);
             ArrayRemove(g_openedSymbols, i, 1);
             ArrayRemove(g_openedTemplateRounds, i, 1);
+            ArrayRemove(g_openedTemplateAt, i, 1);
         }
     }
 }
@@ -4477,7 +4484,7 @@ void CleanupSymbol(const string symbol)
     }
 }
 
-// A full round begun after the template apply must finish before an absent marker warrants retry.
+// An absent marker warrants retry only after startup and a full round begun after the apply.
 int CursorTemplateRetry()
 {
     if (g_cleanupPhase != CLEANUP_CHARTS || !g_cleanupStarted || g_cleanupChart == -1
@@ -4487,7 +4494,8 @@ int CursorTemplateRetry()
     {
         if (g_openedCharts[i] == g_cleanupChart
             && g_openedRoles[i] != ROLE_SPAWNER
-            && g_openedTemplateRounds[i] + 1 < g_cleanupRound)
+            && g_openedTemplateRounds[i] + 1 < g_cleanupRound
+            && GetTickCount64() - g_openedTemplateAt[i] >= (ulong)CHART_EA_STARTUP_S * 1000)
         {
             if (ChartMarkerIndex(g_cleanupChart) < 0)
                 return i;
@@ -4653,7 +4661,7 @@ bool ApplyChartTemplate(const long chart, const ENUM_CHART_ROLE role, const stri
     }
     else
     {
-        RememberOpened(chart, role, symbol, g_cleanupRound);
+        RememberOpened(chart, role, symbol, g_cleanupRound, GetTickCount64());
         for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
             if (g_strayCharts[i] == chart)
                 ArrayRemove(g_strayCharts, i, 1);

@@ -18,6 +18,7 @@ from mirror_samples import CLOCK
 
 from mt5connector.server import ws_server
 from mt5connector.server.hub_resync import Cause, Resync, TickStore
+from mt5connector.server.windows import broker_window
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.history_wire import TICK_TIMEFRAME
 from mt5connector.server.wire.push_wire import ChartRole
@@ -277,9 +278,26 @@ async def measured(ea, *, first_tick=FIRST_TICK, symbol="EURUSD"):
     )
 
 
+async def read_month(ea):
+    request = await ea.request(timeout=SWEEP_BOUND_S)
+    call, arguments = arguments_of(request)
+    assert call is calls.Call.COPY_TICKS_RANGE
+    assert arguments["flags"] == mirror.COPY_TICKS_ALL
+    await ea.send(
+        answer(request.request_id, call, np.array([], dtype=np.dtype(list(mirror.TICKS.dtype))))
+    )
+
+
 async def verify_month(ea, *, empty=False, failure=False):
     request = await ea.request()
     call, arguments = arguments_of(request)
+    while call is calls.Call.COPY_TICKS_RANGE:
+        assert arguments["flags"] == mirror.COPY_TICKS_ALL
+        await ea.send(
+            answer(request.request_id, call, np.array([], dtype=np.dtype(list(mirror.TICKS.dtype))))
+        )
+        request = await ea.request()
+        call, arguments = arguments_of(request)
     assert call is calls.Call.COPY_RATES_RANGE
     assert arguments["timeframe"] == mirror.TIMEFRAME_M1
     # Broker Nov 9 23:59 is the final minute of the ended broker days on Nov 10.
@@ -381,6 +399,52 @@ async def test_the_next_due_pass_records_a_forgotten_month_restored_by_the_full_
             await ea.close()
 
 
+async def test_every_due_month_is_read_after_an_early_measurement_before_verification(
+    tmp_path, clock, run_server
+):
+    paths = [month_file(tmp_path, month) for month in ("202610", "202611")]
+    record(tmp_path, {})
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        await eventually(lambda: all(not path.exists() for path in paths), timeout=SWEEP_BOUND_S)
+        clock[1] += 600
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        try:
+            await measured(ea, first_tick=epoch("2015-01-01T00:00:00"))
+            for path, lo, hi in (
+                (paths[0], epoch("2026-10-01T00:00:00"), epoch("2026-11-01T00:00:00") - 1),
+                (paths[1], epoch("2026-11-01T00:00:00"), epoch("2026-12-01T00:00:00") - 1),
+            ):
+                request = await ea.request(timeout=SWEEP_BOUND_S)
+                call, arguments = arguments_of(request)
+                assert call is calls.Call.COPY_TICKS_RANGE
+                broker_lo, broker_hi = broker_window(CLOCK, CLOCK.to_utc(lo), CLOCK.to_utc(hi))
+                assert arguments == {
+                    "symbol": "EURUSD",
+                    "date_from": broker_lo,
+                    "date_to": broker_hi,
+                    "flags": mirror.COPY_TICKS_ALL,
+                }
+                ticks = np.array(
+                    [(lo, 1.0, 1.1, 0.0, 0, lo * 1000, mirror.TICK_FLAG_BID, 0.0)],
+                    dtype=np.dtype(list(mirror.TICKS.dtype)),
+                )
+                await ea.send(answer(request.request_id, call, ticks, last=False))
+                assert await ea.received(timeout=SWEEP_BOUND_S) == binary.Receipt(
+                    request.request_id, 0
+                )
+                path.write_bytes(b"restored by month read")
+                await ea.send(answer(request.request_id, call, ticks, part=1))
+            await verify_month(ea)
+            await eventually(lambda: len(stored(tmp_path)["months"]) == 2)
+            assert stored(tmp_path)["outcome"] == "downloaded"
+            assert all(path.read_bytes() == b"restored by month read" for path in paths)
+        finally:
+            await ea.close()
+
+
 async def test_start_deletes_downloads_verifies_and_claims_only_ended_broker_blocks(
     tmp_path, clock, run_server
 ):
@@ -474,6 +538,8 @@ async def test_three_failed_attempts_are_reported_and_a_later_pass_clears_them(
             await measured(ea)
             if returned:
                 await verify_month(ea, failure=True)
+            else:
+                await read_month(ea)
             await requests_finished(port)
             if attempt < 2:
                 assert stored(tmp_path)["months"] == {}
@@ -626,7 +692,7 @@ async def test_an_empty_store_has_no_tick_era_claim_or_failure(tmp_path, clock, 
             await ea.close()
 
 
-async def test_a_newest_month_without_ended_bars_is_verified_without_a_tick_read(
+async def test_a_newest_month_without_ended_bars_is_verified_without_a_minute_tick_read(
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
@@ -1138,6 +1204,7 @@ async def test_terminal_source_gates_only_the_deleted_window_and_symbols_are_ind
                         ),
                     )
                 )
+                await read_month(ea)
                 verification = await ea.request(timeout=SWEEP_BOUND_S)
                 assert arguments_of(verification)[0] is calls.Call.COPY_RATES_RANGE
                 arguments = {
@@ -1418,7 +1485,7 @@ async def test_a_resyncs_pending_history_close_does_not_hold_another_symbols_ope
             await ea.close()
 
 
-async def test_a_terminal_request_is_routed_until_its_months_are_deleted_and_syncing_until_measured(
+async def test_terminal_reads_are_routed_until_deletion_and_syncing_until_last_due_month_read_ends(
     tmp_path, clock, run_server
 ):
     path = month_file(tmp_path)
@@ -1474,6 +1541,7 @@ async def test_a_terminal_request_is_routed_until_its_months_are_deleted_and_syn
             ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
             path.write_bytes(b"downloaded")
             await measured(ea)
+            await read_month(ea)
             verification = await ea.request(timeout=SWEEP_BOUND_S)
             assert arguments_of(verification)[0] is calls.Call.COPY_RATES_RANGE
             await second.ask(5, calls.Call.COPY_RATES_RANGE, **arguments, source=1)
@@ -1631,6 +1699,7 @@ async def test_months_found_due_while_a_machine_runs_start_a_new_machine_after_i
             ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
             december.write_bytes(b"downloaded")
             await measured(ea)
+            await read_month(ea)
             await eventually(lambda: len(stored(tmp_path)["months"]) == 2)
             assert (await listed(port, ea)).resync_failure == ""
         finally:
@@ -2806,6 +2875,7 @@ async def test_a_chart_failure_during_a_pending_pass_read_fails_its_attempt(
             path.write_bytes(b"downloaded")
             if call is calls.Call.COPY_RATES_RANGE:
                 await measured(ea)
+                await read_month(ea)
             request = await ea.request(timeout=SWEEP_BOUND_S)
             assert arguments_of(request)[0] is call
             await spawner.send(binary.ChartFailed(ChartRole.HISTORY, "EURUSD", 4105))
@@ -2848,6 +2918,7 @@ async def test_a_pass_reads_answer_in_parts_is_credited_part_by_part(tmp_path, c
         try:
             path.write_bytes(b"downloaded")
             await measured(ea)
+            await read_month(ea)
             request = await ea.request(timeout=SWEEP_BOUND_S)
             assert arguments_of(request)[0] is calls.Call.COPY_RATES_RANGE
             empty = np.zeros(0, dtype=np.dtype(list(mirror.RATES.dtype)))

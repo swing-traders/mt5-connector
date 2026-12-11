@@ -3,6 +3,7 @@
 import asyncio
 
 import numpy as np
+from nautilus_trader.core.nautilus_pyo3 import WebSocketClient
 from websockets.exceptions import ConnectionClosed
 
 from mt5connector.wire import binary, calls, mirror
@@ -47,6 +48,7 @@ class HubDouble:
         self.received: list[list] = []
         self.connections = []
         self.answers: dict[calls.Call, list] = {}
+        self.request_received = asyncio.Event()
 
     async def handler(self, ws):
         self.connections.append(ws)
@@ -61,8 +63,10 @@ class HubDouble:
                 frames.append(frame)
                 if isinstance(frame, binary.Subscribe | binary.Unsubscribe):
                     await ws.send(binary.encode(binary.Ack(frame.op_id)))
-                elif isinstance(frame, binary.Request) and calls.Call(frame.call) in self.answers:
-                    await self._answered(ws, frame)
+                elif isinstance(frame, binary.Request):
+                    self.request_received.set()
+                    if calls.Call(frame.call) in self.answers:
+                        await self._answered(ws, frame)
         except ConnectionClosed:
             pass
 
@@ -103,6 +107,47 @@ class HubDouble:
 
     async def fail(self, request: binary.Request, error: binary.AnswerError, last_error=0):
         await self.push(binary.Answer(request.request_id, 0, True, last_error, error=error))
+
+
+class ControlledClock:
+    """Moves virtual loop time, settling due callbacks and the native writes they start."""
+
+    def __init__(self, monkeypatch):
+        self.loop = asyncio.get_running_loop()
+        self.now = 0.0
+        self.sending = set()
+        send = WebSocketClient.send_on_connection
+
+        async def sent(client, *args, **kwargs):
+            async def written():
+                return await send(client, *args, **kwargs)
+
+            writing = asyncio.create_task(written())
+            self.sending.add(writing)
+            try:
+                return await writing
+            finally:
+                self.sending.remove(writing)
+
+        monkeypatch.setattr(self.loop, "time", lambda: self.now)
+        monkeypatch.setattr(WebSocketClient, "send_on_connection", sent)
+
+    async def settle(self):
+        """Drains asyncio's runnable work and waits for native write completion."""
+        while (
+            self.loop._ready
+            or any(
+                not timer.cancelled() and timer.when() <= self.now for timer in self.loop._scheduled
+            )
+            or self.sending
+        ):
+            if self.sending:
+                await asyncio.gather(*self.sending)
+            await asyncio.sleep(0)
+
+    async def advance(self, seconds):
+        self.now += seconds
+        await self.settle()
 
 
 async def eventually(predicate, timeout=3.0):
