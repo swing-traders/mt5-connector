@@ -19,4 +19,4 @@ The `functional` workflow runs one job per category, serialized on the demo logi
 
 Spawner cases share one owned demo terminal and its native chart probe. They open publisher charts on fully tradable symbols from the broker's listing. The concurrency history cases read only the fixed short-archive stock CFDs declared in `tests/live/certification.py`; chart load downloads no other symbol's archive. The restart case keeps the container and terminal data, and the paused case stops the terminal process until its read ends and its EA disconnects.
 
-`cert_chart_map.mq5` identifies the spawner chart for `chart_probe.mq5`; `probe_gui.py` attaches these scripts to that chart. `cert_observer.py` records additional evidence when explicitly loaded as a pytest plugin. These probes are used by ordinary pytest cases.
+`cert_chart_map.mq5` identifies the spawner chart for `chart_probe.mq5`; `probe_gui.py` attaches these scripts to that chart. These probes are used by ordinary pytest cases.

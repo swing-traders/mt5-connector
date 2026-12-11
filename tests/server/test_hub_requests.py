@@ -104,11 +104,6 @@ async def publisher(port, symbol="EURUSD"):
     return ea
 
 
-async def nothing(ws, timeout=0.3):
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(ws.recv(), timeout)
-
-
 def warnings(caplog):
     return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
 
@@ -305,31 +300,26 @@ async def test_an_ea_answering_not_served_is_refused_as_a_broken_frame():
     server.close()
 
 
-async def test_a_request_no_ea_serves_is_deferred_at_once_and_its_chart_asked_each_time():
-    hub, server, port = await run_hub()
-    loop = asyncio.get_running_loop()
-    async with verified(port) as spawner:
-        consumer = await Consumer.connect(port)
-
-        started = loop.time()
-        await consumer.ask(1, Call.SYMBOL_INFO, symbol="XAUUSD")
-        first = await consumer.received()
-        answered_in = loop.time() - started
-        await consumer.ask(2, Call.SYMBOL_INFO_TICK, symbol="XAUUSD")
-        second = await consumer.received()
-        opened = [await spawner.received(), await spawner.received()]
-
-        assert answered_in < 0.010
-        assert [(first.request_id, error_of(first)), (second.request_id, error_of(second))] == [
-            (1, deferred(ErrorKind.NO_PUBLISHER)),
-            (2, deferred(ErrorKind.NO_PUBLISHER)),
-        ]
-        assert opened == [binary.OpenChart(ChartRole.PUBLISHER, "XAUUSD")] * 2
-        with pytest.raises(TimeoutError):
-            await spawner.received(timeout=0.3)
-        await consumer.close()
-        await spawner.close()
-    server.close()
+async def test_a_request_no_ea_serves_is_deferred_at_once_and_its_chart_asked_each_time(
+    monkeypatch,
+):
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    spawner = eas[ChartRole.SPAWNER]
+    controlled_clock(monkeypatch)
+    _ask(node, 1, Call.SYMBOL_INFO, symbol="XAUUSD")
+    _ask(node, 2, Call.SYMBOL_INFO_TICK, symbol="XAUUSD")
+    await settle()
+    assert [(reply.request_id, error_of(reply)) for reply in _replies(node)] == [
+        (1, deferred(ErrorKind.NO_PUBLISHER)),
+        (2, deferred(ErrorKind.NO_PUBLISHER)),
+    ]
+    assert [
+        frame
+        for frame in _to_ea(spawner)
+        if isinstance(frame, binary.OpenChart) and frame.symbol == "XAUUSD"
+    ] == [binary.OpenChart(ChartRole.PUBLISHER, "XAUUSD")] * 2
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 @pytest.mark.parametrize("call", list(HISTORY_ARGUMENTS), ids=lambda call: call.name.lower())
@@ -486,29 +476,19 @@ async def test_two_requests_an_ea_answers_in_reverse_order_resolve_each_with_its
     server.close()
 
 
-async def test_an_ea_leaving_answers_each_request_pending_on_it_ea_gone_at_once():
-    hub, server, port = await run_hub()
-    loop = asyncio.get_running_loop()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        consumer = await Consumer.connect(port)
-        await consumer.ask(1, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        await consumer.ask(2, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        await eurusd.request()
-        await eurusd.request()
-
-        started = loop.time()
-        await eurusd.close()
-        gone = [await consumer.received(timeout=0.1), await consumer.received(timeout=0.1)]
-
-        assert loop.time() - started < 0.1
-        assert sorted((reply.request_id, error_of(reply)) for reply in gone) == [
-            (1, (ErrorKind.EA_GONE, None)),
-            (2, (ErrorKind.EA_GONE, None)),
-        ]
-        await consumer.close()
-        await spawner.close()
-    server.close()
+async def test_an_ea_leaving_answers_each_request_pending_on_it_ea_gone_at_once(monkeypatch):
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    controlled_clock(monkeypatch)
+    _ask(node, 1, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    _ask(node, 2, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    assert len(_asked(eurusd)) == 2
+    await eurusd.close()
+    await settle()
+    assert _answers(node) == [(1, ErrorKind.EA_GONE), (2, ErrorKind.EA_GONE)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_a_read_its_ea_never_answers_is_answered_timeout_at_the_read_deadline(
@@ -516,90 +496,79 @@ async def test_a_read_its_ea_never_answers_is_answered_timeout_at_the_read_deadl
 ):
     caplog.set_level(logging.WARNING, logger="mt5connector.server.ws_server")
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
-    hub, server, port = await run_hub()
-    loop = asyncio.get_running_loop()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        consumer = await Consumer.connect(port)
-
-        await consumer.ask(5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        request = await eurusd.request()
-        started = loop.time()
-        timed = await consumer.received()
-        waited = loop.time() - started
-        await eurusd.send(answer(request.request_id, Call.SYMBOL_INFO_TICK, tick()))
-
-        assert 0.19 <= waited < 0.3
-        assert (timed.request_id, error_of(timed)) == (5, (ErrorKind.TIMEOUT, None))
-        await nothing(consumer.ws)
-        assert [
-            record.levelno for record in caplog.records if "deadline" in record.getMessage()
-        ] == [logging.ERROR]
-        assert any(f"request {request.request_id}" in warning for warning in warnings(caplog))
-        await consumer.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    (asked,) = _asked(eurusd)
+    await clock.advance(0.199)
+    assert _answers(node) == []
+    await clock.advance(0.002)
+    assert _answers(node) == [(5, ErrorKind.TIMEOUT)]
+    eurusd.put_ea(answer(asked, Call.SYMBOL_INFO_TICK, tick()))
+    await settle()
+    assert _answers(node) == [(5, ErrorKind.TIMEOUT)]
+    assert [record.levelno for record in caplog.records if "deadline" in record.getMessage()] == [
+        logging.ERROR
+    ]
+    assert any(f"request {asked}" in warning for warning in warnings(caplog))
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 @pytest.mark.parametrize("call", list(HISTORY_ARGUMENTS), ids=lambda call: call.name.lower())
 async def test_a_history_read_its_ea_sends_no_busy_for_is_held_at_the_hub_for_the_history_bound(
     call,
+    monkeypatch,
 ):
-    hub, server, port = await run_hub()
-    async with verified(port) as spawner:
-        eurusd = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
-        consumer = await Consumer.connect(port)
-
-        asked = time.monotonic()
-        await consumer.ask(5, call, symbol="EURUSD", **HISTORY_ARGUMENTS[call])
-        await eurusd.request()
-        (pending,) = hub._requests.all()
-
-        assert 900 <= pending.deadline - asked < 901
-        await consumer.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 5, call, symbol="EURUSD", **HISTORY_ARGUMENTS[call])
+    await settle()
+    assert len(_asked(eas[ChartRole.HISTORY])) == 1
+    await clock.advance(899.999)
+    assert _answers(node) == []
+    await clock.advance(0.002)
+    assert _answers(node) == [(5, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_a_busy_holds_a_read_past_its_deadline_and_its_answer_within_the_bound_is_delivered(
     monkeypatch,
 ):
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
-    hub, server, port = await run_hub()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        consumer = await Consumer.connect(port)
-
-        await consumer.ask(3, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        request = await eurusd.request()
-        await eurusd.send(binary.Busy(request.request_id, 1))
-        told = await consumer.received()
-        await asyncio.sleep(0.5)
-        await eurusd.send(answer(request.request_id, Call.SYMBOL_INFO_TICK, tick()))
-        answered = await consumer.received()
-
-        assert told == binary.Busy(3, 1)
-        assert (answered.request_id, answered.error, answered.last) == (3, None, True)
-        await consumer.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 3, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    (asked,) = _asked(eurusd)
+    eurusd.put_ea(binary.Busy(asked, 1))
+    await settle()
+    await clock.advance(0.5)
+    assert _replies(node) == [binary.Busy(3, 1)]
+    eurusd.put_ea(answer(asked, Call.SYMBOL_INFO_TICK, tick()))
+    await settle()
+    assert _parts(node, 3) == [(0, True, None)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_an_ea_whose_pongs_stop_is_dropped_and_its_requests_answered_ea_gone(monkeypatch):
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-
-    while eurusd.closed is None:
-        await asyncio.sleep(0.005)
-
-    # Three intervals without a pong, and the interval before the ping that went unanswered.
-    assert loop.time() - started < 0.2
+    clock = controlled_clock(monkeypatch)
+    await clock.advance(0.02)
+    assert eurusd.pings
+    await clock.advance(0.059)
+    assert eurusd.closed is None
+    assert _answers(peers[-1]) == []
+    await clock.advance(0.002)
+    assert eurusd.closed is not None
     assert _answers(peers[-1]) == [(9, ErrorKind.EA_GONE)]
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
@@ -607,18 +576,17 @@ async def test_a_busy_holds_off_the_keepalive_until_its_bound_and_margin_pass(mo
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
-    loop = asyncio.get_running_loop()
+    clock = controlled_clock(monkeypatch)
     eurusd.put_ea(binary.Busy(eurusd.asked, 1))
-    started = loop.time()
-
-    await asyncio.sleep(0.5)
-    kept = eurusd.closed is None
-    while eurusd.closed is None:
-        await asyncio.sleep(0.005)
-
-    assert kept
-    assert 1.2 <= loop.time() - started < 1.5
+    await settle()
+    await clock.advance(0.02)
+    await clock.advance(1.179)
+    assert eurusd.closed is None
+    assert _answers(peers[-1]) == []
+    await clock.advance(0.002)
+    assert eurusd.closed is not None
     assert _answers(peers[-1]) == [(9, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
@@ -626,51 +594,39 @@ async def test_a_history_reads_busy_holds_its_request_and_its_eas_keepalive_for_
     monkeypatch,
 ):
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
-    timeouts = []
-    wait = asyncio.wait
-
-    async def timed_wait(aws, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
-        timeouts.append(timeout)
-        return await wait(aws, timeout=timeout, return_when=return_when)
-
-    monkeypatch.setattr(asyncio, "wait", timed_wait)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
-    told = time.monotonic()
+    clock = controlled_clock(monkeypatch)
     eurusd.put_ea(binary.Busy(eurusd.asked, calls.HISTORY_BUSY_S))
-
-    await asyncio.sleep(0.5)
-    (pending,) = hub._requests.all()
-    bound = calls.HISTORY_BUSY_S + calls.BUSY_MARGIN_S
-
+    await settle()
+    await clock.advance(0.02)
+    await clock.advance(calls.HISTORY_BUSY_S + calls.BUSY_MARGIN_S - 0.021)
     assert eurusd.closed is None
-    assert bound <= pending.deadline - told < bound + 1
-    # The keepalive waits for the deaf EA's pong until the busy's bound and margin pass.
-    assert bound - 1 < max(timeout for timeout in timeouts if timeout is not None) <= bound
+    assert _answers(peers[-1]) == []
+    await clock.advance(0.002)
+    assert eurusd.closed is not None
+    assert _answers(peers[-1]) == [(9, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
 async def test_an_ea_wide_busy_holds_a_read_pending_on_its_ea_past_its_deadline(monkeypatch):
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
-    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
-    hub, server, port = await run_hub()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        consumer = await Consumer.connect(port)
-
-        await consumer.ask(5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        request = await eurusd.request()
-        await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 1))
-        told = await consumer.received()
-        assert told == binary.Busy(5, 1)
-        await nothing(consumer.ws, timeout=0.5)
-        await eurusd.send(answer(request.request_id, Call.SYMBOL_INFO_TICK, tick()))
-        answered = await consumer.received()
-
-        assert (answered.request_id, answered.error, answered.last) == (5, None, True)
-        await consumer.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.5)
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    (asked,) = _asked(eurusd)
+    eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
+    await settle()
+    await clock.advance(0.5)
+    assert _replies(node) == [binary.Busy(5, 1)]
+    eurusd.put_ea(answer(asked, Call.SYMBOL_INFO_TICK, tick()))
+    await settle()
+    assert _parts(node, 5) == [(0, True, None)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_a_read_sent_to_an_ea_under_its_ea_wide_busy_is_held_past_its_deadline(
@@ -678,62 +634,49 @@ async def test_a_read_sent_to_an_ea_under_its_ea_wide_busy_is_held_past_its_dead
 ):
     caplog.set_level(logging.DEBUG, logger="mt5connector.server.ws_server")
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
-    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
-    hub, server, port = await run_hub()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        consumer = await Consumer.connect(port)
-
-        await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 1))
-        await eventually(
-            lambda: any("busy for" in record.getMessage() for record in caplog.records)
-        )
-        await consumer.ask(5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        request = await eurusd.request()
-        told = await consumer.received()
-        assert told == binary.Busy(5, 1)
-        await nothing(consumer.ws, timeout=0.5)
-        await eurusd.send(answer(request.request_id, Call.SYMBOL_INFO_TICK, tick()))
-        answered = await consumer.received()
-
-        assert (answered.request_id, answered.error, answered.last) == (5, None, True)
-        assert "the publisher EA for EURUSD is busy for up to 1 s" in [
-            record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG
-        ]
-        await consumer.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.5)
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    clock = controlled_clock(monkeypatch)
+    eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
+    await settle()
+    _ask(node, 5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    (asked,) = _asked(eurusd)
+    await clock.advance(0.5)
+    assert _replies(node) == [binary.Busy(5, 1)]
+    eurusd.put_ea(answer(asked, Call.SYMBOL_INFO_TICK, tick()))
+    await settle()
+    assert _parts(node, 5) == [(0, True, None)]
+    assert "the publisher EA for EURUSD is busy for up to 1 s" in [
+        record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG
+    ]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_an_eas_next_frame_ends_its_hold_and_a_pending_read_waits_its_deadline_from_then(
     monkeypatch,
 ):
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
-    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
-    hub, server, port = await run_hub()
-    loop = asyncio.get_running_loop()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        consumer = await Consumer.connect(port)
-
-        await consumer.ask(5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        await eurusd.request()
-        await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 1))
-        told = await consumer.received()
-        assert told == binary.Busy(5, 1)
-        await eurusd.send(sample("EURUSD"))
-        sent = loop.time()
-        timed = await consumer.received()
-        waited = loop.time() - sent
-
-        assert (timed.request_id, error_of(timed)) == (5, (ErrorKind.TIMEOUT, None))
-        # One read deadline after the frame, well before the hold's bound and margin pass.
-        assert 0.15 <= waited < 0.6
-        await consumer.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.5)
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
+    await settle()
+    assert _replies(node) == [binary.Busy(5, 1)]
+    await clock.advance(0.5)
+    eurusd.put_ea(sample("EURUSD"))
+    await settle()
+    await clock.advance(0.199)
+    assert _answers(node) == []
+    await clock.advance(0.002)
+    assert _answers(node) == [(5, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_an_ea_wide_hold_that_ends_with_nothing_from_its_ea_answers_timeout_and_drops_it(
@@ -742,14 +685,17 @@ async def test_an_ea_wide_hold_that_ends_with_nothing_from_its_ea_answers_timeou
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
-    loop = asyncio.get_running_loop()
+    clock = controlled_clock(monkeypatch)
     eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
-    started = loop.time()
-
-    await eventually(lambda: eurusd.closed is not None)
-
-    assert 1.2 <= loop.time() - started < 1.5
+    await settle()
+    await clock.advance(0.02)
+    await clock.advance(1.179)
+    assert eurusd.closed is None
+    assert _answers(peers[-1]) == []
+    await clock.advance(0.002)
+    assert eurusd.closed is not None
     assert _answers(peers[-1]) == [(9, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
@@ -757,18 +703,20 @@ async def test_a_spawner_under_an_ea_wide_busy_is_kept_until_its_hold_ends(monke
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
     hub = ws_server.Hub(CLOCK, settings())
-    spawner = Peer()
+    spawner = Peer(deaf=True)
     tasks = [asyncio.create_task(hub.handler(spawner))]
     spawner.put_ea(binary.EaHello(ChartRole.SPAWNER, "EURUSD"))
     await settle()
-    loop = asyncio.get_running_loop()
-    spawner.deaf = True
+    clock = controlled_clock(monkeypatch)
     spawner.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
-    started = loop.time()
-
-    await eventually(lambda: spawner.closed is not None)
-
-    assert 1.2 <= loop.time() - started < 1.5
+    await settle()
+    await clock.advance(0.02)
+    assert spawner.pings
+    await clock.advance(1.179)
+    assert spawner.closed is None
+    await clock.advance(0.002)
+    assert spawner.closed is not None
+    monkeypatch.undo()
     await _end([spawner], tasks)
 
 
@@ -776,18 +724,21 @@ async def test_a_shorter_hold_replacing_a_longer_one_drops_a_hung_ea_at_its_own_
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.1)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
-    loop = asyncio.get_running_loop()
+    clock = controlled_clock(monkeypatch)
     eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 2))
-    # Past the ping timeout, so the keepalive is waiting on the first hold when it is replaced.
-    await asyncio.sleep(0.15)
+    await settle()
+    await clock.advance(0.02)
+    assert eurusd.pings
+    await clock.advance(0.15)
+    assert eurusd.closed is None
     eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 0))
-    started = loop.time()
-
-    await eventually(lambda: eurusd.closed is not None)
-
-    # The replacement's bound and margin, well before the first hold's.
-    assert 0.09 <= loop.time() - started < 0.6
+    await settle()
+    await clock.advance(0.099)
+    assert eurusd.closed is None
+    await clock.advance(0.002)
+    assert eurusd.closed is not None
     assert _answers(peers[-1]) == [(9, ErrorKind.TIMEOUT)]
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
@@ -797,20 +748,20 @@ async def test_a_pong_from_an_ea_ends_its_hold_and_a_pending_read_waits_its_dead
     monkeypatch.setattr(ws_server, "PING_INTERVAL_S", 0.02)
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
     hub, peers, tasks, eurusd = await _asked_a_deaf_publisher(settings())
-    loop = asyncio.get_running_loop()
+    clock = controlled_clock(monkeypatch)
     eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 5))
     await settle()
-    await eventually(lambda: len(eurusd.pings) > 0)
-
+    await clock.advance(0.02)
+    assert eurusd.pings
     eurusd.deaf = False
     eurusd.pong()
-    ponged = loop.time()
-    await eventually(lambda: _answers(peers[-1]) != [])
-
-    # One read deadline after the pong, long before the hold's bound and margin.
-    assert loop.time() - ponged < 1.0
+    await settle()
+    await clock.advance(0.199)
+    assert _answers(peers[-1]) == []
+    await clock.advance(0.002)
     assert _answers(peers[-1]) == [(9, ErrorKind.TIMEOUT)]
     assert eurusd.closed is None
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
@@ -819,37 +770,27 @@ async def test_an_ea_wide_busy_holds_every_request_pending_on_its_ea_each_under_
 ):
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.2)
     monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.5)
-    hub, server, port = await run_hub()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        first = await Consumer.connect(port)
-        second = await Consumer.connect(port)
-
-        await first.ask(5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        await second.ask(5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        await second.ask(7, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        requests = [await eurusd.request() for _ in range(3)]
-        await eurusd.send(binary.Busy(calls.EA_BUSY_ID, 1))
-        assert await first.received() == binary.Busy(5, 1)
-        assert {await second.received(), await second.received()} == {
-            binary.Busy(5, 1),
-            binary.Busy(7, 1),
-        }
-        await asyncio.gather(nothing(first.ws, timeout=0.5), nothing(second.ws, timeout=0.5))
-        for request in requests:
-            await eurusd.send(answer(request.request_id, Call.SYMBOL_INFO_TICK, tick()))
-        answered = [await first.received(), await second.received(), await second.received()]
-
-        assert [(reply.request_id, reply.error) for reply in answered] == [
-            (5, None),
-            (5, None),
-            (7, None),
-        ]
-        await first.close()
-        await second.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    hub, peers, tasks, eas, (first, second) = await _paced(settings(), consumers=2)
+    eurusd = eas[ChartRole.PUBLISHER]
+    clock = controlled_clock(monkeypatch)
+    _ask(first, 5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    _ask(second, 5, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    _ask(second, 7, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    await settle()
+    requests = _asked(eurusd)
+    eurusd.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
+    await settle()
+    await clock.advance(0.5)
+    assert _replies(first) == [binary.Busy(5, 1)]
+    assert _replies(second) == [binary.Busy(5, 1), binary.Busy(7, 1)]
+    for request in requests:
+        eurusd.put_ea(answer(request, Call.SYMBOL_INFO_TICK, tick()))
+    await settle()
+    assert _parts(first, 5) == [(0, True, None)]
+    assert _parts(second, 5) == [(0, True, None)]
+    assert _parts(second, 7) == [(0, True, None)]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_a_released_read_command_and_history_request_each_wait_their_own_calls_deadline(
@@ -858,52 +799,49 @@ async def test_a_released_read_command_and_history_request_each_wait_their_own_c
     monkeypatch.setattr(calls, "COMMAND_DEADLINE_S", 0.1)
     monkeypatch.setattr(calls, "READ_DEADLINE_S", 0.4)
     monkeypatch.setattr(calls, "HISTORY_BUSY_S", 0.9)
-    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.2)
-    hub, server, port = await run_hub()
-    loop = asyncio.get_running_loop()
-    async with verified(port) as spawner:
-        eurusd = await publisher(port)
-        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
-        history = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
-        consumer = await Consumer.connect(port)
-
-        await consumer.ask(1, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
-        read = await eurusd.request()
-        await consumer.ask(2, Call.SUBMIT, **submit_intent("EURUSD"))
-        await execution.request()
-        await consumer.ask(3, Call.RANGES, symbol="EURUSD")
-        await history.request()
-        # The read's own earlier busy is no longer kept once its EA's hold ends. It is received
-        # before the holds: a busy still unsent would take a later one's end.
-        await eurusd.send(binary.Busy(read.request_id, 3))
-        told = [await consumer.received()]
-        for ea in (eurusd, execution, history):
-            await ea.send(binary.Busy(calls.EA_BUSY_ID, 3))
-        told += [await consumer.received() for _ in range(3)]
-        assert sorted((busy.request_id, busy.bound_s) for busy in told) == [
-            (1, 3),
-            (1, 3),
-            (2, 3),
-            (3, 3),
-        ]
-        for ea in (eurusd, execution, history):
-            await ea.send(sample("EURUSD"))
-        released = loop.time()
-        waited = {}
-        for _ in range(3):
-            timed = await consumer.received(timeout=2.0)
-            assert error_of(timed) == (ErrorKind.TIMEOUT, None)
-            waited[timed.request_id] = loop.time() - released
-
-        assert 0.07 <= waited[2] < 0.3
-        assert 0.35 <= waited[1] < 0.7
-        assert 0.85 <= waited[3] < 1.5
-        await consumer.close()
-        await history.close()
-        await execution.close()
-        await eurusd.close()
-        await spawner.close()
-    server.close()
+    monkeypatch.setattr(calls, "BUSY_MARGIN_S", 0.5)
+    hub, peers, tasks, eas, (node,) = await _paced(settings())
+    eurusd = eas[ChartRole.PUBLISHER]
+    execution = eas[ChartRole.EXECUTION]
+    history = eas[ChartRole.HISTORY]
+    clock = controlled_clock(monkeypatch)
+    _ask(node, 1, Call.SYMBOL_INFO_TICK, symbol="EURUSD")
+    _ask(node, 2, Call.SUBMIT, **submit_intent("EURUSD"))
+    _ask(node, 3, Call.RANGES, symbol="EURUSD")
+    await settle()
+    (read,) = _asked(eurusd)
+    eurusd.put_ea(binary.Busy(read, 3))
+    await settle()
+    for ea in (eurusd, execution, history):
+        ea.put_ea(binary.Busy(calls.EA_BUSY_ID, 3))
+    await settle()
+    assert sorted((busy.request_id, busy.bound_s) for busy in _replies(node)) == [
+        (1, 3),
+        (1, 3),
+        (2, 3),
+        (3, 3),
+    ]
+    for ea in (eurusd, execution, history):
+        ea.put_ea(sample("EURUSD"))
+    await settle()
+    await clock.advance(0.099)
+    assert _answers(node) == []
+    await clock.advance(0.002)
+    assert _answers(node) == [(2, ErrorKind.TIMEOUT)]
+    await clock.advance(0.298)
+    assert _answers(node) == [(2, ErrorKind.TIMEOUT)]
+    await clock.advance(0.002)
+    assert _answers(node) == [(2, ErrorKind.TIMEOUT), (1, ErrorKind.TIMEOUT)]
+    await clock.advance(0.498)
+    assert _answers(node) == [(2, ErrorKind.TIMEOUT), (1, ErrorKind.TIMEOUT)]
+    await clock.advance(0.002)
+    assert _answers(node) == [
+        (2, ErrorKind.TIMEOUT),
+        (1, ErrorKind.TIMEOUT),
+        (3, ErrorKind.TIMEOUT),
+    ]
+    monkeypatch.undo()
+    await _end(peers, tasks)
 
 
 async def test_another_eas_requests_are_answered_while_one_ea_is_held(monkeypatch):
@@ -1941,8 +1879,25 @@ async def test_a_window_invalid_in_true_utc_about_a_clock_change_is_refused_by_t
 
         assert (reply.request_id, error_of(reply)) == (1, (ErrorKind.INVALID_WINDOW, None))
         assert reply.error.message == message
-        with pytest.raises(asyncio.TimeoutError):
-            await ea.request(timeout=0.3)
+        valid = {
+            "symbol": "EURUSD",
+            "date_from": SPRING - 86_400,
+            "date_to": SPRING - 86_400 + 60,
+        }
+        if call is Call.COPY_RATES_RANGE:
+            valid["timeframe"] = mirror.TIMEFRAME_M1
+        else:
+            valid["flags"] = 1
+        await consumer.ask(2, call, **valid)
+        forwarded = await ea.request(timeout=hub_doubles.SAFETY_TIMEOUT_S)
+        assert arguments_of(forwarded) == (
+            call,
+            valid
+            | {
+                "date_from": CLOCK.to_broker(SPRING - 86_400),
+                "date_to": CLOCK.to_broker(SPRING - 86_400 + 60),
+            },
+        )
         await consumer.close()
         await ea.close()
         await spawner.close()
@@ -2309,14 +2264,17 @@ async def test_a_credit_given_during_its_eas_hold_holds_the_read_to_the_holds_en
     account.put_ea(binary.Busy(calls.EA_BUSY_ID, 1))
     await settle()
 
+    clock = controlled_clock(monkeypatch)
     node.put_frame(binary.Receipt(4, 0))
-    await asyncio.sleep(0.6)
+    await settle()
+    await clock.advance(0.6)
 
     # Told the hold's bound, and not timed out at the read deadline.
     assert _replies(node)[1:] == [binary.Busy(4, 1)]
     account.put_ea(answer(asked, Call.POSITIONS_GET, [_record(Call.POSITIONS_GET, 2)], part=1))
     await settle()
     assert _parts(node, 4) == [(0, False, None), (1, True, None)]
+    monkeypatch.undo()
     await _end(peers, tasks)
 
 
@@ -2487,7 +2445,10 @@ async def test_reads_cancelled_one_after_another_leave_nothing_held_at_the_hub()
 
         status, body = await health_of(port)
         assert (body["result"]["in_flight"], body["result"]["pending"]) == (0, [])
-        await nothing(consumer.ws)
+        await consumer.ask(4, Call.COPY_TICKS_RANGE, **TICKS_READ)
+        following = await history.request()
+        await history.send(answer(following.request_id, Call.COPY_TICKS_RANGE, [tick(msc=4)]))
+        assert (await consumer.received()).request_id == 4
         # None of them is held: an answer to the first one's cancel is refused.
         await history.send(_cancelled(asked[0]))
         assert isinstance(await history.received(), binary.Refusal)
