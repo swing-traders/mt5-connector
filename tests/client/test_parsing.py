@@ -16,6 +16,7 @@ from mt5connector.client.connection import AccountSnapshot
 from mt5connector.client.constants import MT5_VENUE
 from mt5connector.client.parsing import (
     _MT5_TIMEFRAME_MAP,
+    TradeMode,
     parse_quote_tick,
     parse_symbol_info,
     venue_bar,
@@ -90,6 +91,32 @@ class TestParseSymbolInfo:
 
     def test_the_default_venue_builds_the_symbol_at_mt5(self):
         assert instrument(name="EURUSD").id == InstrumentId.from_str("EURUSD.MT5")
+
+    @pytest.mark.parametrize(
+        ("raw_mode", "mode", "tradeable"),
+        [
+            (mirror.SYMBOL_TRADE_MODE_FULL, TradeMode.FULL, True),
+            (mirror.SYMBOL_TRADE_MODE_DISABLED, TradeMode.DISABLED, False),
+            (mirror.SYMBOL_TRADE_MODE_CLOSEONLY, TradeMode.CLOSEONLY, False),
+            (mirror.SYMBOL_TRADE_MODE_LONGONLY, TradeMode.LONGONLY, False),
+            (mirror.SYMBOL_TRADE_MODE_SHORTONLY, TradeMode.SHORTONLY, False),
+        ],
+    )
+    def test_each_trade_mode_states_whether_it_is_tradeable_beside_the_mode(
+        self, raw_mode, mode, tradeable
+    ):
+        result = instrument(trade_mode=raw_mode)
+
+        assert result.info["trade_mode"] == mode.value
+        assert result.info["trading"] == {"tradeable": tradeable}
+        assert result.info["trading"]["tradeable"] is tradeable
+
+    def test_an_unknown_trade_mode_loads_as_not_tradeable(self):
+        result = instrument(trade_mode=99999)
+
+        assert result.info["trade_mode"] == 99999
+        assert result.info["trading"] == {"tradeable": False}
+        assert result.info["trading"]["tradeable"] is False
 
 
 # ═════════════════════════════════════════════════════════════════════════════
