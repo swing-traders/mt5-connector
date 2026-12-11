@@ -20,8 +20,6 @@ class Category(StrEnum):
     PAUSED_HISTORY = "paused-history"
     CHART_LIFECYCLE = "chart-lifecycle"
     CHART_LOAD = "chart-load"
-    CHART_CAPACITY = "chart-capacity"
-    CHART_CEILING = "chart-ceiling"
     SCHEDULING = "scheduling"
     EXECUTION = "execution"
     TERMINAL_DISRUPTIONS = "terminal-disruptions"

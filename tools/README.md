@@ -1,6 +1,6 @@
 # Live certification probes
 
-The supported certification entry point is `python -m functional`. It builds the image once and runs thirteen categories in order, each with its own preparation and cleanup stages. `python -m functional categories` lists the categories derived from the tests. `--category execution` selects one category; `just functional-category execution "$private_settings"` is the equivalent recipe. The pytest assertion output includes the checked terminal log lines.
+The supported certification entry point is `python -m functional`. It builds the image once and runs eleven categories in order, each with its own preparation and cleanup stages. `python -m functional categories` lists the categories derived from the tests. `--category execution` selects one category; `just functional-category execution "$private_settings"` is the equivalent recipe. The pytest assertion output includes the checked terminal log lines.
 
 Select tests using pytest arguments after `--`:
 

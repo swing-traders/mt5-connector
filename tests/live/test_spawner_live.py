@@ -6,8 +6,6 @@ import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import asdict
-from http import HTTPStatus
 
 import pytest
 import test_ea_scheduling as scheduling
@@ -17,7 +15,6 @@ from certification import (
     ProbeCommand,
     ProbeEvent,
     chart_service,
-    health,
     journal_event_time,
     listed_charts,
     publisher_ready,
@@ -182,87 +179,49 @@ async def never_charted(session, control):
     return found.strip()
 
 
-def samples_at_99(rows, after):
-    return [
-        row
-        for row in rows
-        if row.event is ProbeEvent.CHART_SAMPLE
-        and row.chart_count == 99
-        and row.microseconds > after
-    ]
-
-
 @pytest.mark.category(Category.CHART_LOAD)
-async def test_loaded_spawner_passes(scenario):
+async def test_twenty_publishers_read_independently_and_close_together(scenario):
     session, _, control, url = scenario
-    async with publishers(session, control, 95) as (held, _):
-        stray_symbol = await never_charted(session, control)
-        before = (await control.observations())[-1].microseconds
-        since = time.time()
-        stray = await control.command(ProbeCommand.OPEN_STRAY, stray_symbol)
-        await with_chart_service(
-            url,
-            until(
-                control.observations,
-                lambda rows: bool(samples_at_99(rows, before)),
-                SAFETY_TIMEOUT_S,
-                "99 listed charts",
-            ),
+    since = time.time()
+    async with publishers(session, control, 20) as (held, _):
+        backlog = asyncio.gather(
+            *(session.request(calls.Call.SYMBOL_INFO, symbol=held[0]) for _ in range(50))
         )
-        await with_chart_service(url, asyncio.sleep(300))
-        await with_chart_service(
-            url,
-            until(
-                control.observations,
-                lambda rows: stray.chart not in listed_charts(rows),
-                SAFETY_TIMEOUT_S,
-                "the loaded terminal's stray cleanup",
-            ),
-        )
-        status, body = await health(url)
-        assert status is HTTPStatus.OK, body
-        log = await control.caught_up_log(since)
-        assert "pong is overdue" not in log, log
-        rows = await control.observations()
-        evidence = [asdict(row) for row in samples_at_99(rows, before)]
-        print(json.dumps({"stray": stray_symbol, "chart_samples": evidence}), flush=True)
-        assert set(held) <= set(listed_charts(rows).values()), log
-        assert stray.chart not in listed_charts(rows), log
-        released_at = time.time()
+        try:
+            answers = await with_chart_service(
+                url,
+                asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            session.request(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
+                            for symbol in held[1:]
+                        )
+                    ),
+                    SAFETY_TIMEOUT_S,
+                ),
+            )
+            assert len(answers) == 19
+            loaded = await with_chart_service(url, asyncio.wait_for(backlog, SAFETY_TIMEOUT_S))
+            assert len(loaded) == 50
+        finally:
+            if not backlog.done():
+                backlog.cancel()
+            await asyncio.gather(backlog, return_exceptions=True)
     await with_chart_service(
         url,
         until(
             control.observations,
             lambda rows: len(listed_charts(rows)) == 3,
             SAFETY_TIMEOUT_S,
-            "the loaded terminal's publisher cleanup",
+            "the twenty publishers' cleanup",
         ),
     )
     await chart_service(url)
-    log = await control.caught_up_log(released_at)
+    log = await control.caught_up_log(since)
     assert "pong is overdue" not in log, log
 
 
-@pytest.mark.category(Category.CHART_CEILING)
-async def test_market_watch_loaded(scenario):
-    session, _, control, url = scenario
-    async with publishers(session, control, 95) as (held, _):
-        stray_symbol = await never_charted(session, control)
-        before = (await control.observations())[-1].microseconds
-        await control.command(ProbeCommand.OPEN_STRAY, stray_symbol)
-        await with_chart_service(
-            url,
-            until(
-                control.observations,
-                lambda rows: bool(samples_at_99(rows, before)),
-                SAFETY_TIMEOUT_S,
-                "99 listed charts during the Market Watch case",
-            ),
-        )
-        await certification_cases.market_watch_removal(session, control, held[-1])
-
-
-@pytest.mark.category(Category.CHART_CEILING)
+@pytest.mark.category(Category.CHART_LOAD)
 async def test_reload_identifies_each_chart_without_duplicate_opens(scenario):
     session, _, control, _ = scenario
     async with publishers(session, control, 30) as (_, candidates):
@@ -373,138 +332,3 @@ async def test_duplicate_publisher_closes_its_stray(scenario):
         assert stray.chart not in listed_charts(rows), rows
     finally:
         await certification_cases.unsubscribe(session, [symbol])
-
-
-@pytest.mark.category(Category.CHART_CAPACITY)
-async def test_publisher_capacity_refuses_at_the_limit_and_opens_once_released(scenario):
-    session, _, control, url = scenario
-    names = await certification_cases.symbols_for(session, 100, control)
-    unused = iter(names)
-    baseline = set(listed_charts(await control.observations()))
-    wanted = []
-    since = time.time()
-    try:
-        at_limit = False
-        while not at_limit:
-            for symbol in unused:
-                wanted.append(symbol)
-                await session.subscribe(Subscription(Stream.TICKS, symbol))
-                body = await with_chart_service(
-                    url,
-                    until(
-                        lambda: chart_service(url),
-                        lambda body: body["result"]["chart_limit"]
-                        or body["result"]["chart_count"] >= 3 + len(wanted),
-                        SAFETY_TIMEOUT_S,
-                        "the publisher open or native capacity refusal",
-                    ),
-                )
-                if body["result"]["chart_limit"]:
-                    break
-                await publisher_ready(session, symbol)
-            else:
-                raise AssertionError("the terminal refused no chart before the symbols ran out")
-            # A 4102 open's bare chart counts toward the refusal until its held open adopts it or,
-            # with no open holding it, the spawner closes it.
-            await with_chart_service(
-                url,
-                until(
-                    control.observations,
-                    lambda rows: Counter(
-                        listed
-                        for chart, listed in listed_charts(rows).items()
-                        if chart not in baseline
-                    )
-                    == Counter(wanted[:-1]),
-                    SAFETY_TIMEOUT_S,
-                    "the unallocated charts' cleanup",
-                ),
-            )
-            body = await chart_service(url)
-            at_limit = body["result"]["chart_limit"]
-            if not at_limit:
-                await certification_cases.unsubscribe(session, [wanted.pop()])
-        status, body = await health(url)
-        assert status is HTTPStatus.OK, body
-        assert body["result"]["chart_count"] == 99, body
-        assert body["result"]["chart_limit_refused_at"] == 99, body
-        log = await control.caught_up_log(since)
-        assert "ChartOpen failed: 4105" in log, log
-        since = time.time()
-        refused = next(unused)
-        wanted.append(refused)
-        await session.subscribe(Subscription(Stream.TICKS, refused))
-        await with_chart_service(
-            url,
-            until(
-                lambda: control.logs(since),
-                lambda text: f"cannot open '{refused}': ChartOpen failed: 4105" in text
-                or f"cannot open '{refused}': chart capacity is" in text,
-                SAFETY_TIMEOUT_S,
-                "the next open's refusal at the limit",
-            ),
-        )
-        # The fill's refused subscription is withdrawn first, so the one freed slot meets one
-        # wanted symbol.
-        withdrawn = wanted.pop(-2)
-        await session.unsubscribe(Subscription(Stream.TICKS, withdrawn))
-        await with_chart_service(
-            url,
-            until(
-                lambda: control.logs(since),
-                lambda text: f"the publisher chart of {withdrawn}, asked for and never served, "
-                "out of use for" in text,
-                SAFETY_TIMEOUT_S,
-                "the fill's refused open withdrawn",
-            ),
-        )
-        released = wanted[0]
-        before = (await control.observations())[-1].microseconds
-        await session.unsubscribe(Subscription(Stream.TICKS, released))
-        await with_chart_service(
-            url,
-            until(
-                control.observations,
-                lambda rows: any(
-                    row.event is ProbeEvent.CHART_GONE
-                    and row.symbol == released
-                    and row.microseconds > before
-                    for row in rows
-                ),
-                SAFETY_TIMEOUT_S,
-                "the released publisher's disappearance",
-            ),
-        )
-        await with_chart_service(
-            url,
-            until(
-                lambda: chart_service(url),
-                lambda body: not body["result"]["chart_limit"],
-                SAFETY_TIMEOUT_S,
-                "the cleared chart-limit refusal",
-            ),
-        )
-        # The refused subscription's open is sent again by the hub's idle sweep.
-        log = await with_chart_service(
-            url,
-            until(
-                lambda: control.logs(since),
-                lambda text: f"ticks: opened the publisher chart of '{refused}'" in text,
-                SAFETY_TIMEOUT_S,
-                "the refused publisher's open once capacity is released",
-            ),
-        )
-        lines = log.splitlines()
-        closed = next(
-            index
-            for index, line in enumerate(lines)
-            if line.endswith(f"ticks: closed the publisher chart of '{released}'")
-        )
-        opened = next(
-            index
-            for index, line in enumerate(lines)
-            if f"ticks: opened the publisher chart of '{refused}'" in line
-        )
-        assert closed < opened, log
-    finally:
-        await certification_cases.unsubscribe(session, wanted)

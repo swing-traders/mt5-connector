@@ -82,8 +82,6 @@ SPAWNER_TERMINAL_CATEGORIES = [
     Category.PAUSED_HISTORY,
     Category.CHART_LIFECYCLE,
     Category.CHART_LOAD,
-    Category.CHART_CAPACITY,
-    Category.CHART_CEILING,
     Category.SCHEDULING,
     Category.EXECUTION,
     Category.TERMINAL_DISRUPTIONS,

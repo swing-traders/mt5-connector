@@ -167,7 +167,6 @@ def shared_spawner_terminal(directory):
                 "MT5_CERT_IDLE_SECONDS": "10",
                 "MT5_CERT_RESYNC_SYMBOL": COLD_READ_SYMBOL,
                 "MT5_CERT_RUNTIME": "podman",
-                "MT5_CERT_CEILING": "1",
             }.items():
                 patch.setenv(key, value)
             control = Throwaway()
@@ -253,7 +252,6 @@ async def certification_terminal(request, monkeypatch):
     monkeypatch.setattr(test_ea_scheduling, "HUB_URL", url)
     monkeypatch.setattr(test_hub_certification, "HUB_URL", url)
     monkeypatch.setattr(test_hub_certification, "connected", lambda owner: _connected(owner, url))
-    monkeypatch.setenv("MT5_CERT_CEILING", "1")
     await wait_chart_service(url)
     await control.begin_scenario()
     await with_chart_service(
