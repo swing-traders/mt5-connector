@@ -4800,7 +4800,8 @@ bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
 void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
 {
     g_chartCloseUsed = true;
-    for (int i = 0; i < ArraySize(g_closingCharts); i++)
+    const int opened = OpenedIndex(role, symbol);
+    for (int i = 0; opened < 0 && i < ArraySize(g_closingCharts); i++)
     {
         if (g_closingRoles[i] == role && g_closingSymbols[i] == symbol
             && Listed(g_closingCharts[i]))
@@ -4818,7 +4819,6 @@ void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
     int positions = 0;
     int orders = 0;
     CountHoldings(symbol, positions, orders);
-    const int opened = OpenedIndex(role, symbol);
     long chart = -1;
     if (opened >= 0)
         chart = g_openedCharts[opened];

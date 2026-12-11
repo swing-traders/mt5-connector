@@ -1,11 +1,8 @@
 """Sibling requests carry intended and proven bracket levels before NT applies their events."""
 
-import asyncio
-
 import pytest
 from nautilus_trader.model.objects import Price
 from test_execution_exits import (
-    POSITION,
     cancel,
     connected,
     modify,
@@ -17,7 +14,7 @@ from test_execution_exits import (
 )
 from venue_doubles import trade_result
 
-from mt5connector.client import errors, execution
+from mt5connector.client import errors
 from mt5connector.wire import mirror
 
 
@@ -58,8 +55,6 @@ async def test_a_later_verdict_preserves_or_releases_a_previously_proven_level(
     await h.verdict(retcode, request_id=2)
     await modify(h, target, price=Price.from_str("1.10500"))
     assert sent_requests(h)[-1]["sl"] == expected
-    if retcode == mirror.TRADE_RETCODE_CONNECTION:
-        assert (POSITION, execution.Slot.SL) not in h.client._proven
 
 
 @pytest.mark.parametrize(
@@ -100,10 +95,12 @@ async def test_a_done_placement_lends_its_proven_level_before_nt_applies_accepta
 
 
 async def test_disconnect_releases_proven_bracket_levels(exec_venue):
-    h, stop, _ = await occupied(exec_venue)
+    h, stop, target = await occupied(exec_venue)
     await modify(h, stop, trigger_price=Price.from_str("1.08300"))
     await h.verdict(request_id=1)
-    assert h.client._proven[(POSITION, execution.Slot.SL)] == Price.from_str("1.08300")
-    h.client._account_task = asyncio.create_task(asyncio.sleep(60))
+    await modify(h, target, price=Price.from_str("1.10500"))
+    assert sent_requests(h)[-1]["sl"] == 1.083
     await h.client._disconnect()
-    assert h.client._proven == {}
+    await h.connect()
+    await modify(h, target, price=Price.from_str("1.10600"))
+    assert sent_requests(h)[-1]["sl"] == 1.08

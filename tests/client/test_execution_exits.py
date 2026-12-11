@@ -63,7 +63,9 @@ async def test_a_bracket_verdict_before_its_answer_is_claimed_by_its_position(ex
     await h.drained()
     assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
     assert h.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
-    assert h.client._pending == {}
+    settled = list(h.ledger)
+    await h.verdict(request_id=41)
+    assert h.ledger == settled
 
 
 async def connect_with_events(h):
@@ -788,7 +790,7 @@ async def test_a_stop_and_its_already_sent_target_settle_on_their_own_verdicts(
 
     await asyncio.wait_for(waiting, timeout=1.0)
 
-    assert set(h.client._pending) == {1, 2}
+    assert h.events == []
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
@@ -799,7 +801,10 @@ async def test_a_stop_and_its_already_sent_target_settle_on_their_own_verdicts(
     await h.verdict(request_id=2)
 
     assert [type(event).__name__ for event in h.events] == [stop_event, "OrderAccepted"]
-    assert (h.client._pending, h.client._unanswered) == ({}, [])
+    settled = list(h.ledger)
+    await h.verdict(retcode, request_id=1)
+    await h.verdict(request_id=2)
+    assert h.ledger == settled
     assert h.logged(LogLevel.WARNING) == []
 
 
@@ -818,18 +823,22 @@ async def test_cancelling_a_finished_task_withdraws_neither_bracket_command(
     assert waiting.cancel() is False
     await waiting
 
-    assert h.client._unanswered == []
-    assert 2 in h.client._pending
+    assert [type(event).__name__ for event in h.events] == (
+        ["OrderRejected"] if after_stop_verdict else []
+    )
     assert len(sent_requests(h)) == 2
     assert h.logged(LogLevel.WARNING) == []
 
     if not after_stop_verdict:
         await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
-    assert set(h.client._pending) == {2}
+    assert [type(event).__name__ for event in h.events] == ["OrderRejected"]
     await h.verdict(request_id=2)
 
-    assert h.client._pending == {}
     assert h.names() == ["OrderRejected", "AccountState", "OrderAccepted", "AccountState"]
+    settled = list(h.ledger)
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    await h.verdict(request_id=2)
+    assert h.ledger == settled
 
 
 async def test_a_stop_the_venue_refuses_as_invalid_is_rejected_with_its_retcode_and_comment(
