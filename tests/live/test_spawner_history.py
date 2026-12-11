@@ -31,9 +31,7 @@ async def test_cold_production_first_tick_matches_native_oracle(scenario, monkey
         symbol = COLD_READ_SYMBOL
         since = time.time()
         async with certification_cases.resync_then_fresh_publisher(session, control):
-            await history_busy.a_cold_measurement_poll_keeps_its_request_with_bounded_busy(
-                observed, control
-            )
+            await history_busy.a_cold_measurement_answers_with_bounded_busy(observed, control)
             answer = await with_chart_service(
                 url, synced(observed, calls.Call.RANGES, symbol=symbol)
             )

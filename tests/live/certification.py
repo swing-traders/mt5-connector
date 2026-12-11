@@ -27,7 +27,7 @@ SYNCED_S = 2 * calls.HISTORY_BUSY_S
 # A live case's own safety timeout: a wait it bounds fails only on a hang, never judges the claim.
 SAFETY_TIMEOUT_S = 600
 
-# The only symbols whose history a live case reads; chart cases never take them.
+# The broker archives certification reads; the empty custom polling fixture has no broker source.
 COLD_READ_SYMBOL = "ACX.MAD"
 PAUSED_READ_SYMBOL = "ARM.NAS.a"
 HISTORY_SYMBOLS = (COLD_READ_SYMBOL, PAUSED_READ_SYMBOL)
@@ -192,6 +192,7 @@ class ProbeEvent(StrEnum):
     TICK_WINDOW = "TICK_WINDOW"
     TICK_WINDOWS_DONE = "TICK_WINDOWS_DONE"
     STOPPED = "STOPPED"
+    SERVER_FIRST = "SERVER_FIRST"
 
 
 class ProbeCommand(IntEnum):
@@ -209,6 +210,7 @@ class ProbeCommand(IntEnum):
     RELOAD_SPAWNER = 12
     APPLY_PUBLISHER = 13
     OPEN_PUBLISHER = 14
+    CREATE_EMPTY_HISTORY = 15
 
 
 @dataclass(frozen=True)

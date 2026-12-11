@@ -10,6 +10,8 @@ from certification import (
     COLD_READ_SYMBOL,
     PAUSED_READ_SYMBOL,
     SAFETY_TIMEOUT_S,
+    ProbeCommand,
+    ProbeEvent,
     assert_history_symbol,
     listed_charts,
     synced,
@@ -20,15 +22,22 @@ from test_ea_scheduling import observed as observed
 from test_hub_certification import throwaway as throwaway
 from test_hub_live import SYMBOL, ask
 
+from functional.budget import EA_BUSY_MARGIN_S
 from mt5connector.client.errors import EaGone, HubTimeout
 from mt5connector.wire import binary, calls, mirror
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 
-# The EA-wide busies the history EA sends before a series call and before a polling or pacing
-# sleep.
 CALL_BUSY_S = 180
-WAIT_BUSY_S = 16
+WAIT_BUSY_S = 1 + EA_BUSY_MARGIN_S
+
+
+def assert_polling_busy(records):
+    bounds = [bound for _, _, bound in records]
+    first_series = bounds.index(CALL_BUSY_S)
+    assert any(
+        0 <= bound <= WAIT_BUSY_S + calls.BUSY_MARGIN_S for bound in bounds[first_series + 1 :]
+    ), f"no polling busy within the pacing bound and margin: {records}"
 
 
 async def cold_symbol(session, control, symbol):
@@ -69,7 +78,7 @@ def busy_records(session):
     ]
 
 
-async def a_cold_measurement_poll_keeps_its_request_with_bounded_busy(observed, throwaway):
+async def a_cold_measurement_answers_with_bounded_busy(observed, throwaway):
     symbol = await cold_symbol(observed, throwaway, COLD_READ_SYMBOL)
     answered = await with_chart_service(
         observed._config.ws_url, synced(observed, calls.Call.RANGES, symbol=symbol)
@@ -80,10 +89,32 @@ async def a_cold_measurement_poll_keeps_its_request_with_bounded_busy(observed, 
     print(json.dumps({"symbol": symbol, "hub_busy_frames": records}))
     assert CALL_BUSY_S in bounds, records
     assert max(bounds) <= CALL_BUSY_S, records
-    first_series = bounds.index(CALL_BUSY_S)
-    assert any(
-        0 <= bound <= WAIT_BUSY_S + calls.BUSY_MARGIN_S for bound in bounds[first_series + 1 :]
-    ), f"no polling busy within the pacing bound and margin: {records}"
+    # No broker can populate this store, so its first dates hold AwaitStore in its poll.
+    poll_symbol = f"CP{time.monotonic_ns():x}"
+    created = await throwaway.command(ProbeCommand.CREATE_EMPTY_HISTORY, poll_symbol)
+    dates = {
+        row.event: row.value
+        for row in await throwaway.observations()
+        if row.token == created.token
+        and row.event in (ProbeEvent.SERVER_FIRST, ProbeEvent.STORE_FIRST)
+    }
+    assert dates == {ProbeEvent.SERVER_FIRST: 0, ProbeEvent.STORE_FIRST: 0}, dates
+    start = len(busy_records(observed))
+    pending = asyncio.create_task(observed.deferring(calls.Call.RANGES, symbol=poll_symbol))
+
+    async def polling():
+        return busy_records(observed)[start:]
+
+    try:
+        records = await with_chart_service(
+            observed._config.ws_url,
+            until(polling, lambda rows: len(rows) >= 2, SAFETY_TIMEOUT_S, "the empty-store poll"),
+        )
+        assert not pending.done(), "the empty-store read completed before its polling check"
+        assert_polling_busy(records)
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 async def a_paused_history_call_expires_at_its_own_busy_bound(observed, throwaway):

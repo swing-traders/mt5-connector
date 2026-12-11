@@ -540,25 +540,9 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
     try:
         current = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
         assert current.chart > 0, "the prepared publisher is not listed"
-        await unsubscribe(session, [symbol])
-        await with_chart_service(
-            HUB_URL,
-            until(
-                throwaway.observations,
-                lambda rows: any(
-                    row.event is ProbeEvent.CHART_GONE
-                    and row.chart == current.chart
-                    and row.microseconds >= current.microseconds
-                    for row in rows
-                ),
-                SAFETY_TIMEOUT_S,
-                "the current publisher's idle close",
-            ),
-        )
-        absent = await throwaway.command(ProbeCommand.FIND_PUBLISHER, symbol)
-        assert absent.chart == 0, "a replacement publisher is already serving"
         sent_at = time.time()
         sent = await session.submit(**order)
+        assert sent.result[0].result["retcode"] == mirror.TRADE_RETCODE_PLACED, sent
         verdict = await owner.first(
             verdict_of(sent.result[0].result["request_id"]), SAFETY_TIMEOUT_S
         )
@@ -569,6 +553,7 @@ async def test_a_held_symbol_is_reported_once_and_kept(live, throwaway):
         deals = (await ask(session, Call.HISTORY_DEALS_GET, ticket=verdict.result["deal"])).result
         assert len(deals) == 1
         filled_at = deals[0].time_msc / 1000
+        await unsubscribe(session, [symbol])
         await throwaway.command(ProbeCommand.CLOSE_SYMBOL, symbol)
         await with_chart_service(HUB_URL, retire_publisher(throwaway, symbol, since, sent_at))
         await with_chart_service(

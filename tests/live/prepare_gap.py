@@ -1,4 +1,4 @@
-"""Install a native gap, complete normal re-sync, and reload its ticks before acceptance."""
+"""Import the frozen custom gap and record its local source before acceptance."""
 
 import argparse
 import asyncio
@@ -107,9 +107,10 @@ async def completed(runtime, port, symbol):
     try:
         account = (await asyncio.wait_for(session.request(calls.Call.ACCOUNT_INFO), 120)).result
         runtime.redact.hide(account.name, account.company)
-        answered = await asyncio.wait_for(
+        answered = await runtime.waiting(
+            port,
             session.deferring(calls.Call.RANGES, symbol=symbol),
-            3 * (600 + calls.HISTORY_BUSY_S) + 60,
+            f"{symbol} imported history",
         )
         if answered.result.resync_failure:
             raise RuntimeError(f"gap history re-sync failed: {answered.result.resync_failure}")
@@ -119,7 +120,7 @@ async def completed(runtime, port, symbol):
             "resync_failure": answered.result.resync_failure,
         }
     finally:
-        await session.disconnect()
+        await asyncio.wait_for(session.disconnect(), 120)
 
 
 def record(runtime, container, symbol):
@@ -130,6 +131,32 @@ def record(runtime, container, symbol):
     )
     return json.loads(runtime.command("podman", "exec", container, "python", "-c", source)).get(
         symbol
+    )
+
+
+def record_import(runtime, image, volume, symbol):
+    # A custom symbol's authoritative history is the verified import, not a broker download.
+    runtime.command(
+        "podman",
+        "run",
+        "--rm",
+        "--entrypoint",
+        "python",
+        "-v",
+        f"{volume}:{BASES}",
+        image,
+        "-c",
+        "import json,sys,time; from pathlib import Path; "
+        "from mt5connector.server.hub_resync import Outcome; "
+        "root=Path(sys.argv[1]); symbol=sys.argv[2]; now=int(time.time()); "
+        "months={p.stem:now for p in root.glob('*/ticks/'+symbol+'/*.tkc')}; "
+        "assert months, 'the native import persisted no custom tick month'; "
+        "path=root/'.mt5-connector/resync.json'; path.parent.mkdir(exist_ok=True); "
+        "records=json.loads(path.read_text()) if path.exists() else {}; "
+        "records[symbol]={'months':months,'outcome':Outcome.DOWNLOADED,'month':'','reason':'',"
+        "'synced_through':now}; path.write_text(json.dumps(records))",
+        BASES,
+        symbol,
     )
 
 
@@ -164,6 +191,7 @@ def prepare(arguments, runtime, values):
         env_file = Path(private) / ".env"
         write(env_file, values)
         native(runtime, arguments.image, arguments.name, env_file, volume, output, Mode.INSTALL)
+        record_import(runtime, arguments.image, volume, symbol)
         prepare_tickgen.start_candidate(
             arguments.image, arguments.name, env_file, volume, arguments.port
         )
@@ -180,7 +208,7 @@ def prepare(arguments, runtime, values):
                 persisted = record(runtime, arguments.name, symbol)
             (output / "completed-resync.json").write_text(json.dumps(persisted, indent=2) + "\n")
             (output / "initial-hub.log").write_text(logs(runtime, arguments.name))
-            print("GAP_HUB_RESYNC_COMPLETED " + json.dumps(completion), flush=True)
+            print("GAP_IMPORTED_HISTORY_MEASURED " + json.dumps(completion), flush=True)
             prepare_tickgen.podman("stop", "--time", "190", arguments.name)
             prepare_tickgen.podman("rm", arguments.name)
             snapshot = native(

@@ -1,5 +1,8 @@
+import asyncio
 import importlib.util
 import json
+import os
+import signal
 import subprocess
 import sys
 from http import HTTPStatus
@@ -9,8 +12,197 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from functional.certify import SETTLE_SECONDS
 from functional.runtime import PERMISSIONS, SERVER_SELECTED, Runtime
 from functional.settings import Redactor
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_recipe_containers_save_redacted_logs_before_removal(monkeypatch, tmp_path, save_fails):
+    from functional.__main__ import Job
+
+    owner = Runtime(lambda text: text.replace("private", "[redacted]"))
+    owner.containers = ["main", "capped"]
+    job = Job({}, owner, "image", "stem", tmp_path, {}, tmp_path / "unused", ())
+    events = []
+    monkeypatch.setattr(owner, "stop", lambda name: events.append(("stop", name)))
+
+    def logs(name):
+        events.append(("logs", name))
+        if save_fails and name == "main":
+            raise RuntimeError("cannot save main")
+        return f"{name}: private\n"
+
+    monkeypatch.setattr(owner, "logs", logs)
+    monkeypatch.setattr(owner, "command", lambda *args: events.append(("remove", args[-1])))
+    if save_fails:
+        with pytest.raises(RuntimeError, match="main"):
+            job.cleanup([])
+        assert owner.containers == ["main"]
+        assert not (tmp_path / "containers/main.log").exists()
+    else:
+        job.cleanup([])
+        assert owner.containers == []
+        assert (tmp_path / "containers/main.log").read_text() == "main: [redacted]\n"
+        assert events.index(("logs", "main")) < events.index(("remove", "main"))
+    assert (tmp_path / "containers/capped.log").read_text() == "capped: [redacted]\n"
+    assert events.index(("logs", "capped")) < events.index(("remove", "capped"))
+
+
+async def test_setup_wait_cancels_its_read_when_chart_service_is_lost(monkeypatch):
+    from functional import __main__ as functional
+
+    owner = Runtime(str)
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    body = {"result": {"spawner": False}, "error": "spawner lost"}
+
+    async def read(call, **arguments):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    def health(port):
+        if entered.is_set():
+            raise RuntimeError(f"chart service lost: {body}")
+
+    monkeypatch.setattr(owner, "chart_service", health)
+    session = SimpleNamespace(deferring=read, disconnect=AsyncMock())
+    monkeypatch.setattr(functional, "connected", AsyncMock(return_value=session))
+    with pytest.raises(RuntimeError, match="spawner lost"):
+        await functional.prime(owner, 9000, "SYMBOL")
+    assert cancelled.is_set()
+    session.disconnect.assert_awaited_once()
+
+
+async def test_setup_budget_expiry_names_the_stage_and_cancels_its_read(monkeypatch):
+    owner = Runtime(str)
+    cancelled = asyncio.Event()
+
+    async def read():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(owner, "chart_service", lambda port: None)
+    with pytest.raises(TimeoutError, match="history prime exceeded its setup budget"):
+        await owner.waiting(9000, read(), "history prime", seconds=0.01)
+    assert cancelled.is_set()
+
+
+async def test_setup_wait_returns_the_exact_answer_without_a_polling_precondition(monkeypatch):
+    owner = Runtime(str)
+    monkeypatch.setattr(owner, "chart_service", lambda port: None)
+    expected = object()
+
+    async def read():
+        return expected
+
+    assert await owner.waiting(9000, read(), "history prime") is expected
+
+
+@pytest.mark.parametrize("lost_health", [False, True])
+def test_a_preparation_process_ends_on_its_budget_or_lost_chart_service(monkeypatch, lost_health):
+    owner = Runtime(str)
+    monkeypatch.setattr(owner, "remaining", lambda seconds: 60 if lost_health else 0.01)
+
+    def health(port):
+        raise RuntimeError("chart service lost: spawner disconnected")
+
+    monkeypatch.setattr(owner, "chart_service", health)
+    failure = RuntimeError if lost_health else TimeoutError
+    message = "spawner disconnected" if lost_health else "category work budget"
+    with pytest.raises(failure, match=message):
+        owner.stream(
+            [sys.executable, "-c", "import threading; threading.Event().wait()"],
+            health_port=9000 if lost_health else None,
+        )
+
+
+def test_an_expired_pytest_completes_the_full_settle_teardown_before_any_kill(
+    monkeypatch, tmp_path
+):
+    ready = tmp_path / "ready"
+    closed = tmp_path / "teardown"
+    settled = tmp_path / "settled"
+    case = tmp_path / "test_expiry.py"
+    case.write_text(
+        "import threading\n"
+        "import time\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def owned_terminal():\n"
+        "    try:\n"
+        "        yield\n"
+        "    finally:\n"
+        "        started = time.monotonic()\n"
+        f"        time.sleep({SETTLE_SECONDS!r})\n"
+        f"        Path({str(settled)!r}).write_text(str(time.monotonic() - started))\n"
+        f"        Path({str(closed)!r}).write_text('flat\\nlogs\\nremoved\\n')\n"
+        "def test_running_case(owned_terminal):\n"
+        f"    Path({str(ready)!r}).touch()\n"
+        "    threading.Event().wait()\n"
+    )
+    popen = subprocess.Popen
+    signals = []
+
+    def start(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        send_signal = process.send_signal
+
+        def signal_process(sig):
+            signals.append(sig)
+            send_signal(sig)
+
+        monkeypatch.setattr(process, "send_signal", signal_process)
+        return process
+
+    monkeypatch.setattr("functional.runtime.subprocess.Popen", start)
+    owner = Runtime(str)
+    monkeypatch.setattr(owner, "remaining", lambda seconds: 1)
+    monkeypatch.setattr(
+        "functional.runtime.time", SimpleNamespace(monotonic=lambda: 2 if ready.exists() else 0)
+    )
+    with pytest.raises(TimeoutError, match="category work budget"):
+        owner.stream(
+            [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null", str(case)],
+            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        )
+    assert closed.read_text().splitlines() == ["flat", "logs", "removed"]
+    assert float(settled.read_text()) >= SETTLE_SECONDS
+    assert signals == [signal.SIGINT]
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_exit_capture_saves_all_remaining_container_logs(monkeypatch, tmp_path, save_fails):
+    from functional import __main__ as functional
+
+    owner = Runtime(lambda text: text.replace("private", "[redacted]"))
+    monkeypatch.setattr(owner, "command", lambda *args: "main\nnative\n")
+
+    def logs(name):
+        if save_fails and name == "main":
+            raise RuntimeError("log unavailable")
+        return name + ": private\n"
+
+    monkeypatch.setattr(owner, "logs", logs)
+    monkeypatch.setattr(functional, "Runtime", lambda redact: owner)
+    monkeypatch.setattr(functional, "load", lambda path: {})
+    monkeypatch.setattr(functional, "Redactor", lambda values: owner.redact)
+    monkeypatch.setattr(
+        sys, "argv", ["functional", "logs", str(tmp_path), "--env-file", "unused-settings"]
+    )
+    if save_fails:
+        with pytest.raises(RuntimeError, match="main"):
+            functional.main()
+    else:
+        functional.main()
+        assert (tmp_path / "containers/main.log").read_text() == "main: [redacted]\n"
+    assert (tmp_path / "containers/native.log").read_text() == "native: [redacted]\n"
 
 
 @pytest.fixture(
@@ -209,18 +401,19 @@ def test_terminal_log_is_saved_before_removal(monkeypatch, tmp_path, save_fails,
     name = runtime.containers[0]
     events.clear()
     tearing_down = True
-    if stop_failure is not None:
+    if save_fails:
+        with pytest.raises(RuntimeError, match=name):
+            terminal.__exit__(None, None, None)
+        assert events == ["stop", "save"]
+        assert runtime.containers == [name]
+        assert removed_networks == []
+    elif stop_failure is not None:
         with pytest.raises(type(stop_failure)) as raised:
             terminal.__exit__(None, None, None)
         assert raised.value is stop_failure
         assert events == ["stop", "save", "stop", "rm"]
         assert runtime.containers == []
-        assert removed_networks == [name + "-network"]
-    elif save_fails:
-        with pytest.raises(RuntimeError, match=name):
-            terminal.__exit__(None, None, None)
-        assert events == ["stop", "save"]
-        assert runtime.containers == [name]
+        assert removed_networks == [name + "-network", name + "-control"]
     else:
         terminal.__exit__(None, None, None)
         assert events == ["stop", "save", "stop", "rm"]

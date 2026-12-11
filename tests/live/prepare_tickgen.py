@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 from tickgen_reference import REFERENCE
 
+from functional.budget import category_seconds
+from functional.evidence import save_logs
 from functional.runtime import Runtime
 from functional.settings import Redactor, load
 from mt5connector.client.config import MT5Config
@@ -32,8 +34,8 @@ BASES = "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5/Bases"
 TERMINAL = "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5"
 CREDENTIALS = ("MT5_LOGIN", "MT5_PASSWORD", "MT5_SERVER", "MT5_SPAWNER_SYMBOL")
 CLOCK_SETTINGS = ("MT5_BROKER_TZ", "MT5_BROKER_OFFSET_HOURS")
-HEALTH_BOUND_S = 1800
-RANGES_BOUND_S = 4 * 3600
+HEALTH_BOUND_S = category_seconds()
+RANGES_BOUND_S = category_seconds()
 COLLECTOR_BOUND_S = 2 * 3600
 POLL_S = 10
 # What a run for a name creates, each refused up front when it already exists.
@@ -60,6 +62,11 @@ class Unprepared(Exception):
 def podman(*arguments: str, check: bool = True) -> str:
     """The command's standard output; a failure raises with its standard error, never its
     arguments' environment."""
+    if arguments[0] == "rm" and os.environ.get("MT5_FUNCTIONAL_EVIDENCE"):
+        runtime = Runtime(Redactor({key: os.environ[key] for key in CREDENTIALS[:3]}))
+        for name in arguments[1:]:
+            if not name.startswith("-"):
+                save_logs(runtime, name, os.environ["MT5_FUNCTIONAL_EVIDENCE"])
     command = ["podman", *arguments]
     if arguments[0] == "run":
         command.insert(2, "--no-healthcheck")
@@ -412,13 +419,17 @@ async def settled(port: int) -> dict:
     )
     await session.connect()
     try:
-        ranges = await asyncio.wait_for(
-            session.deferring(calls.Call.RANGES, symbol=SYMBOL), RANGES_BOUND_S
+        runtime = Runtime(Redactor({key: os.environ.get(key, "") for key in CREDENTIALS[:3]}))
+        ranges = await runtime.waiting(
+            port,
+            session.deferring(calls.Call.RANGES, symbol=SYMBOL),
+            f"{SYMBOL} candidate history",
+            seconds=RANGES_BOUND_S,
         )
         account = (await session.deferring(calls.Call.ACCOUNT_INFO)).result
         terminal = (await session.deferring(calls.Call.TERMINAL_INFO)).result
     finally:
-        await session.disconnect()
+        await asyncio.wait_for(session.disconnect(), 120)
     return {
         "ranges": {series.name: held.floor for series, held in ranges.result.series.items()},
         "maxbars": ranges.result.maxbars,

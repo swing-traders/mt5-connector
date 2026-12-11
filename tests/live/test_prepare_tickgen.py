@@ -12,6 +12,27 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
+def test_native_container_removal_follows_its_redacted_log_save(monkeypatch, tmp_path):
+    for key, value in {
+        "MT5_FUNCTIONAL_EVIDENCE": str(tmp_path),
+        "MT5_LOGIN": "12345678",
+        "MT5_PASSWORD": "private",
+        "MT5_SERVER": "test-server",
+    }.items():
+        monkeypatch.setenv(key, value)
+    events = []
+
+    def run(arguments, **options):
+        events.append(arguments[1])
+        if arguments[1] == "rm":
+            assert (tmp_path / "native.log").read_text() == "[redacted]\n"
+        return argparse.Namespace(returncode=0, stdout="private\n", stderr="")
+
+    monkeypatch.setattr(prepare_tickgen.subprocess, "run", run)
+    prepare_tickgen.podman("rm", "--force", "native")
+    assert events == ["logs", "rm"]
+
+
 class Started(Exception):
     """A container command the driver reached."""
 

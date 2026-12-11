@@ -85,3 +85,59 @@ def test_the_matrix_aggregate_must_also_succeed():
     assert not aggregate(list(Category), [job(category) for category in Category], "failure")[
         "passed"
     ]
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_the_result_posts_its_status_before_failing_the_job(passed):
+    done = subprocess.run(
+        [
+            "node",
+            "-e",
+            """
+const { postResult } = require("./.github/functional-head.cjs");
+const events = [];
+const passed = JSON.parse(process.argv[1]);
+process.env.CATEGORIES = process.env.ALL_CATEGORIES = '["login"]';
+process.env.RESULT = passed ? "success" : "failure";
+process.env.SHA = "candidate";
+const summary = {
+  addHeading() { return this; },
+  addRaw() { return this; },
+  async write() { events.push(["summary"]); },
+};
+const core = {
+  summary,
+  setOutput(name, value) { events.push(["output", name, value]); },
+  setFailed(message) { events.push(["failed", message]); },
+};
+const github = {
+  async paginate() {
+    return [{ id: 1, name: "functional (login)", conclusion: passed ? "success" : "failure" }];
+  },
+  rest: {
+    actions: { listJobsForWorkflowRun() {} },
+    repos: { async createCommitStatus(status) { events.push(["status", status]); } },
+  },
+};
+postResult(github, {
+  repo: { owner: "owner", repo: "repo" }, runId: 1, serverUrl: "https://example.test",
+}, core).then(() => console.log(JSON.stringify(events)));
+""",
+            json.dumps(passed),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    events = json.loads(done.stdout)
+    assert events[:2] == [["output", "passed", str(passed).lower()], ["summary"]]
+    assert events[2][0] == "status"
+    assert events[2][1]["state"] == ("success" if passed else "failure")
+    assert events[2][1]["context"] == "functional"
+    assert events[2][1]["sha"] == "candidate"
+    if passed:
+        assert len(events) == 3
+    else:
+        assert events[3] == ["failed", "Failed: login"]
