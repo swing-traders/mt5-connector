@@ -5,7 +5,8 @@ from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
 import pytest
-from hub_doubles import Consumer, eventually, run_hub, verified
+from ea_wire import FakeEa
+from hub_doubles import Consumer, eventually, health, health_of, run_hub, verified
 
 from mt5connector.client.config import MT5Config
 from mt5connector.client.errors import EaError, MT5SymbolNotFoundError
@@ -58,3 +59,31 @@ async def test_a_capacity_refusal_ends_deferring_reads_without_reopening():
                 session.deferring(client_calls.Call.SYMBOL_INFO, symbol="EURUSD"), 0.3
             )
         assert refused.value.last_error == 4105
+
+
+async def test_scripted_4105_fails_once_without_retry_and_reports_chart_limit():
+    async with failed_chart("EURUSD", 4105) as (session, spawner):
+        port = spawner.ws.remote_address[1]
+        account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
+        execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
+        try:
+            await spawner.send(binary.ChartStatus(73, 100, 73))
+            await eventually(
+                lambda: health(port)[0] == 200 and health(port)[1]["result"]["chart_count"] == 73
+            )
+            with pytest.raises(EaError) as refused:
+                await asyncio.wait_for(
+                    session.deferring(client_calls.Call.SYMBOL_INFO, symbol="EURUSD"), 0.3
+                )
+            assert refused.value.last_error == 4105
+            assert await spawner.received() == binary.OpenChart(ChartRole.PUBLISHER, "EURUSD")
+            # Outlast three advertised deferral periods; a refusal starts no retry loop.
+            with pytest.raises(TimeoutError):
+                await spawner.received(timeout=0.35)
+            status, body = await health_of(port)
+            assert status == 200
+            assert body["result"]["chart_limit"] is True
+            assert body["result"]["chart_count"] == 73
+        finally:
+            await account.close()
+            await execution.close()

@@ -182,10 +182,11 @@ string g_chartFrameSymbols[];
 // Zero is fresh, positive counts chart rounds to wait, and -1 permits a held open's retry.
 int g_chartFrameRounds[];
 
-// The charts the spawner closed that the terminal may still list, each with its symbol and when it
-// was closed, by GetTickCount64. A closing chart stays out of the cursor until it is unlisted;
-// only the symbol's open gate expires.
+// The charts the spawner closed that the terminal may still list, each with its role (-1 for an
+// unallocated chart), symbol and close time by GetTickCount64. A closing chart stays out of the
+// cursor until it is unlisted; only the symbol's open gate expires.
 long g_closingCharts[];
+int g_closingRoles[];
 string g_closingSymbols[];
 ulong g_closingSince[];
 bool g_closingGateReleased[];
@@ -4211,14 +4212,16 @@ void ForgetOpened(const long chart)
     }
 }
 
-void RememberClosing(const long chart, const string symbol)
+void RememberClosing(const long chart, const string symbol, const int role = -1)
 {
     const int n = ArraySize(g_closingCharts);
     ArrayResize(g_closingCharts, n + 1);
+    ArrayResize(g_closingRoles, n + 1);
     ArrayResize(g_closingSymbols, n + 1);
     ArrayResize(g_closingSince, n + 1);
     ArrayResize(g_closingGateReleased, n + 1);
     g_closingCharts[n] = chart;
+    g_closingRoles[n] = role;
     g_closingSymbols[n] = symbol;
     g_closingSince[n] = GetTickCount64();
     g_closingGateReleased[n] = false;
@@ -4256,6 +4259,7 @@ bool Listed(const long chart)
 void ForgetClosing(const int index)
 {
     ArrayRemove(g_closingCharts, index, 1);
+    ArrayRemove(g_closingRoles, index, 1);
     ArrayRemove(g_closingSymbols, index, 1);
     ArrayRemove(g_closingSince, index, 1);
     ArrayRemove(g_closingGateReleased, index, 1);
@@ -4796,6 +4800,21 @@ bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
 void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
 {
     g_chartCloseUsed = true;
+    for (int i = 0; i < ArraySize(g_closingCharts); i++)
+    {
+        if (g_closingRoles[i] == role && g_closingSymbols[i] == symbol
+            && Listed(g_closingCharts[i]))
+        {
+            PrintFormat("ticks: closing the %s chart of '%s' (chart %I64d) again, still listed "
+                        "%I64u s after its close", ChartRoleName(role), symbol,
+                        g_closingCharts[i], (GetTickCount64() - g_closingSince[i]) / 1000);
+            SendBusy(BUSY_TERMINAL_CALL_S);
+            if (!ChartClose(g_closingCharts[i]))
+                PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d",
+                            ChartRoleName(role), symbol, GetLastError());
+            return;
+        }
+    }
     int positions = 0;
     int orders = 0;
     CountHoldings(symbol, positions, orders);
@@ -4827,7 +4846,7 @@ void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
         else
         {
             ForgetOpened(chart);
-            RememberClosing(chart, symbol);
+            RememberClosing(chart, symbol, role);
             PrintFormat("ticks: closed the %s chart of '%s'", ChartRoleName(role), symbol);
         }
     }

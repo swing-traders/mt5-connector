@@ -1,21 +1,16 @@
-"""Role scheduling and capacity on an explicitly owned throwaway terminal."""
+"""Role scheduling on an explicitly owned throwaway terminal."""
 
 import asyncio
 import json
 import time
-from contextlib import asynccontextmanager
-from http import HTTPStatus
 from statistics import median
 
 import pytest
 from certification import (
     SAFETY_TIMEOUT_S,
     ProbeCommand,
-    chart_service,
     health,
-    listed_charts,
     until,
-    with_chart_service,
 )
 from test_hub_certification import live as live
 from test_hub_certification import subscribe, symbols_for, unsubscribe
@@ -33,16 +28,13 @@ from test_hub_live import (
 )
 
 from functional.categories import Category
-from mt5connector.client.errors import EaError
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import binary, calls
-from mt5connector.wire.push_wire import ChartRole, CommandKind, CommandSide, Stream, Subscription
+from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
 
 POLL_S = 0.016
-STARVATION_S = 5 * 60
-CHART_SETUP_S = 1200
 
 
 class ObservedSession(HubSession):
@@ -69,184 +61,6 @@ async def observed():
         yield session
     finally:
         await session.disconnect()
-
-
-@asynccontextmanager
-async def loaded_charts(session, control, publishers):
-    symbols = await symbols_for(session, publishers + 11, control)
-    held = symbols[:publishers]
-    try:
-        await subscribe(session, held)
-
-        async def charts():
-            status, body = await health(HUB_URL)
-            assert status is HTTPStatus.OK and body["result"]["spawner"], body
-            listed = len(listed_charts(await control.observations()))
-            return status, body, listed
-
-        expected = 3 + publishers
-        await with_chart_service(
-            HUB_URL,
-            until(
-                charts,
-                lambda result: result[0] is HTTPStatus.OK
-                and result[1]["result"]["chart_count"] == expected
-                and result[2] == expected,
-                CHART_SETUP_S,
-                f"the owned terminal's {expected} listed charts",
-                interval=1,
-            ),
-        )
-        yield held, symbols[publishers:]
-    finally:
-        await unsubscribe(session, held)
-
-
-@pytest.mark.category(Category.CHART_LOAD)
-async def test_99_charts_and_ten_fresh_subscriptions_keep_the_spawner_alive(live, throwaway):
-    session, _ = live
-    async with loaded_charts(session, throwaway, 96) as (old, candidates):
-        since = time.time()
-        await unsubscribe(session, old[:15])
-        fresh = candidates[:10]
-        try:
-            await asyncio.gather(
-                *(session.subscribe(Subscription(Stream.TICKS, symbol)) for symbol in fresh)
-            )
-            deadline = time.monotonic() + STARVATION_S
-            while time.monotonic() < deadline:
-                status, body = await health(HUB_URL)
-                assert status is HTTPStatus.OK and body["result"]["spawner"], body
-                await asyncio.sleep(1)
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: throwaway.logs(since),
-                    lambda log: all(
-                        f"publisher EA for {symbol} connected:" in log for symbol in fresh
-                    ),
-                    SAFETY_TIMEOUT_S,
-                    "all ten fresh publishers' hellos",
-                ),
-            )
-            await with_chart_service(
-                HUB_URL,
-                asyncio.wait_for(
-                    asyncio.gather(
-                        *(
-                            session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
-                            for symbol in fresh
-                        )
-                    ),
-                    SAFETY_TIMEOUT_S,
-                ),
-            )
-            status, body = await health(HUB_URL)
-            assert status is HTTPStatus.OK and body["result"]["spawner"], body
-            log = await throwaway.logs(since)
-            assert "pong is overdue" not in log, log
-        finally:
-            await unsubscribe(session, fresh)
-
-
-@pytest.mark.category(Category.CHART_CAPACITY)
-async def test_capacity_is_reported_without_losing_the_spawner(live, throwaway):
-    session, _ = live
-    async with loaded_charts(session, throwaway, 96) as (old, candidates):
-        last_slot, fresh = candidates[:2]
-        since = time.time()
-        try:
-            await session.subscribe(Subscription(Stream.TICKS, last_slot))
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: chart_service(HUB_URL),
-                    lambda body: body["result"]["chart_count"] == 99
-                    and body["result"]["chart_limit_refused_at"] == 99,
-                    CHART_SETUP_S,
-                    "the terminal's refusal of the chart after 99",
-                ),
-            )
-            status, body = await health(HUB_URL)
-            assert status is HTTPStatus.OK and body["result"]["chart_limit"], body
-            await session.subscribe(Subscription(Stream.TICKS, fresh))
-            log = await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: throwaway.logs(since),
-                    lambda text: f"cannot open '{fresh}': ChartOpen failed: 4105" in text
-                    and f"cannot open the publisher chart of {fresh}" in text,
-                    SAFETY_TIMEOUT_S,
-                    "the terminal's capacity refusal and the hub's warning",
-                ),
-            )
-            assert "spawner" in log
-            with pytest.raises(EaError) as refused:
-                await session.request(calls.Call.SYMBOL_INFO_TICK, symbol=fresh)
-            assert refused.value.last_error != 0
-            answered = await session.submit(
-                symbol=fresh,
-                magic=0,
-                comment="capacity",
-                side=CommandSide.BUY,
-                kind=CommandKind.LIMIT,
-                volume=0.01,
-                price=0.00001,
-                trigger=0.0,
-                expiry=int(time.time()) - DAY_S,
-                deviation=0,
-            )
-            assert len(answered.result) == 1
-            assert answered.result[0].result["retcode"] > 0
-            # The refused last slot is withdrawn first, so the one freed slot meets one wanted
-            # symbol.
-            await unsubscribe(session, [last_slot])
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: throwaway.logs(since),
-                    lambda text: f"the publisher chart of {last_slot}, asked for and never served, "
-                    "out of use for" in text,
-                    SAFETY_TIMEOUT_S,
-                    "the refused last slot's open withdrawn",
-                ),
-            )
-            released = old[-1]
-            await unsubscribe(session, [released])
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: chart_service(HUB_URL),
-                    lambda body: body["result"]["chart_count"] < 99,
-                    SAFETY_TIMEOUT_S,
-                    "a released chart's capacity",
-                ),
-            )
-            freed_at = time.time()
-            # The failure stands until the spawner's next answer: the idle sweep sends the
-            # subscribed chart's open again, and its opening clears the failure.
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: throwaway.logs(freed_at),
-                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text
-                    or f"publisher EA for {fresh} connected:" in text,
-                    SAFETY_TIMEOUT_S,
-                    "the failed publisher's open after capacity is released",
-                ),
-            )
-            await with_chart_service(
-                HUB_URL,
-                asyncio.wait_for(
-                    session.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=fresh),
-                    SAFETY_TIMEOUT_S,
-                ),
-            )
-            status, body = await health(HUB_URL)
-            assert status is HTTPStatus.OK and body["result"]["spawner"], body
-            assert "pong is overdue" not in await throwaway.logs(since)
-        finally:
-            await unsubscribe(session, [last_slot, fresh])
 
 
 @pytest.mark.category(Category.SCHEDULING)

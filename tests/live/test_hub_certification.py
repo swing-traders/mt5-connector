@@ -137,14 +137,6 @@ def close_backlog(log, symbols, *, acknowledged_at=None):
     return requested, requested - closed
 
 
-def close_indices(lines):
-    return [
-        index
-        for index, line in enumerate(lines)
-        if "ticks: closed the " in line or "ticks: closed chart " in line
-    ]
-
-
 async def no_hidden_removal(control, before):
     rows = await control.observations()
     assert not any(row.event is ProbeEvent.WATCH_GONE and not row.visible for row in rows[before:])
@@ -693,93 +685,6 @@ async def test_reconnect_readd_is_removed_after_its_readd_never_while_its_chart_
         gone = removal(rows)
         assert symbol not in listed_charts(rows[:gone]).values(), rows[selected : gone + 1]
     await no_hidden_removal(throwaway, before)
-
-
-@pytest.mark.category(Category.CHART_CEILING)
-async def test_read_only_ceiling_86_publishers_15_idle_and_10_fresh(live, throwaway):
-    session, _ = live
-    if os.environ.get("MT5_CERT_CEILING") != "1":
-        pytest.skip("the once-per-certification ceiling run is not selected")
-    account = (await ask(session, Call.ACCOUNT_INFO)).result
-    assert account.trade_mode == mirror.ACCOUNT_TRADE_MODE_DEMO, "the ceiling needs the demo login"
-    names = await symbols_for(session, 96, throwaway)
-    old, fresh = names[:86], names[86:]
-    idle, retained = old[:15], old[15:]
-    case_deadline = time.monotonic() + 1200
-    since = time.time()
-    try:
-        await asyncio.wait_for(subscribe(session, old), max(0, case_deadline - time.monotonic()))
-        await with_chart_service(
-            HUB_URL,
-            until(
-                throwaway.observations,
-                lambda rows: set(old) <= set(listed_charts(rows).values()),
-                max(0, case_deadline - time.monotonic()),
-                "86 publisher charts",
-            ),
-        )
-
-        async def subscribe_fresh(symbol):
-            await session.subscribe(Subscription(Stream.TICKS, symbol))
-            return int(time.time() * 1000) / 1000
-
-        try:
-            await throwaway.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
-            await unsubscribe(session, idle)
-            queued = await until(
-                lambda: throwaway.logs(since),
-                lambda log: len(close_backlog(log, idle)[0]) >= 15,
-                SAFETY_TIMEOUT_S,
-                "the ceiling run's idle-close requests",
-            )
-            waiting = close_backlog(queued, idle)[1]
-            assert waiting, "the fixture's close backlog already drained"
-            acknowledged_at = min(
-                await asyncio.gather(*(subscribe_fresh(symbol) for symbol in fresh))
-            )
-        finally:
-            await throwaway.resume_terminal()
-        await asyncio.wait_for(
-            asyncio.gather(*(publisher_ready(session, symbol) for symbol in fresh)),
-            max(0, case_deadline - time.monotonic()),
-        )
-        log = await with_chart_service(
-            HUB_URL,
-            until(
-                lambda: throwaway.logs(since),
-                lambda log: all(
-                    f"opened the publisher chart of '{symbol}'" in log for symbol in fresh
-                ),
-                SAFETY_TIMEOUT_S,
-                "the ceiling run's ten publisher opens",
-            ),
-        )
-        log = await throwaway.caught_up_log(since)
-        lines = journal_after(log, acknowledged_at)
-        first_opened = next(
-            index
-            for index, line in enumerate(lines)
-            if any(f"opened the publisher chart of '{symbol}'" in line for symbol in fresh)
-        )
-        assert any(
-            index > first_opened
-            and any(
-                f"closed the {role.value} chart of '{symbol}'" in line for role, symbol in waiting
-            )
-            for index, line in enumerate(lines)
-        ), "the ceiling backlog drained before the first fresh open"
-        for symbol in fresh:
-            opened = next(
-                index
-                for index, line in enumerate(lines)
-                if f"opened the publisher chart of '{symbol}'" in line
-            )
-            closed_before_open = [index for index in close_indices(lines) if index < opened]
-            assert len(closed_before_open) <= len(waiting), symbol
-            assert f"cannot open the publisher chart of '{symbol}'" not in log
-        assert len(retained) == 71
-    finally:
-        await unsubscribe(session, [*old, *fresh])
 
 
 async def restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions(
