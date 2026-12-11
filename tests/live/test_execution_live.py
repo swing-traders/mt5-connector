@@ -17,6 +17,7 @@ from test_spawner_live import never_charted
 from test_spawner_live import scenario as scenario
 
 from functional.categories import Category
+from functional.evidence import save_logs
 from functional.execution_burst import (
     ALLOWANCE_US,
     Burst,
@@ -267,7 +268,7 @@ async def test_waits_deferred_chart_read_and_failed_chart_are_answered(scenario)
 
 
 @pytest.mark.category(Category.EXECUTION)
-async def test_waits_client_connects_as_a_fresh_hub_starts():
+async def test_waits_client_connects_as_a_fresh_hub_starts(tmp_path):
     image = os.environ.get("MT5_IMAGE_TEST")
     private = os.environ.get("MT5_FUNCTIONAL_ENV_FILE")
     if image is None or private is None:
@@ -311,4 +312,8 @@ async def test_waits_client_connects_as_a_fresh_hub_starts():
             if connected:
                 await connection.disconnect()
         finally:
-            runtime.cleanup()
+            try:
+                runtime.stop(name)
+            finally:
+                save_logs(runtime, name, tmp_path)
+                runtime.cleanup()

@@ -77,7 +77,7 @@ done
 [[ -f "$outcome" && "$(cat "$outcome")" == done ]] \
     || { echo CUSTOM_PROBE_IMPORT_FAILED; exit 4; }
 cp "$td/MQL5/Files/reference-floor/"*.csv /job/out/
-chmod a+r /job/out/*.csv
+chmod a+rw /job/out/*.csv
 wine taskkill /IM terminal64.exe >/dev/null 2>&1 || :
 wait "$terminal" || :
 printf 'CUSTOM_PROBE_NATIVE_INSTALL_FINISHED\n'

@@ -121,6 +121,10 @@ jobs:
       MT5_SPAWNER_SYMBOL: BTCUSD.a
       MT5_LIVE_HUB_SYMBOL: BTCUSD.a
     steps:
+      - name: Record the category job start
+        working-directory: ${{ github.workspace }}
+        run: echo "MT5_FUNCTIONAL_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out the trusted workflow controls
         uses: actions/checkout@v7
         with:
@@ -184,6 +188,14 @@ jobs:
           CATEGORY: ${{ matrix.category }}
         run: just functional-category "$CATEGORY" "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
 
+      - name: Save every remaining terminal container log
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env" ]; then
+            python -m functional logs "scripts/mt5-functional-timeout-${{ github.run_id }}" \
+              --env-file "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
+          fi
+
       - name: Redact certification evidence
         id: redact
         if: always()
@@ -234,30 +246,8 @@ jobs:
           ALL_CATEGORIES: ${{ needs.head.outputs.all_categories }}
         with:
           script: |
-            const { owner, repo } = context.repo;
-            const { result } = require(`${process.env.GITHUB_WORKSPACE}/.github/functional-head.cjs`);
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              owner, repo, run_id: context.runId, filter: "all", per_page: 100,
-            });
-            const verdict = result(
-              JSON.parse(process.env.CATEGORIES || "[]"),
-              JSON.parse(process.env.ALL_CATEGORIES || "[]"),
-              jobs, process.env.RESULT,
-            );
-            core.setOutput("passed", String(verdict.passed));
-            const detail = [
-              verdict.failed.length ? `Failed: ${verdict.failed.join(", ")}` : "",
-              verdict.missing.length ? `Not run: ${verdict.missing.join(", ")}` : "",
-            ].filter(Boolean).join(". ");
-            await core.summary.addHeading("Functional categories")
-              .addRaw(verdict.passed ? "Every category passed." : detail || "Certification failed.")
-              .write();
-            await github.rest.repos.createCommitStatus({
-              owner, repo, sha: process.env.SHA,
-              state: verdict.passed ? "success" : "failure", context: "functional",
-              description: verdict.passed ? "every category passed" : (detail || "certification failed or cancelled").slice(0, 140),
-              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
-            });
+            const { postResult } = require(`${process.env.GITHUB_WORKSPACE}/.github/functional-head.cjs`);
+            await postResult(github, context, core);
 
   publish:
     needs: [head, result]

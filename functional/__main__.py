@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import ROOT, execution_burst, history
+from .budget import work_deadline
 from .categories import Category, declared_categories
 from .certify import ACCEPTED, CALL_SECONDS, MAGIC, SETTLE_SECONDS, CertificationError, certify
+from .evidence import save_logs
 from .runtime import Runtime
 from .session import connected
 from .settings import Redactor, load, write
@@ -53,9 +55,11 @@ async def prime(runtime, port, symbol):
     print(f"Requesting settled {symbol} history ranges.", flush=True)
     session = await connected(runtime, port)
     try:
-        await asyncio.wait_for(session.deferring(calls.Call.RANGES, symbol=symbol), 4 * 3600)
+        await runtime.waiting(
+            port, session.deferring(calls.Call.RANGES, symbol=symbol), f"{symbol} history prime"
+        )
     finally:
-        await session.disconnect()
+        await asyncio.wait_for(session.disconnect(), CALL_SECONDS)
 
 
 async def flatten_own(session, report):
@@ -205,6 +209,7 @@ class Job:
                 str(capture),
             ],
             env=self.environment,
+            health_port=port,
         )
         recorded = json.loads((capture / "provenance.json").read_text())
         capped = f"{self.stem}-{category}-capped"
@@ -248,7 +253,11 @@ class Job:
         ]
         if shortened:
             arguments.append("--shorten-cache")
-        self.runtime.stream(arguments, env=self.environment)
+        self.runtime.stream(
+            arguments,
+            env=self.environment,
+            health_port=int(self.environment["MT5_MAIN_PORT"]),
+        )
         return name, {
             **self.environment,
             "MT5_LIVE_HUB_URL": f"ws://127.0.0.1:{port}",
@@ -344,11 +353,30 @@ class Job:
         owned.remove(name)
 
     def cleanup(self, owned):
+        deadline = self.runtime.deadline
+        self.runtime.deadline = float("inf")
+        failures = []
         try:
-            self.runtime.cleanup()
+            try:
+                for name in self.runtime.containers.copy():
+                    try:
+                        try:
+                            self.runtime.stop(name)
+                        finally:
+                            save_logs(self.runtime, name, self.output / "containers")
+                        self.runtime.command("podman", "rm", "-f", "-v", name)
+                        self.runtime.containers.remove(name)
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+                        failures.append(f"{name}: {type(failure).__name__}")
+                if failures:
+                    raise RuntimeError(
+                        "functional container cleanup failed: " + "; ".join(failures)
+                    )
+            finally:
+                for name in owned.copy():
+                    self.release(name, owned)
         finally:
-            for name in owned.copy():
-                self.release(name, owned)
+            self.runtime.deadline = deadline
 
 
 def certify_category(job, category):
@@ -357,6 +385,7 @@ def certify_category(job, category):
     try:
         if category in (Category.LOGIN, Category.HUB_READS, Category.HISTORY_ACCEPTANCE):
             name, port = job.main(category)
+            job.environment["MT5_MAIN_PORT"] = str(port)
             job.flatten(port)
             job.permissions(name)
             if category is Category.LOGIN:
@@ -418,6 +447,7 @@ def run(values, runtime, pytest_args=(), categories=tuple(Category)):
     stem = f"mt5-functional-{uuid.uuid4().hex[:12]}"
     output = ROOT / "scripts" / stem
     output.mkdir(parents=True)
+    runtime.deadline = work_deadline(os.environ.get("MT5_FUNCTIONAL_JOB_STARTED_AT"))
     reference = history.materialize(output / "exports")
     if reference["symbol"] != values["MT5_LIVE_HUB_SYMBOL"]:
         raise ValueError("the historical references name a different symbol")
@@ -434,6 +464,8 @@ def run(values, runtime, pytest_args=(), categories=tuple(Category)):
             )
         ),
         "MT5_FUNCTIONAL": "1",
+        "MT5_FUNCTIONAL_EVIDENCE": str(output / "containers"),
+        "MT5_FUNCTIONAL_DEADLINE": str(runtime.deadline),
         "MT5_IMAGE_TEST": image,
         "MT5_TICK_EXPORT_DIR": str(output / "exports"),
         "PYTEST_PLUGINS": ",".join(
@@ -457,21 +489,35 @@ def run(values, runtime, pytest_args=(), categories=tuple(Category)):
             built = True
             for category in categories:
                 certify_category(job, category)
+                runtime.deadline = work_deadline()
+                environment["MT5_FUNCTIONAL_DEADLINE"] = str(runtime.deadline)
             if not job.tested:
                 raise RuntimeError(f"no functional tests selected by narrowing {pytest_args!r}")
         finally:
             try:
-                runtime.cleanup()
+                if built:
+                    runtime.command("podman", "image", "rm", image)
             finally:
-                try:
-                    if built:
-                        runtime.command("podman", "image", "rm", image)
-                finally:
-                    runtime.redact.directory(output)
+                runtime.redact.directory(output)
     print("Functional certification passed.", flush=True)
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "logs":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("directory", type=Path)
+        parser.add_argument("--env-file", type=Path, required=True)
+        arguments = parser.parse_args(sys.argv[2:])
+        runtime = Runtime(Redactor(load(arguments.env_file)))
+        failures = []
+        for name in runtime.command("podman", "ps", "-a", "--format", "{{.Names}}").split():
+            try:
+                save_logs(runtime, name, arguments.directory / "containers")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+                failures.append(f"{name}: {type(failure).__name__}")
+        if failures:
+            raise RuntimeError("; ".join(failures))
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "categories":
         parser = argparse.ArgumentParser()
         parser.add_argument("--json", action="store_true")

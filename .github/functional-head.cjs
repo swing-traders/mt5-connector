@@ -45,3 +45,30 @@ module.exports.result = function categoryResult(selected, all, jobs, certificati
     missing,
   };
 };
+
+module.exports.postResult = async function postResult(github, context, core) {
+  const { owner, repo } = context.repo;
+  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+    owner, repo, run_id: context.runId, filter: "all", per_page: 100,
+  });
+  const verdict = module.exports.result(
+    JSON.parse(process.env.CATEGORIES || "[]"),
+    JSON.parse(process.env.ALL_CATEGORIES || "[]"),
+    jobs, process.env.RESULT,
+  );
+  core.setOutput("passed", String(verdict.passed));
+  const detail = [
+    verdict.failed.length ? `Failed: ${verdict.failed.join(", ")}` : "",
+    verdict.missing.length ? `Not run: ${verdict.missing.join(", ")}` : "",
+  ].filter(Boolean).join(". ");
+  await core.summary.addHeading("Functional categories")
+    .addRaw(verdict.passed ? "Every category passed." : detail || "Certification failed.")
+    .write();
+  await github.rest.repos.createCommitStatus({
+    owner, repo, sha: process.env.SHA,
+    state: verdict.passed ? "success" : "failure", context: "functional",
+    description: verdict.passed ? "every category passed" : (detail || "certification failed or cancelled").slice(0, 140),
+    target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+  });
+  if (!verdict.passed) core.setFailed(detail || "certification failed or cancelled");
+};

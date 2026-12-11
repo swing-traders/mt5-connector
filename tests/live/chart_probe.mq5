@@ -11,14 +11,14 @@ enum ProbeEvent
 {
     START, CHART_ADDED, CHART_GONE, WATCH_SELECTED, WATCH_GONE, WATCH_HELD,
     CONNECTED, DISCONNECTED, ACK, FAILED, TRADE_OPEN, TRADE_CLOSED, FIRST_TICK, STORE_FIRST,
-    FRAME_FIRST, CHART_SAMPLE, STORE_SETTLED, TICK_WINDOW, TICK_WINDOWS_DONE, STOPPED
+    FRAME_FIRST, CHART_SAMPLE, STORE_SETTLED, TICK_WINDOW, TICK_WINDOWS_DONE, STOPPED, SERVER_FIRST
 };
 enum ProbeCommand
 {
     OPEN_STRAY = 1, CLOSE_SYMBOL = 2, SELECT_SYMBOL = 3, FIND_PUBLISHER = 4,
     CREATE_TICKS = 5, BURST_TICKS = 6, TRADE_SESSION = 7, LOG_BOUNDARY = 8, FIRST_TICK_READ = 9,
     SETTLE_STORE = 10, FIRST_TICK_WINDOWS = 11, RELOAD_SPAWNER = 12, APPLY_PUBLISHER = 13,
-    OPEN_PUBLISHER = 14
+    OPEN_PUBLISHER = 14, CREATE_EMPTY_HISTORY = 15
 };
 struct ChartState { long id; string symbol; };
 struct WatchState { string symbol; bool visible; int positions; int orders; };
@@ -409,12 +409,12 @@ void Commands()
         }
         ok = count <= 1;
     }
-    else if (operation == CREATE_TICKS)
+    else if (operation == CREATE_TICKS || operation == CREATE_EMPTY_HISTORY)
     {
         ok = CustomSymbolCreate(symbol, "ConnectorProbe", _Symbol)
              && CustomSymbolSetInteger(symbol, SYMBOL_TRADE_MODE, SYMBOL_TRADE_MODE_DISABLED)
              && SymbolSelect(symbol, true);
-        if (ok)
+        if (ok && operation == CREATE_TICKS)
         {
             MqlTick seed[];
             ArrayResize(seed, 1);
@@ -425,6 +425,15 @@ void Commands()
             seed[0].ask = 1.0001;
             seed[0].flags = TICK_FLAG_BID | TICK_FLAG_ASK;
             ok = CustomTicksAdd(symbol, seed) == 1;
+        }
+        else if (ok)
+        {
+            long serverFirst = 0;
+            long terminalFirst = 0;
+            SeriesInfoInteger(symbol, PERIOD_M1, SERIES_SERVER_FIRSTDATE, serverFirst);
+            SeriesInfoInteger(symbol, PERIOD_M1, SERIES_TERMINAL_FIRSTDATE, terminalFirst);
+            Record(SERVER_FIRST, symbol, 0, false, false, 0, 0, token, serverFirst);
+            Record(STORE_FIRST, symbol, 0, false, false, 0, 0, token, terminalFirst);
         }
     }
     else if (operation == BURST_TICKS)

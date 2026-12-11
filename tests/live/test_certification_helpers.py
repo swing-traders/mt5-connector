@@ -132,6 +132,28 @@ async def test_shared_terminal_flattens_and_cleans_up_inside_a_running_loop(
     assert asyncio.get_running_loop() is caller_loop
 
 
+def test_broker_egress_is_separate_from_the_published_control_route(
+    monkeypatch, tmp_path, owned_terminal
+):
+    runtime, _factory = owned_terminal
+    monkeypatch.setattr(live_fixtures, "confirm_flat", AsyncMock())
+    monkeypatch.setattr(live_fixtures.subprocess, "run", MagicMock())
+    with live_fixtures.shared_spawner_terminal(tmp_path):
+        commands = [call.args for call in runtime.command.call_args_list]
+        run = next(arguments for arguments in commands if arguments[1] == "run")
+        name = run[run.index("--name") + 1]
+        assert run[run.index("--network") + 1] == name + "-control"
+        assert (
+            "podman",
+            "network",
+            "create",
+            "--opt",
+            "no_default_route=1",
+            name + "-control",
+        ) in commands
+        assert ("podman", "network", "connect", name + "-network", name) in commands
+
+
 @pytest.mark.parametrize("log_failure", [None, "read-error", "timeout"])
 @pytest.mark.parametrize("flat_failure", [False, True])
 def test_session_teardown_confirms_flat_before_saving_logs(
@@ -1168,7 +1190,7 @@ async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(
             return SimpleNamespace(result=SimpleNamespace())
         elif call is calls.Call.POSITIONS_GET:
             return SimpleNamespace(result=())
-        raise AssertionError("B read before A held a multipart answer")
+        raise AssertionError(call)
 
     @asynccontextmanager
     async def one_part(*args, **arguments):
@@ -1184,10 +1206,44 @@ async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(
     )
     monkeypatch.setattr(account_pacing, "held_part", one_part)
     with pytest.raises(AssertionError, match="requires multipart deal history"):
-        await account_pacing.test_account_pacing_keeps_account_fill_and_order_intents_independent(
-            (session, object(), object(), "ws://unused")
-        )
+        await account_pacing.account_pacing((session, object(), object(), "ws://unused"))
     session.submit.assert_not_awaited()
+
+
+async def test_a_synchronous_held_order_refusal_never_waits_for_a_verdict(monkeypatch):
+    symbol = "HELD"
+    monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=[symbol]))
+    monkeypatch.setattr(hub_certification, "subscribe", AsyncMock())
+    monkeypatch.setattr(hub_certification, "unsubscribe", AsyncMock())
+
+    async def ask(session, call, **arguments):
+        if call is calls.Call.ACCOUNT_INFO:
+            return SimpleNamespace(result=SimpleNamespace(trade_allowed=True))
+        elif call is calls.Call.SYMBOL_INFO:
+            return SimpleNamespace(result=SimpleNamespace(volume_min=0.01))
+        elif call is calls.Call.POSITIONS_GET:
+            return SimpleNamespace(result=[])
+        raise AssertionError(call)
+
+    monkeypatch.setattr(hub_certification, "ask", ask)
+    session = SimpleNamespace(
+        subscribe=AsyncMock(),
+        submit=AsyncMock(
+            return_value=SimpleNamespace(
+                result=[SimpleNamespace(result={"retcode": mirror.TRADE_RETCODE_PRICE_OFF})]
+            )
+        ),
+    )
+    owner = SimpleNamespace(first=AsyncMock())
+    control = SimpleNamespace(
+        trade_session_open=AsyncMock(return_value=True),
+        command=AsyncMock(return_value=SimpleNamespace(chart=1)),
+    )
+    with pytest.raises(AssertionError):
+        await hub_certification.test_a_held_symbol_is_reported_once_and_kept(
+            (session, owner), control
+        )
+    owner.first.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1200,14 +1256,44 @@ async def test_account_pacing_refuses_one_part_before_b_reads_or_trades(
         (history_busy.CALL_BUSY_S, False),
     ],
 )
-async def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(
-    monkeypatch, bound, accepted, healthy_chart_service
+def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(bound, accepted):
+    records = [(0.0, 1, history_busy.CALL_BUSY_S), (1.0, 1, bound)]
+    if accepted:
+        history_busy.assert_polling_busy(records)
+    else:
+        with pytest.raises(AssertionError, match="no polling busy within"):
+            history_busy.assert_polling_busy(records)
+
+
+async def test_empty_custom_history_holds_the_poll_until_its_busy_is_observed(
+    monkeypatch, healthy_chart_service
 ):
+    cancelled = asyncio.Event()
+    frames = [binary.Busy(1, history_busy.CALL_BUSY_S)]
+    handed = [0.0]
+
+    async def deferring(call, **arguments):
+        frames.extend(
+            (binary.Busy(2, history_busy.CALL_BUSY_S), binary.Busy(2, history_busy.WAIT_BUSY_S))
+        )
+        handed.extend((1.0, 2.0))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
     session = SimpleNamespace(
         _config=SimpleNamespace(ws_url="ws://test"),
-        received=SimpleNamespace(
-            handed=[0.0, 1.0],
-            frames=[binary.Busy(1, history_busy.CALL_BUSY_S), binary.Busy(1, bound)],
+        received=SimpleNamespace(frames=frames, handed=handed),
+        deferring=deferring,
+    )
+    control = SimpleNamespace(
+        command=AsyncMock(return_value=SimpleNamespace(token="empty")),
+        observations=AsyncMock(
+            return_value=[
+                SimpleNamespace(token="empty", event=event, value=0)
+                for event in (ProbeEvent.SERVER_FIRST, ProbeEvent.STORE_FIRST)
+            ]
         ),
     )
     monkeypatch.setattr(history_busy, "cold_symbol", AsyncMock(return_value=COLD_READ_SYMBOL))
@@ -1216,11 +1302,6 @@ async def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(
         "synced",
         AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(first_tick=1))),
     )
-    reading = history_busy.a_cold_measurement_poll_keeps_its_request_with_bounded_busy(
-        session, object()
-    )
-    if accepted:
-        await reading
-    else:
-        with pytest.raises(AssertionError, match="no polling busy within"):
-            await reading
+    await history_busy.a_cold_measurement_answers_with_bounded_busy(session, control)
+    assert control.command.call_args.args[0] is ProbeCommand.CREATE_EMPTY_HISTORY
+    assert cancelled.is_set()

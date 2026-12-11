@@ -49,6 +49,7 @@ def shared_spawner_terminal(directory):
     runtime = Runtime(Redactor(values))
     name = "mt5-spawner-terminal-" + uuid.uuid4().hex[:12]
     network = name + "-network"
+    control_network = name + "-control"
     settings = directory / "private.env"
     write(
         settings,
@@ -60,12 +61,16 @@ def shared_spawner_terminal(directory):
     )
     port = None
     control = None
-    network_created = False
+    networks = []
     logs_saved = False
     stop_failure = None
     try:
+        runtime.command(
+            "podman", "network", "create", "--opt", "no_default_route=1", control_network
+        )
+        networks.append(control_network)
         runtime.command("podman", "network", "create", network)
-        network_created = True
+        networks.append(network)
         runtime.containers.append(name)
         runtime.command(
             "podman",
@@ -75,7 +80,7 @@ def shared_spawner_terminal(directory):
             "--restart",
             "unless-stopped",
             "--network",
-            network,
+            control_network,
             "--name",
             name,
             "--env-file",
@@ -91,6 +96,7 @@ def shared_spawner_terminal(directory):
             image,
             timeout=120,
         )
+        runtime.command("podman", "network", "connect", network, name)
         port = int(runtime.command("podman", "port", name, "9000/tcp").strip().rsplit(":", 1)[1])
         runtime.authorized(name, values["MT5_SERVER"])
         runtime.healthy(name, port)
@@ -209,14 +215,13 @@ def shared_spawner_terminal(directory):
                                     check=True,
                                 )
                         except (OSError, subprocess.SubprocessError) as failure:
-                            if stop_failure is None:
-                                raise RuntimeError(
-                                    f"{name}: container log save failed; stopped container kept"
-                                ) from failure
+                            raise RuntimeError(
+                                f"{name}: container log save failed; container kept"
+                            ) from failure
                         else:
                             logs_saved = True
                 finally:
-                    if logs_saved or stop_failure is not None:
+                    if logs_saved:
                         try:
                             runtime.cleanup()
                         finally:
@@ -224,8 +229,9 @@ def shared_spawner_terminal(directory):
                                 raise stop_failure
             finally:
                 try:
-                    if network_created and (stop_failure is not None or not runtime.containers):
-                        runtime.command("podman", "network", "rm", network)
+                    if not runtime.containers:
+                        for created in reversed(networks):
+                            runtime.command("podman", "network", "rm", created)
                 finally:
                     try:
                         runtime.redact.directory(directory)

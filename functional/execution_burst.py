@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
-from mt5connector.client.errors import HubAnswerError, HubTimeout, NotServed, ServerUnreachable
+from mt5connector.client.errors import HubAnswerError, HubTimeout, ServerUnreachable
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.history_wire import Series
 from mt5connector.wire.push_wire import (
@@ -276,15 +276,7 @@ class Burst:
             self.report(f"symbol {symbol}: minimum volume {self.volume[symbol]}")
 
     async def _open_execution_chart(self) -> None:
-        """Has the hub request the execution chart with an order it refuses unsent, then waits
-        for the execution EA's hello."""
-        probe = self.submit_intent(self.symbols[0], 0.0, MAGIC, f"{self.run_id}-probe")
-        try:
-            await asyncio.wait_for(self.control.request(calls.Call.SUBMIT, **probe), CALL_SECONDS)
-        except NotServed:
-            pass
-        else:
-            raise BurstFailure("an execution EA was already serving before the burst test asked")
+        """Waits for the startup execution EA's hello before measuring entries."""
         deadline = time.monotonic() + EXECUTION_WAIT_S
         while not re.search(r"execution EA for \S+ connected", self.logs()):
             if time.monotonic() > deadline:

@@ -85,6 +85,10 @@ async def test_pacing_history_answers_b_while_a_withholds_its_receipt(scenario):
 
 
 async def test_account_pacing_keeps_account_fill_and_order_intents_independent(scenario):
+    await account_pacing(scenario, require_multipart=False)
+
+
+async def account_pacing(scenario, *, require_multipart=True):
     session, owner, _, url = scenario
     await session.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
     info = (
@@ -107,7 +111,15 @@ async def test_account_pacing_keeps_account_fill_and_order_intents_independent(s
         async with held_part(
             url, calls.Call.HISTORY_DEALS_GET, date_from=0, date_to=int(time.time()) + DAY_S
         ) as (reader, first):
-            assert not first.last, "account-pacing requires multipart deal history"
+            if require_multipart:
+                assert not first.last, "account-pacing requires multipart deal history"
+            else:
+                print(
+                    f"Whole account history: {first.count} records in the first part; "
+                    f"part allowance {calls.PART_BYTES} bytes; last={first.last}. "
+                    "A single final part leaves the held-credit clause to its offline proof.",
+                    flush=True,
+                )
             account = (await session.deferring(calls.Call.ACCOUNT_INFO)).result
             assert account.trade_allowed
             filled = await verdict(
