@@ -32,7 +32,10 @@ def instrument(source):
         ("#property script_show_inputs", "", True),
         ("\ninput ", "\n", False),
         ("ArraySize(", "BuildSize(", False),
+        # Only these three object-pointer arrays bypass BuildSize's incompatible const reference.
         ("BuildSize(g_history)", "ArraySize(g_history)", False),
+        ("BuildSize(g_queued)", "ArraySize(g_queued)", False),
+        ("BuildSize(g_outcomeRings)", "ArraySize(g_outcomeRings)", False),
         ("k < na + nb;", "k < na + nb && BuildStep();", True),
     )
     for before, after, unique in edits:

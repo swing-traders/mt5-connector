@@ -415,7 +415,7 @@ async def test_every_due_month_is_read_after_an_early_measurement_before_verific
             await measured(ea, first_tick=epoch("2015-01-01T00:00:00"))
             for path, lo, hi in (
                 (paths[0], epoch("2026-10-01T00:00:00"), epoch("2026-11-01T00:00:00") - 1),
-                (paths[1], epoch("2026-11-01T00:00:00"), epoch("2026-12-01T00:00:00") - 1),
+                (paths[1], epoch("2026-11-01T00:00:00"), epoch("2026-11-10T00:00:00") - 1),
             ):
                 request = await ea.request(timeout=SWEEP_BOUND_S)
                 call, arguments = arguments_of(request)
@@ -468,6 +468,115 @@ async def test_start_deletes_downloads_verifies_and_claims_only_ended_broker_blo
             assert ranges.first_tick == epoch("2026-11-01T00:00:00")
             assert ranges.claimable_through == epoch("2026-11-09T00:00:00")
             assert ranges.resync_failure == ""
+        finally:
+            await ea.close()
+
+
+async def test_a_partial_open_broker_day_does_not_hold_the_months_resync(
+    tmp_path, clock, run_server
+):
+    symbol = "BTCUSD.a"
+    clock[0] = epoch("2026-12-11T14:17:00")
+    open_day = epoch("2026-12-11T00:00:00")
+    first_tick = epoch("2026-12-04T00:00:00")
+    ended_minute = open_day - 60
+    path = month_file(tmp_path, "202612", symbol=symbol)
+    record(tmp_path, {}, symbols=(symbol,))
+    record_path = tmp_path / ".mt5-connector/resync.json"
+
+    def downloaded():
+        result = json.loads(record_path.read_text())[symbol]
+        return result["outcome"] == "downloaded" and result["months"].get("202612") == clock[0]
+
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+        clock[1] += 600
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, symbol
+        )
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, symbol)
+        try:
+            await measured(ea, symbol=symbol, first_tick=CLOCK.to_utc(first_tick))
+            request = await ea.request(timeout=SWEEP_BOUND_S)
+            call, arguments = arguments_of(request)
+            assert call is calls.Call.COPY_TICKS_RANGE
+            assert arguments["flags"] == mirror.COPY_TICKS_ALL
+            if arguments["date_to"] >= open_day:
+                await ea.send(
+                    binary.Answer(
+                        request.request_id,
+                        0,
+                        True,
+                        0,
+                        error=binary.AnswerError(
+                            binary.ErrorKind.EA_ERROR,
+                            f"{symbol} ticks: minute broker {open_day} holds a bar and no tick",
+                        ),
+                    )
+                )
+            else:
+                assert arguments["date_from"] == epoch("2026-12-01T00:00:00")
+                assert arguments["date_to"] == open_day - 1
+                path.write_bytes(b"restored completed broker days")
+                ticks = np.array(
+                    [
+                        (
+                            first_tick,
+                            1.0,
+                            1.1,
+                            0.0,
+                            0,
+                            first_tick * 1000 + 274,
+                            mirror.TICK_FLAG_BID,
+                            0.0,
+                        )
+                    ],
+                    dtype=np.dtype(list(mirror.TICKS.dtype)),
+                )
+                await ea.send(answer(request.request_id, call, ticks))
+                request = await ea.request(timeout=SWEEP_BOUND_S)
+                call, arguments = arguments_of(request)
+                assert call is calls.Call.COPY_RATES_RANGE
+                assert arguments["date_to"] == ended_minute
+                bars = np.array(
+                    [(ended_minute, 1.0, 1.0, 1.0, 1.0, 1, 1, 0)],
+                    dtype=np.dtype(list(mirror.RATES.dtype)),
+                )
+                await ea.send(answer(request.request_id, call, bars))
+                request = await ea.request(timeout=SWEEP_BOUND_S)
+                call, arguments = arguments_of(request)
+                assert call is calls.Call.COPY_TICKS_RANGE
+                assert arguments["flags"] == mirror.COPY_TICKS_INFO
+                assert arguments["date_from"] == ended_minute
+                assert arguments["date_to"] == open_day - 1
+                ticks["time"] = ended_minute
+                ticks["time_msc"] = ended_minute * 1000
+                await ea.send(answer(request.request_id, call, ticks))
+            await eventually(downloaded, timeout=SWEEP_BOUND_S)
+            assert path.read_bytes() == b"restored completed broker days"
+        finally:
+            await ea.close()
+
+
+async def test_a_month_without_completed_days_is_restored_without_a_data_read(
+    tmp_path, clock, run_server
+):
+    clock[0] = epoch("2026-12-01T14:17:00")
+    path = month_file(tmp_path, "202612")
+    record(tmp_path, {})
+    async with run_server(history_store=tmp_path) as port, verified(port) as spawner:
+        await eventually(lambda: not path.exists(), timeout=SWEEP_BOUND_S)
+        clock[1] += 600
+        assert await spawner.received(timeout=SWEEP_BOUND_S) == binary.OpenChart(
+            ChartRole.HISTORY, "EURUSD"
+        )
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        try:
+            path.write_bytes(b"restored by measurement")
+            await measured(ea, first_tick=epoch("2026-11-30T22:00:00"))
+            await eventually(lambda: stored(tmp_path)["months"].get("202612") == clock[0])
+            assert stored(tmp_path)["outcome"] == "downloaded"
+            assert path.read_bytes() == b"restored by measurement"
         finally:
             await ea.close()
 
@@ -1699,7 +1808,6 @@ async def test_months_found_due_while_a_machine_runs_start_a_new_machine_after_i
             ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
             december.write_bytes(b"downloaded")
             await measured(ea)
-            await read_month(ea)
             await eventually(lambda: len(stored(tmp_path)["months"]) == 2)
             assert (await listed(port, ea)).resync_failure == ""
         finally:

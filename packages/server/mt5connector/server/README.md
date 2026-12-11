@@ -176,7 +176,7 @@ The close anchor is the serving history EA's disconnect under a close the hub re
 
 Each deletion, including an attempt's wait for a previous deletion worker, has the history request bound `HISTORY_BUSY_S`. A timeout fails that attempt.
 
-The terminal can write a deleted month back from memory during the wait. Once the wait ends, the hub deletes any written-back due month again before reopening, so a month is recorded only if absent immediately before the reopen and present after the check. After measurement the hub reads every due broker month with `copy_ticks_range` and `COPY_TICKS_ALL`, from its first second through its last. Each read uses the ordinary history busy bounds, request deadline and part credits; the hub discards its rows after consumption. It checks each month file after that read settles, and a missing file fails the attempt. After all due months are present, the hub makes one check of the newest due month's ended broker days' M1 bars and the last positive-volume bar's minute of INFO ticks; an empty set of such bars passes without a tick read. A measurement answering `syncing` is asked again after its delay, without spending an attempt. A failed check closes the chart at once and repeats deletion, wait and measurement, at most three attempts. The latest failure names the month in `ranges.resync_failure`; a later successful pass clears it. A failed symbol retries on the next scheduled day or after a restart.
+The terminal can write a deleted month back from memory during the wait. Once the wait ends, the hub deletes any written-back due month again before reopening, so a month is recorded only if absent immediately before the reopen and present after the check. After measurement the hub reads every due broker month with `copy_ticks_range` and `COPY_TICKS_ALL`, from its first second through the last completed broker day, capped at the month's end. A month with no completed broker days needs no data read; its file-restoration check still applies. Each read uses the ordinary history busy bounds, request deadline and part credits; the hub discards its rows after consumption. It requires each due month file to be present before proceeding, and a missing file fails the attempt. After all due months are present, the hub makes one check of the newest due month's ended broker days' M1 bars and the last positive-volume bar's minute of INFO ticks; an empty set of such bars passes without a tick read. A measurement answering `syncing` is asked again after its delay, without spending an attempt. A failed check closes the chart at once and repeats deletion, wait and measurement, at most three attempts. The latest failure names the month in `ranges.resync_failure`; a later successful pass clears it. A failed symbol retries on the next scheduled day or after a restart.
 
 The verified downloads and latest outcome live in `Bases/.mt5-connector/resync.json`, written to a temporary file and renamed. Each symbol holds `months`, `outcome`, `month` and `reason`, and a new store's `synced_through`. A verified month is stamped at the fresh EA's hello, when the download began, rather than its later verification. A crash before recording leaves that month unverified; a later pass's full sync can restore it and record it. Floors are learned again after a restart. Store listing, deletion and persistence run off the serving event loop.
 
@@ -661,6 +661,8 @@ The files the build downloads itself are pinned by hash. The base images are pin
 
 ### The image tests
 
+`tests/image/test_history_build_probe.py` compiles the live build-busy probe against the built image's installed EA source in a network-disabled container. It uses the live fixture's instrumentation and requires `0 errors, 0 warnings`; the probe never enters the release image.
+
 `tests/image/test_mt5_image.py` starts a built image on a made-up account and the baked `MetaQuotes-Demo` server when `MT5_IMAGE_TEST` names it, on docker where it is installed and podman otherwise:
 
 ```bash
@@ -798,19 +800,20 @@ Compile `tests/live/chart_probe.mq5` with the image's `MetaEditor64.exe`, from a
 
 | Variable | Required throwaway control |
 |---|---|
-| `MT5_CERT_CONTAINER` | the disposable container to restart and disconnect |
-| `MT5_CERT_NETWORK` | its dedicated network, disconnected for the twenty-second broker outage |
+| `MT5_CERT_CONTAINER` | the disposable container to restart and isolate from the broker |
+| `MT5_CERT_NETWORK` | its dedicated egress network, disconnected for a Docker broker outage |
 | `MT5_CERT_PROBE_FILE` | the probe TSV's absolute Linux path inside the container, in the Wine prefix's terminal Common Files directory |
-| `MT5_CERT_IDLE_SECONDS` | the throwaway's actual `MT5_CHART_IDLE_SECONDS`, positive and at most ten seconds |
 | `MT5_CERT_RESYNC_SYMBOL` | an actively quoted symbol with no tick store or re-sync record on this throwaway |
+
+Podman broker outages add an unreachable default route in the container's network namespace through `podman unshare nsenter`, using the runner's `ip` and `nsenter`. The interfaces, connected control subnet and published port stay available throughout the outage and recovery. The shared terminal's control network is internal; only its separate egress network supplies a default route.
 
 The re-sync case completes the watched symbol's first history download, observes its re-sync and history-close request, then subscribes another symbol and waits for its publisher's chart-open acknowledgement and EA hello under the shared safety timeout. It records the actual `*/ticks/<symbol>/*.tkc` files and the full `resync.json` record. The hub tests prove the other symbol's open is sent while the re-sync's history close is unanswered; the fifteen-close live case proves a fresh open waits behind at most one queued close.
 
-The held-symbol case uses the demo half's one market entry. The native probe reads the terminal's current trade sessions to select an open market. A tick subscription holds its publisher while the metadata and quote are prepared, including across deferral sleeps. The case identifies the current publisher's chart, drops the subscription and waits for that exact chart's disappearance, allowing the hub's retained close bound, idle period and next sweep. It confirms no replacement publisher is listed before proving the first command is refused unsent, then waits for its replacement publisher and the re-sent order's venue verdict.
+The held-symbol case uses the demo half's one market entry. The native probe reads the terminal's current trade sessions to select an open market. A tick subscription holds its publisher while the metadata and quote are prepared. After the entry fills, the case drops the subscription and uses the probe to close the symbol's charts so the spawner can report that its position keeps it in Market Watch.
 
-A recently used publisher can be replaced after a forced close. The held-symbol check observes that replacement, waits out its last hello/kept idle grace without making new publisher reads, and retires it before requiring the held/no-chart Market Watch report.
+A recently used publisher can be replaced after a forced close. After finding a publisher, the held-symbol helper fences the container log with a fresh terminal-journal boundary before deciding whether to close it. An existing held-symbol report ends the helper even while a replacement publisher remains listed. Otherwise it closes the publisher and waits for that chart ID's native disappearance. The case requires one held-symbol report, no Market Watch removal and continued selection.
 
-Its cleanup closes that position; an unexpectedly sent guard command is allowed to reach its verdict before cleanup. The case is skipped on the read-only account.
+Its cleanup closes that position. The case is skipped on the read-only account.
 
 Publisher preparation honours the hub's advertised deferrals without an overall chart-open timeout: a chart request remains held until its EA says hello or the spawner reports failure. The throwaway's short chart-latency checks observe the hub's existing hello or chart-open acknowledgement directly, independently of a deferred read's retry sleep.
 

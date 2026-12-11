@@ -2,13 +2,15 @@
 the trade server and prints its last ping."""
 
 import asyncio
+import importlib.util
 import os
 import subprocess
 import sys
-import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from ea_wire import FakeEa, answer, arguments_of, zeroed
 from hub_doubles import eventually, health, run_hub, verified
 
@@ -42,13 +44,6 @@ def _probe(port: int) -> subprocess.CompletedProcess:
         text=True,
         timeout=30,
     )
-
-
-def _timed_probe(port: int) -> tuple[subprocess.CompletedProcess, float]:
-    """The probe's run and its seconds from start to exit, as the runtime's timeout counts them."""
-    started = time.monotonic()
-    probe = _probe(port)
-    return probe, time.monotonic() - started
 
 
 async def _probed(account, port: int, terminal_answer):
@@ -105,33 +100,55 @@ async def test_a_terminal_info_answered_with_an_error_fails_naming_it():
     assert probe.stdout == "terminal_info: ea_error: TerminalInfoInteger failed\n"
 
 
-async def test_a_terminal_that_never_answers_fails_within_the_images_healthcheck_timeout():
-    hub, server, port = await run_hub()
-    async with _ready_account(port) as account:
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        probe, _request = await _probed(account, port, None)
-        took_s = loop.time() - started
-    server.close()
-
-    assert probe.returncode == 1
-    (line,) = probe.stdout.splitlines()
-    assert line.startswith("terminal_info: ")
-    assert took_s < 5
+@pytest.fixture
+def healthcheck():
+    spec = importlib.util.spec_from_file_location("healthcheck", _PROBE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-async def test_a_hub_that_stops_answering_through_the_close_still_has_the_probe_exit_in_time():
-    hub, server, port = await run_hub()
-    async with _ready_account(port) as account:
-        probe = asyncio.create_task(asyncio.to_thread(_timed_probe, port))
-        await account.request(timeout=10)
-        # The hub serves on this loop: blocking it stalls the hub, its reply to the probe's close
-        # included, past the image's healthcheck timeout.
-        time.sleep(6)
-        probe, took_s = await probe
-    server.close()
+def _stalled_probe(monkeypatch, healthcheck, *, receive_wait):
+    clock = SimpleNamespace(now=100.0)
 
-    assert probe.returncode == 1
-    (line,) = probe.stdout.splitlines()
-    assert line.startswith("terminal_info: ") and "timed out" in line
-    assert took_s < 5
+    def http(url, *, timeout):
+        clock.now += 0.5
+        return nullcontext(SimpleNamespace(status=200))
+
+    def connect(url, *, open_timeout):
+        clock.now += 0.5
+        return socket
+
+    def recv(*, timeout):
+        clock.now += timeout if receive_wait is None else receive_wait
+        raise TimeoutError("timed out")
+
+    def close():
+        clock.now += socket.close_timeout
+
+    socket = SimpleNamespace(send=lambda raw: None, recv=recv, close=close, close_timeout=10)
+    monkeypatch.setenv("MT5_HUB_PORT", "9000")
+    monkeypatch.setattr(healthcheck, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(healthcheck.urllib.request, "urlopen", http)
+    monkeypatch.setattr(healthcheck, "connect", connect)
+    return clock
+
+
+def test_a_terminal_that_never_answers_fails_within_the_images_healthcheck_timeout(
+    monkeypatch, healthcheck
+):
+    clock = _stalled_probe(monkeypatch, healthcheck, receive_wait=None)
+
+    assert healthcheck.main() == 1
+
+    assert clock.now - 100.0 < 5
+
+
+def test_a_hub_that_stops_answering_through_the_close_still_has_the_probe_exit_in_time(
+    monkeypatch, healthcheck
+):
+    clock = _stalled_probe(monkeypatch, healthcheck, receive_wait=1.0)
+
+    assert healthcheck.main() == 1
+
+    assert clock.now - 100.0 < 5
