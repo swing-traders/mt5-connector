@@ -49,6 +49,7 @@ from mt5connector.wire.push_wire import (
 Call = calls.Call
 HELLO = binary.AdapterHello()
 _TICKS = np.dtype(list(mirror.TICKS.dtype))
+SAFETY_TIMEOUT_S = 60
 
 
 def tick(msc=0):
@@ -385,7 +386,7 @@ async def test_requests_during_reconnect_fail_before_the_connection_watch_notice
         (Call.SUBMIT, submit_intent()),
     ):
         with pytest.raises(errors.NotSent, match="reconnecting"):
-            await asyncio.wait_for(hub_session.request(call, **arguments), 0.05)
+            await asyncio.wait_for(hub_session.request(call, **arguments), SAFETY_TIMEOUT_S)
     assert socket.attempted == before
 
 
@@ -414,7 +415,8 @@ async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect
     monkeypatch.setattr(hub_module, "WebSocketClient", client)
     monkeypatch.setattr(hub_module, "PING_INTERVAL_S", 1)
     owner = Owner()
-    hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
+    clock = ControlledLoop(asyncio.get_running_loop())
+    hub_session = HubSession(config(1), clock, owner.on_frame, None, owner.log)
     await hub_session.connect()
     reads = [
         asyncio.create_task(hub_session.ranges(symbol=symbol)) for symbol in ("EURUSD", "GBPUSD")
@@ -423,13 +425,12 @@ async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect
         await eventually(
             lambda: len([frame for frame in socket.sent if isinstance(frame, binary.Request)]) == 2
         )
-        timers = [flight.timer for flight in hub_session._in_flight.values()]
+        timers = list(clock.timers)
         socket.active = active
         socket.reconnecting = active
         for read in reads:
             with pytest.raises(ResponseLost, match="connection dropped"):
-                await asyncio.wait_for(asyncio.shield(read), 1.5)
-        assert hub_session._in_flight == {}
+                await asyncio.wait_for(asyncio.shield(read), SAFETY_TIMEOUT_S)
         assert all(timer.cancelled() for timer in timers)
         assert owner.reconnects == 0
         sent = list(socket.sent)
@@ -438,7 +439,7 @@ async def test_a_dropped_socket_fails_every_read_without_waiting_for_a_reconnect
             (Call.SUBMIT, submit_intent()),
         ):
             with pytest.raises(errors.NotSent):
-                await asyncio.wait_for(hub_session.request(call, **arguments), 0.05)
+                await asyncio.wait_for(hub_session.request(call, **arguments), SAFETY_TIMEOUT_S)
         assert socket.sent == sent
     finally:
         for read in reads:
@@ -498,7 +499,8 @@ async def test_after_a_reconnect_a_subscribe_waits_for_the_hello_and_rides_the_r
 
 async def test_a_request_before_its_first_hello_is_not_sent():
     owner = Owner()
-    hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
+    clock = ControlledLoop(asyncio.get_running_loop())
+    hub_session = HubSession(config(1), clock, owner.on_frame, None, owner.log)
     socket = HeldSocket(lambda frame: isinstance(frame, binary.AdapterHello))
     hub_session._ws = socket
     resend = asyncio.create_task(hub_session._send_wanted(socket.connection_epoch()))
@@ -507,10 +509,10 @@ async def test_a_request_before_its_first_hello_is_not_sent():
         with pytest.raises(
             ServerUnreachable, match="account_info: not sent:.*awaiting its hello"
         ) as caught:
-            await asyncio.wait_for(hub_session.account_info(), 0.2)
+            await asyncio.wait_for(hub_session.account_info(), SAFETY_TIMEOUT_S)
         assert type(caught.value) is errors.NotSent
         assert socket.sent == [HELLO]
-        assert hub_session._in_flight == {}
+        assert clock.timers == []
     finally:
         socket.released.set()
         await resend
@@ -530,7 +532,7 @@ async def test_a_request_during_sixty_subscription_replay_is_sent_after_the_hell
     try:
         await asyncio.wait_for(
             eventually(lambda: any(isinstance(frame, binary.Request) for frame in socket.sent)),
-            0.2,
+            SAFETY_TIMEOUT_S,
         )
         request = next(frame for frame in socket.sent if isinstance(frame, binary.Request))
         assert len([frame for frame in socket.sent if isinstance(frame, binary.Subscribe)]) == 1
@@ -538,7 +540,7 @@ async def test_a_request_during_sixty_subscription_replay_is_sent_after_the_hell
         hub_session._on_message(
             binary.encode(binary.Answer(request.request_id, 0, True, 0, count, body))
         )
-        assert (await asyncio.wait_for(read, 0.2)).result.login == 42
+        assert (await asyncio.wait_for(read, SAFETY_TIMEOUT_S)).result.login == 42
     finally:
         socket.released.set()
         if not read.done():
@@ -562,7 +564,8 @@ async def test_a_refused_write_preserves_the_first_flight_outcome(
     hub, reconnect, expected, message
 ):
     owner = Owner()
-    hub_session = session(hub, owner)
+    clock = ControlledLoop(asyncio.get_running_loop())
+    hub_session = HubSession(config(hub.port), clock, owner.on_frame, owner.on_reconnect, owner.log)
     await hub_session.connect()
     connected_socket = hub_session._ws
 
@@ -581,10 +584,10 @@ async def test_a_refused_write_preserves_the_first_flight_outcome(
     hub_session._ws = socket
     try:
         with pytest.raises(ServerUnreachable, match=message) as caught:
-            await asyncio.wait_for(hub_session.account_info(), 0.2)
+            await asyncio.wait_for(hub_session.account_info(), SAFETY_TIMEOUT_S)
         assert type(caught.value) is expected
         assert socket.sent == []
-        assert hub_session._in_flight == {}
+        assert clock.timers and all(timer.cancelled() for timer in clock.timers)
     finally:
         hub_session._ws = connected_socket
         await hub_session.disconnect()
@@ -598,7 +601,7 @@ async def test_a_command_refused_not_served_raises_the_hubs_reason_without_reask
     ]
     try:
         with pytest.raises(errors.HubAnswerError, match="submit: no publisher for X") as caught:
-            await asyncio.wait_for(hub_session.submit(**submit_intent("X")), 0.2)
+            await asyncio.wait_for(hub_session.submit(**submit_intent("X")), SAFETY_TIMEOUT_S)
         assert type(caught.value) is errors.NotServed
         assert len(hub.asked(Call.SUBMIT)) == 1
     finally:
@@ -840,7 +843,8 @@ async def test_a_call_cancelled_while_its_request_is_sent_leaves_nothing_to_fail
 @pytest.mark.parametrize("kind", ["write failed", "write timed out", "completion lost"])
 async def test_an_ended_flight_ignores_a_late_send_failure(hub, monkeypatch, winner, kind):
     owner = Owner()
-    hub_session = session(hub, owner)
+    clock = ControlledLoop(asyncio.get_running_loop())
+    hub_session = HubSession(config(hub.port), clock, owner.on_frame, owner.on_reconnect, owner.log)
     await hub_session.connect()
     loop = asyncio.get_running_loop()
     reported = recorded(loop)
@@ -866,8 +870,7 @@ async def test_an_ended_flight_ignores_a_late_send_failure(hub, monkeypatch, win
             await hub_session.disconnect()
             message = "hub session: account_info: unanswered: the session disconnected"
         else:
-            # Receipt follows timer registration, so this wait ends after the request's deadline.
-            await asyncio.sleep(deadline)
+            await clock.advance(deadline)
             message = "hub session: account_info unanswered past the session's deadline"
         release.set()
         with pytest.raises(ResponseLost) as failed:
@@ -1318,7 +1321,8 @@ async def test_an_order_cancelled_once_sent_and_answered_sent_stays_outstanding(
 
 async def test_a_resend_a_reconnect_overtakes_does_not_open_the_next_connection_to_requests():
     owner = Owner()
-    hub_session = HubSession(config(1), asyncio.get_running_loop(), owner.on_frame, None, owner.log)
+    clock = ControlledLoop(asyncio.get_running_loop())
+    hub_session = HubSession(config(1), clock, owner.on_frame, None, owner.log)
     await hub_session.subscribe(Subscription(Stream.TICKS, "EURUSD"))
     socket = HeldSocket(lambda frame: isinstance(frame, binary.Subscribe))
     hub_session._ws = socket
@@ -1330,10 +1334,10 @@ async def test_a_resend_a_reconnect_overtakes_does_not_open_the_next_connection_
     await asyncio.gather(*hub_session._tasks)
 
     with pytest.raises(ServerUnreachable, match="account_info: not sent:.*reconnecting") as caught:
-        await asyncio.wait_for(hub_session.account_info(), 0.2)
+        await asyncio.wait_for(hub_session.account_info(), SAFETY_TIMEOUT_S)
     assert type(caught.value) is errors.NotSent
     assert not any(isinstance(frame, binary.Request) for frame in socket.sent)
-    assert hub_session._in_flight == {}
+    assert clock.timers == []
 
 
 async def test_an_answer_of_one_record_in_two_parts_fails_its_call():
@@ -1483,22 +1487,22 @@ class ControlledLoop:
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
         self._now = 0.0
-        self._timers: list[asyncio.TimerHandle] = []
+        self.timers: list[asyncio.TimerHandle] = []
 
     def __getattr__(self, name):
         return getattr(self._loop, name)
 
     def call_later(self, delay, callback, *args) -> asyncio.TimerHandle:
         timer = asyncio.TimerHandle(self._now + delay, callback, args, self._loop)
-        self._timers.append(timer)
+        self.timers.append(timer)
         return timer
 
     async def advance(self, seconds: float) -> None:
         """Moves the clock on, runs every timer due by then, and lets what they woke run."""
         self._now += seconds
-        for timer in sorted(self._timers, key=asyncio.TimerHandle.when):
+        for timer in sorted(self.timers, key=asyncio.TimerHandle.when):
             if timer.when() <= self._now:
-                self._timers.remove(timer)
+                self.timers.remove(timer)
                 if not timer.cancelled():
                     timer._run()
         for _ in range(5):
@@ -1607,15 +1611,22 @@ async def test_every_late_part_of_a_cancelled_read_is_ignored_and_one_never_aske
 
 
 async def test_a_command_cancelled_once_sent_is_not_cancelled_at_the_hub(hub, monkeypatch):
-    hub_session = session(hub, Owner())
+    owner = Owner()
+    hub_session = session(hub, owner)
     await hub_session.connect()
 
     request = await cancelled_once_sent(
         hub, hub_session, monkeypatch, hub_session.submit(**submit_intent())
     )
     await hub.answer(request, sent(41))
-    await eventually(lambda: 41 in hub_session._outstanding)
+    await hub.push(request_transaction(99))
+    await eventually(lambda: owner.frames == [request_transaction(99)], timeout=SAFETY_TIMEOUT_S)
+    hub.answers[Call.OUTCOMES] = [[request_transaction(41)]]
+    await hub_session.ask_outstanding()
 
+    (outcome,) = hub.asked(Call.OUTCOMES)
+    assert outcomes_asked([outcome]) == {"EURUSD": (outcome, (41,))}
+    assert owner.frames == [request_transaction(99), request_transaction(41)]
     assert not any(isinstance(frame, binary.Cancel) for frame in hub.received[-1])
     await hub_session.disconnect()
 

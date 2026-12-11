@@ -10,6 +10,8 @@ from venue_doubles import SymbolVenue, symbol_info
 
 from mt5connector.wire import calls
 
+SAFETY_TIMEOUT_S = 60
+
 
 async def test_definitions_are_asked_together_and_assembled_in_input_order():
     venue = SymbolVenue()
@@ -33,7 +35,7 @@ async def test_definitions_are_asked_together_and_assembled_in_input_order():
     venue.request = request
     loading = asyncio.create_task(provider._load(["GBPUSD", "EURUSD"]))
     try:
-        await asyncio.wait_for(both.wait(), 0.5)
+        await asyncio.wait_for(both.wait(), SAFETY_TIMEOUT_S)
         gates["EURUSD"].set()
         await asyncio.sleep(0)
         gates["GBPUSD"].set()
@@ -88,10 +90,10 @@ async def test_deal_reads_overlap_and_reports_are_sorted_by_ticket(exec_venue):
     h.push.request = request
     reading = asyncio.create_task(fill_reports(h))
     try:
-        await asyncio.wait_for(all_seen.wait(), 0.5)
+        await asyncio.wait_for(all_seen.wait(), SAFETY_TIMEOUT_S)
         for ticket in (9002, 9001, 9003):
             gates[ticket].set()
-            await asyncio.wait_for(answered[ticket].wait(), 0.5)
+            await asyncio.wait_for(answered[ticket].wait(), SAFETY_TIMEOUT_S)
         reports = await reading
         assert [report.trade_id.value for report in reports] == ["7001", "7002", "7003"]
     finally:

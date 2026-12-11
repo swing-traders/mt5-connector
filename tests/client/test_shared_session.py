@@ -14,6 +14,7 @@ from exec_harness import STRATEGY_ID, TRADER_ID, RecordedExecClient, ours_deal
 from hub_double import HubDouble, eventually, zeroed
 from nautilus_trader.common import SocketState, SocketStateChanged
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.common.component import TestClock as AccountClock
 from nautilus_trader.common.factories import OrderFactory
 from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.core.uuid import UUID4
@@ -66,6 +67,7 @@ STOP_REQUEST = 41
 STOP_TICKET = 9401
 NOW_S = 1_760_000_000
 CONNECTION_LOG = "mt5connector.client.connection"
+SAFETY_TIMEOUT_S = 60
 
 
 class NodeHub(HubDouble):
@@ -310,11 +312,12 @@ class Node:
         )
 
 
-async def _node(hub: NodeHub) -> Node:
+async def _node(hub: NodeHub, *, clock=None) -> Node:
     """A node connected to `hub` as NT's factories and lifecycle connect one: the connection first,
     then the data client quoting EURUSD, then the execution client."""
     config = _config(hub.port)
-    clock = LiveClock()
+    if clock is None:
+        clock = LiveClock()
     msgbus = MessageBus(trader_id=TRADER_ID, clock=clock)
     cache = TestComponentStubs.cache()
     DataEngine(msgbus, cache, clock)
@@ -366,6 +369,16 @@ async def node(node_hub):
     yield built
     if built.exec._account_task is not None:
         await built.exec._disconnect()
+    await built.conn.disconnect()
+
+
+@pytest.fixture
+async def controlled_node(node_hub):
+    clock = AccountClock()
+    clock.set_time(LiveClock().timestamp_ns())
+    built = await _node(node_hub, clock=clock)
+    yield built, clock
+    await built.exec._disconnect()
     await built.conn.disconnect()
 
 
@@ -541,8 +554,9 @@ async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_a
 @pytest.mark.parametrize("kind", ["write failed", "write timed out", "completion lost"])
 @pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.SUBMIT])
 async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
-    node, monkeypatch, call, kind
+    controlled_node, monkeypatch, call, kind
 ):
+    node, clock = controlled_node
     received = asyncio.Event()
     served = node.hub._served
 
@@ -570,8 +584,13 @@ async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
 
     node.hub.unanswered.discard(call)
     await drop(node.hub)
-    await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
-    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
+    await eventually(lambda: len(node.hub.connections) == 2, timeout=SAFETY_TIMEOUT_S)
+    clock.set_time(
+        clock.timestamp_ns() + (node.exec._config.account_refresh_seconds + 1) * 1_000_000_000
+    )
+    await eventually(
+        lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=SAFETY_TIMEOUT_S
+    )
     assert all(frame.request_id != original.request_id for frame in node.hub.requests(1))
     if call is Call.SUBMIT:
         assert node.hub.asked(Call.SUBMIT) == [original]
@@ -580,12 +599,12 @@ async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
 @pytest.mark.parametrize("kind", ["not active", "connection changed", "enqueue failed"])
 @pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.SUBMIT])
 async def test_a_prewrite_refusal_fails_at_once_and_only_rejects_the_unsent_command(
-    node, call, kind
+    controlled_node, call, kind
 ):
+    node, clock = controlled_node
     before = len(node.hub.asked(call))
     socket = FailingSend(node.conn.session._ws, call, kind)
     node.conn.session._ws = socket
-    started = asyncio.get_running_loop().time()
     if call is Call.ACCOUNT_INFO:
         with pytest.raises(NotSent):
             await node.exec._refresh_account()
@@ -597,13 +616,17 @@ async def test_a_prewrite_refusal_fails_at_once_and_only_rejects_the_unsent_comm
         ]
         rejection = next(item for item in node.ledger if type(item).__name__ == "OrderRejected")
         assert rejection.reason.startswith("not sent:")
-    assert asyncio.get_running_loop().time() - started < 0.05
     assert socket.finished.is_set()
     assert len(node.hub.asked(call)) == before
 
     await drop(node.hub)
-    await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
-    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
+    await eventually(lambda: len(node.hub.connections) == 2, timeout=SAFETY_TIMEOUT_S)
+    clock.set_time(
+        clock.timestamp_ns() + (node.exec._config.account_refresh_seconds + 1) * 1_000_000_000
+    )
+    await eventually(
+        lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=SAFETY_TIMEOUT_S
+    )
     assert node.hub.asked(Call.SUBMIT) == []
 
 

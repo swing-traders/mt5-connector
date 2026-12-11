@@ -1316,8 +1316,9 @@ async def test_an_ea_gone_in_use_is_not_a_close_and_the_due_re_sync_waits_for_it
     ids=["closing-ea", "disconnected", "closing-ea-rehello"],
 )
 async def test_resync_close_defers_history_without_sending_or_reopening(
-    tmp_path, clock, disconnect, rehello
+    tmp_path, clock, disconnect, rehello, caplog
 ):
+    caplog.set_level(logging.INFO, logger=ws_server.__name__)
     month_file(tmp_path)
     record(tmp_path, {"202611": clock[0]})
     hub, server, port = await run_hub(history_store=tmp_path)
@@ -1337,10 +1338,20 @@ async def test_resync_close_defers_history_without_sending_or_reopening(
             )
             if disconnect:
                 await ea.close()
-                await eventually(lambda: (ChartRole.HISTORY, "EURUSD") not in hub._served)
+                await eventually(
+                    lambda: "chart close answered: history EURUSD" in caplog.messages,
+                    timeout=SWEEP_BOUND_S,
+                )
             if rehello:
+                caplog.clear()
                 ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
-                await eventually(lambda: (ChartRole.HISTORY, "EURUSD") in hub._served)
+                await eventually(
+                    lambda: any(
+                        message.startswith("history EA for EURUSD connected:")
+                        for message in caplog.messages
+                    ),
+                    timeout=SWEEP_BOUND_S,
+                )
             await consumer.ask(2, calls.Call.RANGES, symbol="EURUSD", source=calls.Source.TERMINAL)
             readers = [
                 asyncio.create_task(consumer.received(timeout=SWEEP_BOUND_S)),

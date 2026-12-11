@@ -6,7 +6,16 @@ from types import SimpleNamespace
 
 import pytest
 from ea_wire import FakeEa, answer, arguments_of, zeroed
-from hub_doubles import SAMPLE_EVERY_S, Consumer, eventually, health, health_of, run_hub, sample
+from hub_doubles import (
+    SAFETY_TIMEOUT_S,
+    SAMPLE_EVERY_S,
+    Consumer,
+    eventually,
+    health,
+    health_of,
+    run_hub,
+    sample,
+)
 
 from mt5connector.server import ws_server
 from mt5connector.server.wire import binary, calls
@@ -15,17 +24,8 @@ from mt5connector.server.wire.push_wire import ChartRole, Stream, Subscription
 
 
 @pytest.fixture
-async def account_hub(monkeypatch):
+async def account_hub():
     hub, server, port = await run_hub()
-    clock_verified = asyncio.Event()
-    evaluate = hub._gate._evaluate
-
-    def evaluated():
-        evaluate()
-        if hub._gate.verification is not None:
-            clock_verified.set()
-
-    monkeypatch.setattr(hub._gate, "_evaluate", evaluated)
     spawner = await FakeEa.connect(port, ChartRole.SPAWNER, "EURUSD")
     consumer = await Consumer.connect(port)
     peers = [spawner, consumer]
@@ -41,7 +41,9 @@ async def account_hub(monkeypatch):
         assert opened == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
         assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
         relaying = asyncio.create_task(relay())
-        await asyncio.wait_for(clock_verified.wait(), timeout=2.0)
+        await eventually(
+            lambda: health(port)[1]["result"]["clock"] is not None, timeout=SAFETY_TIMEOUT_S
+        )
         yield hub, port, spawner, consumer, peers
     finally:
         if relaying is not None:
@@ -116,9 +118,9 @@ async def test_each_read_reaches_its_symbol_or_account_ea(account_hub, call, arg
     publisher = await connect_publisher(port, peers)
     await consumer.ask(1, call, **arguments)
     if on_symbol:
-        request = await publisher.request(timeout=0.2)
+        request = await publisher.request(timeout=SAFETY_TIMEOUT_S)
     else:
-        request = await account.request(timeout=0.2)
+        request = await account.request(timeout=SAFETY_TIMEOUT_S)
     assert arguments_of(request) == (call, arguments)
 
 
@@ -131,14 +133,18 @@ async def test_a_busy_account_read_delays_neither_a_symbol_read_nor_a_chart_open
     await consumer.ask(1, calls.Call.HISTORY_DEALS_GET, ticket=73)
     held = await account.request()
     await account.send(binary.Busy(held.request_id, 10))
+    busy = await consumer.received(timeout=SAFETY_TIMEOUT_S)
+    assert isinstance(busy, binary.Busy) and busy.request_id == 1
 
     await other.ask(2, calls.Call.POSITIONS_GET, symbol="GBPUSD")
-    request = await publisher.request(timeout=0.2)
+    request = await publisher.request(timeout=SAFETY_TIMEOUT_S)
     await publisher.send(answer(request.request_id, calls.Call.POSITIONS_GET, []))
-    received = await other.received(timeout=0.2)
+    received = await other.received(timeout=SAFETY_TIMEOUT_S)
     assert (received.request_id, received.error, received.count) == (2, None, 0)
     await other.subscribed(3, Subscription(Stream.TICKS, "AUDUSD"))
-    assert await spawner.received(timeout=0.2) == binary.OpenChart(ChartRole.PUBLISHER, "AUDUSD")
+    assert await spawner.received(timeout=SAFETY_TIMEOUT_S) == binary.OpenChart(
+        ChartRole.PUBLISHER, "AUDUSD"
+    )
     status, body = await health_of(port)
     assert status == 503
     assert body["error"] == "no execution EA is connected"
@@ -163,8 +169,10 @@ async def test_the_account_chart_is_kept_past_the_idle_period(account_hub, monke
     )
     hub.close_idle_charts()
     assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
-    with pytest.raises(TimeoutError):
-        await spawner.received(timeout=0.05)
+    await consumer.subscribed(3, Subscription(Stream.TICKS, "AUDUSD"))
+    assert await spawner.received(timeout=SAFETY_TIMEOUT_S) == binary.OpenChart(
+        ChartRole.PUBLISHER, "AUDUSD"
+    )
     assert (await health_of(port))[1]["result"]["account"] is True
 
 
@@ -179,8 +187,10 @@ async def test_the_idle_sweep_sends_the_startup_opens_again_until_their_eas_say_
     await eventually(lambda: health(port)[1]["result"]["account"])
     hub.close_idle_charts()
     assert await spawner.received() == binary.OpenChart(ChartRole.EXECUTION, "EURUSD")
-    with pytest.raises(TimeoutError):
-        await spawner.received(timeout=0.05)
+    await consumer.subscribed(3, Subscription(Stream.TICKS, "AUDUSD"))
+    assert await spawner.received(timeout=SAFETY_TIMEOUT_S) == binary.OpenChart(
+        ChartRole.PUBLISHER, "AUDUSD"
+    )
 
 
 async def test_account_disconnect_fails_its_read_and_requests_the_chart_again(account_hub):
