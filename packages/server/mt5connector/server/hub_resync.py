@@ -33,6 +33,7 @@ class Outcome(StrEnum):
 
 class _Read(StrEnum):
     MEASURE = "measure"
+    MONTH = "month"
     BARS = "bars"
     TICKS = "ticks"
 
@@ -73,6 +74,7 @@ class _Machine:
     attempt: int = 1
     present: set[str] = field(default_factory=set)
     read: _Read = _Read.MEASURE
+    month_index: int = 0
     asked: bool = False
     arguments: dict = field(default_factory=dict)
     rows: list = field(default_factory=list)
@@ -255,7 +257,10 @@ class Resync:
         if source is calls.Source.TERMINAL:
             machine = self._machines.get(symbol)
             if machine is not None and machine.needs_confirmation:
-                return f"the months of {symbol} are deleted for its re-sync; back once measured"
+                return (
+                    f"the months of {symbol} are deleted for its re-sync; "
+                    "back after the last due month read ends"
+                )
             return ""
         if symbol not in self._machines:
             self._examine(symbol, now)
@@ -476,6 +481,13 @@ class Resync:
             call = calls.Call.COPY_RATES_RANGE
         else:
             call = calls.Call.COPY_TICKS_RANGE
+            if download.read is _Read.MONTH:
+                lo, end = _month_bounds(download.months[download.month_index])
+                download.arguments = {
+                    "date_from": self._clock.to_utc(lo),
+                    "date_to": self._clock.to_utc(end - 1),
+                    "flags": mirror.COPY_TICKS_ALL,
+                }
         download.asked = True
         sent = self._request(call, {"symbol": download.symbol} | download.arguments)
         if not sent:
@@ -507,13 +519,21 @@ class Resync:
             else:
                 self._failed(download, frame.error.message, now)
         elif download.read is _Read.MEASURE:
+            download.read = _Read.MONTH
+            download.asked = False
+        elif download.read is _Read.MONTH:
+            if not frame.last:
+                return
             missing = [
                 month
-                for month in download.months
+                for month in download.months[: download.month_index + 1]
                 if month not in self._listing.get(download.symbol, set())
             ]
             if missing:
-                self._failed(download, f"the measurement did not restore {', '.join(missing)}", now)
+                self._failed(download, f"the month read did not restore {', '.join(missing)}", now)
+            elif download.month_index + 1 < len(download.months):
+                download.month_index += 1
+                download.asked = False
             else:
                 download.needs_confirmation = False
                 lo, end = _month_bounds(download.months[-1])
@@ -586,6 +606,7 @@ class Resync:
         else:
             download.attempt += 1
             download.read = _Read.MEASURE
+            download.month_index = 0
             download.asked = False
             download.arguments = {}
             download.rows = []

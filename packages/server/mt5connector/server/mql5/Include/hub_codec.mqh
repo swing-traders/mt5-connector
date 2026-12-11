@@ -71,6 +71,11 @@ public:
 
     void String(const string value)
     {
+        if (StringLen(value) == 0)
+        {
+            U16(0);
+            return;
+        }
         uchar bytes[];
         // The count StringToCharArray answers includes the terminating zero it copies.
         const int length = StringToCharArray(value, bytes, 0, WHOLE_ARRAY, CP_UTF8) - 1;

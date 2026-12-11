@@ -237,6 +237,7 @@ class Node:
     cache: object
     ledger: list
     factory: OrderFactory
+    msgbus: MessageBus
 
     def names(self) -> list[str]:
         return [type(item).__name__ for item in self.ledger]
@@ -360,7 +361,7 @@ async def _node(hub: NodeHub, *, clock=None) -> Node:
     )
     await exec_client._connect()
     factory = OrderFactory(trader_id=TRADER_ID, strategy_id=STRATEGY_ID, clock=clock)
-    return Node(hub, conn, data, exec_client, cache, ledger, factory)
+    return Node(hub, conn, data, exec_client, cache, ledger, factory, msgbus)
 
 
 @pytest.fixture
@@ -704,34 +705,29 @@ async def test_a_prewrite_recovery_refusal_publishes_nothing_and_leaves_placed_o
 
 
 async def test_one_reconnect_resends_the_wanted_set_publishes_and_asks_outcomes_once(
-    node,
-    monkeypatch,
+    controlled_node,
 ):
-    order_received = asyncio.Event()
-    refresh_received = asyncio.Event()
-    refresh_id = None
-    served = node.hub._served
-
-    async def received(ws, request):
-        if request.call == Call.SUBMIT:
-            order_received.set()
-        elif request.call == Call.ACCOUNT_INFO and request.request_id == refresh_id:
-            refresh_received.set()
-        await served(ws, request)
-
-    monkeypatch.setattr(node.hub, "_served", received)
+    node, clock = controlled_node
     await _subscribe_minute_bars(node)
     await node.stop_placed()
-    await asyncio.wait_for(order_received.wait(), timeout=calls.COMMAND_DEADLINE_S)
+    await eventually(lambda: node.hub.asked(Call.SUBMIT) != [], timeout=SAFETY_TIMEOUT_S)
     reconnected = []
-    node.data._msgbus.subscribe(
-        topic="events.system.SocketStateChanged.*", handler=reconnected.append
-    )
+    node.msgbus.subscribe(topic="events.system.SocketStateChanged.*", handler=reconnected.append)
+    reports = []
+    node.msgbus.subscribe(topic="events.account.*", handler=reports.append)
     node.hub.unanswered.add(Call.ACCOUNT_INFO)
-    loop = asyncio.get_running_loop()
-    refresh_id = node.conn.session._next_request_id
-    refresh = loop.create_task(node.exec._refresh_account())
-    await asyncio.wait_for(refresh_received.wait(), timeout=calls.READ_DEADLINE_S)
+    before = node.hub.asked(Call.ACCOUNT_INFO)
+    refresh = asyncio.create_task(node.conn.account_info())
+    await eventually(
+        lambda: len(node.hub.asked(Call.ACCOUNT_INFO)) > len(before), timeout=SAFETY_TIMEOUT_S
+    )
+    clock.set_time(
+        clock.timestamp_ns() + (_config(node.hub.port).account_refresh_seconds + 1) * 1_000_000_000
+    )
+    await eventually(
+        lambda: len(node.hub.asked(Call.ACCOUNT_INFO)) > len(before) + 1,
+        timeout=SAFETY_TIMEOUT_S,
+    )
 
     await drop(node.hub)
     await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
@@ -746,13 +742,16 @@ async def test_one_reconnect_resends_the_wanted_set_publishes_and_asks_outcomes_
     )
     assert len(reconnected) == 1
     assert reconnected[0].state == SocketState.CONNECTED
-    assert reconnected[0].endpoint == node.data._config.ws_url
+    assert reconnected[0].endpoint == f"ws://127.0.0.1:{node.hub.port}"
     (outcomes,) = node.hub.asked(Call.OUTCOMES, connection=1)
     asked = calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)
     assert asked["request_ids"] == (STOP_REQUEST,)
 
     node.hub.unanswered.discard(Call.ACCOUNT_INFO)
-    await eventually(lambda: not node.exec._account_owed, timeout=10)
+    await node.hub.answer(
+        node.hub.asked(Call.ACCOUNT_INFO, connection=1)[-1], account_info()._asdict()
+    )
+    await eventually(lambda: reports != [], timeout=10)
 
 
 async def test_shared_session_publishes_each_reconnect_before_its_first_live_bar_and_tick(

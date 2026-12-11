@@ -3,12 +3,13 @@ UTC, request arguments the other way, each at the era of the timestamp itself.""
 
 import calendar
 import logging
+import struct
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
-from ea_wire import assert_frame_equal, tick_rows, zeroed
+from ea_wire import assert_frame_equal, encode_ea, tick_rows, zeroed
 from mirror_samples import BROKER_EPOCH, CLOCK, UTC_EPOCH
 
 from mt5connector.server.encoding import bar_close
@@ -19,6 +20,8 @@ from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.broker_clock import BrokerClock
 from mt5connector.server.wire.history_wire import Series, bar_series
 from mt5connector.server.wire.push_wire import Stream, Subscription, TransactionType
+from mt5connector.wire import binary as client_binary
+from mt5connector.wire import calls as client_calls
 
 Call = calls.Call
 # 2025-11-02 01:30 in New York happens twice; the broker's clock shows 08:30 both times.
@@ -184,6 +187,43 @@ def test_a_commands_rows_echo_their_requests_expiration_in_true_utc_and_zero_sta
         (rows[0].result, 0),
         (rows[1].result, 4754),
     ]
+
+
+@pytest.mark.parametrize("comment", ["", "ünï €"], ids=["empty-comment", "utf8-comment"])
+def test_a_refused_cancel_with_zero_length_strings_reaches_the_client(comment):
+    encoded_comment = comment.encode("utf-8")
+    # Generated writer's field bytes, including the u16 zero counts of empty MQL strings.
+    request = (
+        struct.pack("<3q", mirror.TRADE_ACTION_REMOVE, 7, 9001)
+        + b"\x06\x00EURUSD"
+        + struct.pack("<5d5q", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        + struct.pack("<H", len(encoded_comment))
+        + encoded_comment
+        + struct.pack("<2q", 0, 0)
+    )
+    result = struct.pack("<3q4d", 10013, 0, 0, 0, 0, 0, 0) + b"\x00\x00" + struct.pack("<2q", 0, 0)
+    raw = encode_ea(binary.Answer(45, 0, True, 0, 1, request + result + struct.pack("<i", 4756)))
+    answer = binary.decode(raw, binary.Sender.EA)
+    row = calls.CALLS[Call.CANCEL]
+    converted = Results(row, {}, CLOCK, RepeatedHours()).part(calls.read_ea_result(row, answer))
+    count, body = calls.write_result(row, converted)
+    forwarded = binary.encode(binary.Answer(45, 0, True, 0, count, body))
+    received = client_binary.decode(forwarded, client_binary.Sender.HUB)
+
+    (command,) = client_calls.read_hub_result(
+        client_calls.CALLS[client_calls.Call.CANCEL], received
+    )
+
+    assert command.request == zeroed(
+        binary.TRADE_REQUEST,
+        action=mirror.TRADE_ACTION_REMOVE,
+        symbol="EURUSD",
+        magic=7,
+        order=9001,
+        comment=comment,
+    )
+    assert command.result == zeroed(binary.TRADE_RESULT, retcode=10013)
+    assert command.error == 4756
 
 
 def test_a_struct_answers_epochs_reach_true_utc_and_zero_stays_zero():
