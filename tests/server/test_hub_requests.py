@@ -245,7 +245,7 @@ async def test_the_command_guard_refuses_a_missing_execution_ea_and_requests_its
         assert await spawner.received() == binary.OpenChart(ChartRole.ACCOUNT, "EURUSD")
         consumer = await Consumer.connect(port)
         await consumer.ask(1, Call.SUBMIT, **submit_intent("GUARD"))
-        refused = await consumer.received(timeout=0.2)
+        refused = await consumer.received(timeout=hub_doubles.SAFETY_TIMEOUT_S)
 
         assert refused.error.kind is ErrorKind.NOT_SERVED
         assert refused.error.retry_after_ms is None
@@ -347,8 +347,9 @@ async def test_a_history_read_with_no_history_ea_asks_the_spawner_for_its_histor
     ids=["publisher", "history"],
 )
 async def test_an_unanswered_chart_open_defers_reads_and_is_sent_again_on_the_next_use(
-    role, call, arguments
+    role, call, arguments, caplog
 ):
+    caplog.set_level(logging.INFO, logger=ws_server.__name__)
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         consumer = await Consumer.connect(port)
@@ -365,7 +366,13 @@ async def test_an_unanswered_chart_open_defers_reads_and_is_sent_again_on_the_ne
             assert await spawner.received() == binary.OpenChart(role, "EURUSD")
 
             ea = await FakeEa.connect(port, role, "EURUSD")
-            await eventually(lambda: (role, "EURUSD") in hub._served)
+            await eventually(
+                lambda: any(
+                    message.startswith(f"{role} EA for EURUSD connected:")
+                    for message in caplog.messages
+                ),
+                timeout=hub_doubles.SAFETY_TIMEOUT_S,
+            )
             await consumer.ask(3, call, symbol="EURUSD", **arguments)
             request = await ea.request()
             value = tick() if call is Call.SYMBOL_INFO_TICK else [tick()]
@@ -1543,7 +1550,8 @@ async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
 
         await consumer.ask(1, Call.SUBMIT, **submit_intent(comment="one"))
         request = await execution.request()
-        held = dict(hub._order_timings)
+        assert (await health_of(port))[1]["result"]["in_flight"] == 1
+        assert order_timing_lines(caplog) == []
         sent = [command_row(11, comment="one")]
         await execution.send(answer(request.request_id, Call.SUBMIT, sent))
         await consumer.received()
@@ -1556,8 +1564,10 @@ async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
         )
         await consumer.received()
 
-        assert held == {}
-        assert hub._order_timings == {}
+        await eventually(
+            lambda: hub_doubles.health(port)[1]["result"]["in_flight"] == 0,
+            timeout=hub_doubles.SAFETY_TIMEOUT_S,
+        )
         assert order_timing_lines(caplog) == []
         await consumer.close()
         await execution.close()
@@ -1576,24 +1586,41 @@ async def test_with_order_timing_on_each_order_is_logged_and_dropped_as_it_ends(
         await consumer.ask(1, Call.SUBMIT, **submit_intent(comment="one"))
         await consumer.ask(2, Call.SUBMIT, **submit_intent(comment="two"))
         first, second = await execution.request(), await execution.request()
-        both = set(hub._order_timings)
+        assert (await health_of(port))[1]["result"]["in_flight"] == 2
+        assert order_timing_lines(caplog) == []
         await execution.send(answer(first.request_id, Call.SUBMIT, sent))
         await consumer.received()
-        after_first = set(hub._order_timings)
+        await eventually(
+            lambda: hub_doubles.health(port)[1]["result"]["in_flight"] == 1,
+            timeout=hub_doubles.SAFETY_TIMEOUT_S,
+        )
         lines_after_first = order_timing_lines(caplog)
         await execution.send(answer(second.request_id, Call.SUBMIT, sent))
         await consumer.received()
 
-        assert both == {first.request_id, second.request_id}
-        assert after_first == {second.request_id}
         assert len(lines_after_first) == 1
         assert f"hub_id={first.request_id} " in lines_after_first[0]
         assert "comment=one " in lines_after_first[0]
-        assert hub._order_timings == {}
+        await eventually(
+            lambda: hub_doubles.health(port)[1]["result"]["in_flight"] == 0,
+            timeout=hub_doubles.SAFETY_TIMEOUT_S,
+        )
         lines = order_timing_lines(caplog)
         assert len(lines) == 2
         assert "comment=two " in lines[1]
         assert "H_WRITE=None" not in lines[1] and "H_ANSWER=None" not in lines[1]
+        # Re-delivery cannot emit a second timing record for an ended command.
+        await execution.send(answer(first.request_id, Call.SUBMIT, sent))
+        await execution.send(answer(second.request_id, Call.SUBMIT, sent))
+        await eventually(
+            lambda: all(
+                f"dropping an answer to request {request_id} from the execution EA for GBPUSD: "
+                "none is pending" in caplog.messages
+                for request_id in (first.request_id, second.request_id)
+            ),
+            timeout=hub_doubles.SAFETY_TIMEOUT_S,
+        )
+        assert order_timing_lines(caplog) == lines
         await consumer.close()
         await execution.close()
         await spawner.close()

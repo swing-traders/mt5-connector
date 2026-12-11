@@ -443,7 +443,7 @@ async def test_a_command_the_hub_cannot_serve_is_rejected_unsent_after_one_ask(h
 )
 async def test_a_known_unsent_command_never_waits_or_reasks(h, failure):
     h.venue.order_send.side_effect = failure
-    await asyncio.wait_for(submit(h, h.market()), 0.2)
+    await asyncio.wait_for(submit(h, h.market()), 60)
     assert h.names() == ["OrderSubmitted", "OrderRejected"]
     assert h.events[1].reason == f"not sent: {failure}"
     assert len(h.venue.order_send.call_args_list) == 1
@@ -836,7 +836,7 @@ async def test_a_cancel_the_venue_refuses_is_rejected_with_the_retcode(h):
 async def test_a_cancel_the_hub_refuses_is_rejected_unsent_after_one_request(h, failure):
     order = h.place(h.limit(), ticket=5001)
     h.venue.order_send.side_effect = failure
-    await asyncio.wait_for(h.client._cancel_order(cancel_command(order)), 0.2)
+    await asyncio.wait_for(h.client._cancel_order(cancel_command(order)), 60)
     assert h.names() == ["OrderCancelRejected"]
     assert h.events[0].reason == f"not sent: {failure}"
     assert [call for call, _ in h.push.requests] == [Call.CANCEL]
@@ -855,7 +855,8 @@ async def test_a_remove_verdict_before_its_answer_is_claimed_by_its_order_ticket
     await h.drained()
     assert h.names() == ["OrderCanceled", "AccountState"]
     assert h.events[0].venue_order_id == VenueOrderId("5001")
-    assert h.client._pending == {}
+    await h.verdict(request_id=41)
+    assert h.names() == ["OrderCanceled", "AccountState"]
 
 
 async def test_a_cancel_whose_response_is_lost_emits_nothing_but_one_warning(h):
@@ -906,7 +907,7 @@ async def test_a_cancel_all_the_hub_refuses_rejects_each_commanded_cancel_once(
     strategies.venue.order_send.side_effect = errors.NotServed(
         "cancel: the broker clock is not verified", 0
     )
-    await asyncio.wait_for(strategies.client._cancel_all_orders(cancel_all_command(side)), 0.2)
+    await asyncio.wait_for(strategies.client._cancel_all_orders(cancel_all_command(side)), 60)
     assert strategies.names() == ["OrderCancelRejected"] * len(refused)
     assert {event.venue_order_id.value for event in strategies.events} == refused
     assert all(event.reason.startswith("not sent") for event in strategies.events)

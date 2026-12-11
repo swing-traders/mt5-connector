@@ -13,6 +13,7 @@ import websockets
 from ea_wire import FakeEa, answer, encode_ea, frame, tick_rows, zeroed
 from hub_doubles import (
     MAX_AGE_S,
+    SAFETY_TIMEOUT_S,
     Consumer,
     Peer,
     eventually,
@@ -151,7 +152,11 @@ async def test_an_unsubscribe_among_forty_symbols_tells_only_its_publisher():
         await consumers[0].send(binary.Unsubscribe(2, ticks_of(symbols[0])))
         assert await consumers[0].received() == binary.Ack(2)
         assert await publishers[0].received() == binary.Wanted(symbols[0], False, ())
-        await asyncio.gather(*(nothing(ea.ws, timeout=0.05) for ea in publishers[1:]))
+        for consumer, ea in zip(consumers[1:], publishers[1:], strict=True):
+            await consumer.subscribed(3, Subscription(Stream.BARS, ea.symbol, Series.M1))
+            assert await ea.received(timeout=SAFETY_TIMEOUT_S) == binary.Wanted(
+                ea.symbol, True, (mirror.TIMEFRAME_M1,)
+            )
     finally:
         await asyncio.gather(*(peer.close() for peer in [*consumers, *publishers]))
         server.close()
@@ -1538,10 +1543,12 @@ async def test_a_history_eas_server_time_for_another_symbol_is_dropped_with_a_wa
     ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
     try:
         await ea.send(sample("GBPUSD"))
-        await nothing(ea.ws, timeout=0.05)
-        assert warnings(caplog) == [
-            "dropping a server-time sample for 'GBPUSD' from the history for EURUSD"
-        ]
+        await eventually(
+            lambda: warnings(caplog)
+            == ["dropping a server-time sample for 'GBPUSD' from the history for EURUSD"],
+            timeout=SAFETY_TIMEOUT_S,
+        )
+        assert (await health_of(port))[1]["result"]["sample_age_s"] is None
     finally:
         await close_all(server, ea)
 
@@ -1561,7 +1568,12 @@ async def test_server_time_is_never_fanned_out_and_only_its_serving_eas_symbol_i
         await spawner.send(binary.ServerTime("GBPUSD", 1, 1, 1, True))
         async with verified_by(ea):
             assert (await health_of(port))[1]["result"]["clock"]["symbol"] == "GBPUSD"
-            await nothing(consumer.ws)
+            await eventually(
+                lambda: warnings(caplog)
+                == ["dropping a server-time sample for 'GBPUSD' from the spawner for EURUSD.a"],
+                timeout=SAFETY_TIMEOUT_S,
+            )
+            await consumer.subscribed(2, ticks_of("EURUSD.a"))
 
         assert warnings(caplog) == [
             "dropping a server-time sample for 'GBPUSD' from the spawner for EURUSD.a"

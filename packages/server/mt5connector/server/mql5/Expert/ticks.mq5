@@ -2877,14 +2877,12 @@ void MeasureFirstTick(const HistoryRequest *r, HistoryRun &run)
 }
 
 // Brings the terminal to the symbol's full picture before its first answer, each part once: the
-// store and ticks settled, every frame's floor and the quote floor; measured, it
+// store settled, every frame's floor, then the ticks settled and the quote floor; measured, it
 // measures again only the capped frames, whose oldest bars are trimmed as new ones form.
 void MeasureSymbol(const HistoryRequest *r, HistoryRun &run)
 {
     if (!g_storeSettled)
         AwaitStore(r, run);
-    if (run.Going() && !g_ticksSettled)
-        MeasureFirstTick(r, run);
     for (int s = 0; s < ArraySize(HUB_SERIES) && run.Going(); s++)
     {
         string name = "";
@@ -2893,6 +2891,8 @@ void MeasureSymbol(const HistoryRequest *r, HistoryRun &run)
         if (!FloorHeld(HUB_SERIES[s]) || FloorCapped(HUB_SERIES[s]))
             MeasureFrame(r, run, HUB_SERIES[s], period);
     }
+    if (run.Going() && !g_ticksSettled)
+        MeasureFirstTick(r, run);
     if (run.Going() && !g_measured)
         MeasureTicks(r, run);
 }
