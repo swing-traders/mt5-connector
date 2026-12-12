@@ -1,11 +1,10 @@
-"""Execution intents under publisher load, using the image's native order timing records."""
+"""Execution intents and venue verdicts under publisher load."""
 
 import asyncio
 import os
 import time
 import uuid
 from pathlib import Path
-from statistics import median
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
@@ -18,14 +17,7 @@ from test_spawner_live import scenario as scenario
 
 from functional.categories import Category
 from functional.evidence import save_logs
-from functional.execution_burst import (
-    ALLOWANCE_US,
-    Burst,
-    Phase,
-    judge,
-    timed,
-    wait_for_timing,
-)
+from functional.execution_burst import Burst, judge
 from functional.runtime import Runtime
 from functional.settings import Redactor, load
 from mt5connector.client.config import MT5Config
@@ -56,9 +48,7 @@ async def test_execution_burst_five_nodes_ten_symbols_three_rounds(spawner_termi
     await burst.connect()
     try:
         await with_chart_service(url, burst.run())
-        log = await asyncio.to_thread(wait_for_timing, burst)
-        assert judge(burst, log), log
-        assert burst.verdicts_matched(), log
+        assert judge(burst)
     finally:
         try:
             await burst.flatten()
@@ -73,21 +63,14 @@ async def test_execution_market_submit_while_another_node_adds_a_timeframe(spawn
     await burst.connect()
     try:
         await with_chart_service(url, burst.prepare())
-        await burst.unloaded(1, Phase.BEFORE)
         symbol = burst.symbols[0]
-        entry = burst.entry(1, Phase.BURST, 1, 0)
+        entry = burst.entry(1, 1, 0)
         await asyncio.gather(
             burst.nodes[0].session.subscribe(Subscription(Stream.BARS, symbol, Series.M15)),
             burst.entered(entry, burst.entry_intent(entry)),
         )
         await burst.flatten()
-        await burst.unloaded(1, Phase.AFTER)
-        log = await asyncio.to_thread(wait_for_timing, burst)
-        records = timed(burst.entries, log)
-        baseline = median(record.lower for record in records if record.entry.phase != Phase.BURST)
-        loaded = next(record for record in records if record.entry.phase == Phase.BURST)
-        assert loaded.upper is not None and loaded.upper - baseline <= ALLOWANCE_US, log
-        assert burst.verdicts_matched(), log
+        assert burst.verdicts_matched()
     finally:
         try:
             await burst.flatten()
@@ -137,7 +120,6 @@ async def test_execution_submit_is_served_during_a_publishers_cold_count(scenari
         for row in (await session.deferring(calls.Call.SYMBOLS_GET)).result
         if row.name == symbol
     )
-    since = time.time()
     reading = None
     try:
         await session.subscribe(Subscription(Stream.TICKS, symbol))
@@ -149,23 +131,9 @@ async def test_execution_submit_is_served_during_a_publishers_cold_count(scenari
                 SAFETY_TIMEOUT_S,
             ),
         )
-        assert not reading.done(), "the publisher's cold count has already finished"
         intent = {**refused_order(info, info.point), "comment": f"cold-{time.monotonic_ns():x}"}
         answered = await session.submit(**intent)
         assert len(answered.result) == 1 and answered.result[0].result["retcode"] > 0
-        log = await until(
-            lambda: control.logs(since),
-            lambda text: f"comment={intent['comment']}" in text and "E_READ=" in text,
-            SAFETY_TIMEOUT_S,
-            "the execution EA's native timing record",
-        )
-        native = [
-            line
-            for line in log.splitlines()
-            if f"comment={intent['comment']}" in line and "E_READ=" in line
-        ]
-        assert len(native) == 1, log
-        assert "position=0 " in native[0], native
     finally:
         if reading is not None:
             reading.cancel()

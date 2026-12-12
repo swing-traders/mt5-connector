@@ -10,9 +10,8 @@ was last in use, and when the spawner was last told to close each chart whose cl
 which outlives the chart's EA; the closes the re-sync owns; the UTC open of the last bar fanned out
 of each series; the latest commission schedule and trading sessions relayed for each symbol; the
 floors learned from ranges answers; the pending requests and clock gate; the reads cancelled, until
-their EA answers the cancel, sends their last part or leaves; with order timing on, the
-burst test's timing records of the orders in flight. The history re-sync record alone is persisted
-on the history volume.
+their EA answers the cancel, sends their last part or leaves. The history re-sync record alone
+is persisted on the history volume.
 Nothing is replayed to a consumer that reconnects."""
 
 import asyncio
@@ -133,19 +132,6 @@ class _PassRead:
 
 
 @dataclass
-class _OrderTiming:
-    """The burst test's hub records of one order, in microseconds of the hub's monotonic clock:
-    its consumer frame's receipt, the start of its write to the execution EA, and its answer's
-    receipt."""
-
-    hub_id: int
-    symbol: str
-    comment: str
-    received_us: int
-    written_us: int | None = None
-
-
-@dataclass
 class _Hold:
     """An EA-wide busy's hold: when its busy arrived, when it ends unless the EA is heard from
     first, and the future its ending or replacement completes, which wakes the keepalive to read
@@ -208,10 +194,6 @@ class Hub:
         self._first_ticks: dict[str, int] = {}
         self._repeated_hours = RepeatedHours()
         self._closing: set[asyncio.Task] = set()
-        # With order timing on, when the frame being handled was received, on the hub's monotonic
-        # clock.
-        self._frame_received_us = 0
-        self._order_timings: dict[int, _OrderTiming] = {}
         self._resync = Resync(
             clock,
             settings,
@@ -383,8 +365,6 @@ class Hub:
     # ── Frames ────────────────────────────────────────────────────────────────
 
     def _on_frame(self, ws, raw: str | bytes) -> None:
-        if self._settings.order_timing:
-            self._frame_received_us = _monotonic_us()
         if isinstance(raw, str):
             raise ValueError("a text frame")
         elif ws in self._eas:
@@ -814,13 +794,6 @@ class Hub:
             if row.wait is calls.Wait.HISTORY and not isinstance(ws, _PassRead):
                 pending.first_download = self._resync.join_first_download(symbol)
             pending.source = source
-            if row.wait is calls.Wait.COMMAND and self._settings.order_timing:
-                self._order_timings[pending.hub_id] = _OrderTiming(
-                    pending.hub_id,
-                    symbol,
-                    arguments.get("comment", ""),
-                    self._frame_received_us,
-                )
             count, body = calls.encode_arguments(row, broker_arguments(row, arguments, self._clock))
             self._to_ea(ea, binary.Request(pending.hub_id, row.call, count, body))
             hold = self._eas[ea].hold
@@ -912,8 +885,6 @@ class Hub:
                 answer, request_id=pending.client_id, part=pending.next_part
             )
             self._to_consumer(pending.consumer, passed)
-            if self._settings.order_timing:
-                self._order_ended(pending.hub_id, answered=True)
         elif answer.part != pending.next_part:
             raise ValueError(
                 f"part {answer.part} of the answer to request {answer.request_id}, "
@@ -953,8 +924,6 @@ class Hub:
                 pending.held = answer.part
                 pending.produced = answer.last
                 self._pass_part(pending, passed)
-            if answer.last and self._settings.order_timing:
-                self._order_ended(pending.hub_id, answered=True)
 
     def _crossed(self, pending: Pending, answer: binary.Answer) -> None:
         """Takes an EA's answer to a read it was told is cancelled, passing nothing on: a part
@@ -1183,27 +1152,6 @@ class Hub:
         self._error(
             pending.consumer, pending.client_id, pending.next_part, ErrorKind.TIMEOUT, message
         )
-        if self._settings.order_timing:
-            self._order_ended(pending.hub_id, answered=False)
-
-    def _order_ended(self, hub_id: int, *, answered: bool) -> None:
-        """Logs a timed order's records, with its answer's receipt when it was answered, and
-        forgets them."""
-        timing = self._order_timings.pop(hub_id, None)
-        if timing is not None:
-            if answered:
-                answered_us = self._frame_received_us
-            else:
-                answered_us = None
-            logger.info(
-                "order timing: hub_id=%d symbol=%s comment=%s H_RX=%d H_WRITE=%s H_ANSWER=%s",
-                timing.hub_id,
-                timing.symbol,
-                timing.comment,
-                timing.received_us,
-                timing.written_us,
-                answered_us,
-            )
 
     def _transaction_received(
         self, ws, ea: _Ea, frame: binary.TradeTransaction, serving: bool
@@ -1224,17 +1172,6 @@ class Hub:
             frame.result["request_id"],
             frame.request["symbol"],
         )
-
-    def _writing(self, ws, raw: bytes) -> None:
-        """Stamps the start of an order's write to the execution EA."""
-        _version, kind, _flags, hub_id, _count, _length = binary.HEADER.unpack_from(raw)
-        timing = self._order_timings.get(hub_id)
-        if (
-            kind == binary.FrameKind.REQUEST
-            and timing is not None
-            and self._served.get(_EXECUTION) is ws
-        ):
-            timing.written_us = _monotonic_us()
 
     def _measured(
         self, pending: Pending, answer: binary.Answer, measured: calls.MeasuredFloors
@@ -1378,8 +1315,6 @@ class Hub:
                 else:
                     raw = queued
                 if raw is not None:
-                    if self._settings.order_timing:
-                        self._writing(ws, raw)
                     await ws.send(raw)
                     if isinstance(queued, _Part):
                         self._written(queued)
@@ -1502,8 +1437,6 @@ class Hub:
                             ErrorKind.EA_GONE,
                             message,
                         )
-                    if self._settings.order_timing:
-                        self._order_ended(pending.hub_id, answered=False)
                 if ea.chart_role is ChartRole.SPAWNER:
                     self._spawner = None
                     self._chart_status = None
@@ -1527,10 +1460,6 @@ class Hub:
                             ea.symbol,
                         )
                         self._close_chart(ea.key, now)
-
-
-def _monotonic_us() -> int:
-    return round(time.monotonic() * 1_000_000)
 
 
 def serve_hub(hub: Hub, host: str, port: int):

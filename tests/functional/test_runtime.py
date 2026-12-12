@@ -274,7 +274,7 @@ def test_burst_log_is_saved_before_removal(monkeypatch, tmp_path, save_fails, st
         assert raised.value is stop_failure
         assert runtime.containers == []
         assert events == ["stop", "save", "stop", "rm"]
-        assert len(removed_images) == 2
+        assert len(removed_images) == 1
     elif save_fails:
         with pytest.raises(RuntimeError, match="mt5-burst-.*stopped container kept"):
             execution_burst.main()

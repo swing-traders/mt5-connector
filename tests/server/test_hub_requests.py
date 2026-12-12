@@ -1496,9 +1496,13 @@ async def test_a_session_ending_at_0_is_kept_whatever_its_start():
         consumer = await Consumer.connect(port)
 
         await eurusd.send(binary.Sessions("EURUSD", SESSIONS | {"quote": quote}))
-        await settle()
-        await consumer.ask(1, Call.TRADING_SESSIONS, symbol="EURUSD")
-        reply = await consumer.received()
+        async with asyncio.timeout(hub_doubles.SAFETY_TIMEOUT_S):
+            while True:
+                await consumer.ask(1, Call.TRADING_SESSIONS, symbol="EURUSD")
+                reply = await consumer.received()
+                if reply.error is None:
+                    break
+                assert error_of(reply) == deferred(ErrorKind.SYNCING)
 
         assert calls.read_hub_result(calls.CALLS[Call.TRADING_SESSIONS], reply)["quote"] == quote
         await consumer.close()
@@ -1532,15 +1536,15 @@ async def test_an_orders_expiry_reaches_the_ea_and_its_echo_the_node_each_on_its
     server.close()
 
 
-def order_timing_lines(caplog) -> list[str]:
+def transaction_source_lines(caplog) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
-        if record.getMessage().startswith(("order timing:", "transaction from:"))
+        if record.getMessage().startswith("transaction from:")
     ]
 
 
-async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
+async def test_with_order_logging_off_no_transaction_source_is_logged(caplog):
     caplog.set_level(logging.INFO, logger=ws_server.__name__)
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
@@ -1551,7 +1555,7 @@ async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
         await consumer.ask(1, Call.SUBMIT, **submit_intent(comment="one"))
         request = await execution.request()
         assert (await health_of(port))[1]["result"]["in_flight"] == 1
-        assert order_timing_lines(caplog) == []
+        assert transaction_source_lines(caplog) == []
         sent = [command_row(11, comment="one")]
         await execution.send(answer(request.request_id, Call.SUBMIT, sent))
         await consumer.received()
@@ -1568,61 +1572,47 @@ async def test_with_order_timing_off_no_order_is_timed_or_logged(caplog):
             lambda: hub_doubles.health(port)[1]["result"]["in_flight"] == 0,
             timeout=hub_doubles.SAFETY_TIMEOUT_S,
         )
-        assert order_timing_lines(caplog) == []
+        assert transaction_source_lines(caplog) == []
         await consumer.close()
         await execution.close()
         await spawner.close()
     server.close()
 
 
-async def test_with_order_timing_on_each_order_is_logged_and_dropped_as_it_ends(caplog):
+async def test_transaction_sources_identify_each_serving_execution_connection(caplog):
     caplog.set_level(logging.INFO, logger=ws_server.__name__)
     hub, server, port = await run_hub(order_timing=True)
     async with verified(port) as spawner:
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        connection_ports = [execution.ws.local_address[1]]
         consumer = await Consumer.connect(port)
-        sent = [command_row(11)]
+        await consumer.subscribed(10, Subscription(Stream.TRADE_TRANSACTIONS))
+        frame = binary.TradeTransaction(
+            zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+            zeroed(binary.TRADE_REQUEST, symbol="EURUSD"),
+            zeroed(binary.TRADE_RESULT, request_id=11),
+        )
 
-        await consumer.ask(1, Call.SUBMIT, **submit_intent(comment="one"))
-        await consumer.ask(2, Call.SUBMIT, **submit_intent(comment="two"))
-        first, second = await execution.request(), await execution.request()
-        assert (await health_of(port))[1]["result"]["in_flight"] == 2
-        assert order_timing_lines(caplog) == []
-        await execution.send(answer(first.request_id, Call.SUBMIT, sent))
-        await consumer.received()
-        await eventually(
-            lambda: hub_doubles.health(port)[1]["result"]["in_flight"] == 1,
-            timeout=hub_doubles.SAFETY_TIMEOUT_S,
-        )
-        lines_after_first = order_timing_lines(caplog)
-        await execution.send(answer(second.request_id, Call.SUBMIT, sent))
-        await consumer.received()
-
-        assert len(lines_after_first) == 1
-        assert f"hub_id={first.request_id} " in lines_after_first[0]
-        assert "comment=one " in lines_after_first[0]
-        await eventually(
-            lambda: hub_doubles.health(port)[1]["result"]["in_flight"] == 0,
-            timeout=hub_doubles.SAFETY_TIMEOUT_S,
-        )
-        lines = order_timing_lines(caplog)
-        assert len(lines) == 2
-        assert "comment=two " in lines[1]
-        assert "H_WRITE=None" not in lines[1] and "H_ANSWER=None" not in lines[1]
-        # Re-delivery cannot emit a second timing record for an ended command.
-        await execution.send(answer(first.request_id, Call.SUBMIT, sent))
-        await execution.send(answer(second.request_id, Call.SUBMIT, sent))
-        await eventually(
-            lambda: all(
-                f"dropping an answer to request {request_id} from the execution EA for GBPUSD: "
-                "none is pending" in caplog.messages
-                for request_id in (first.request_id, second.request_id)
-            ),
-            timeout=hub_doubles.SAFETY_TIMEOUT_S,
-        )
-        assert order_timing_lines(caplog) == lines
-        await consumer.close()
+        await execution.send(frame)
+        assert await consumer.received() == frame
         await execution.close()
+        await eventually(
+            lambda: not hub_doubles.health(port)[1]["result"]["execution"],
+            timeout=hub_doubles.SAFETY_TIMEOUT_S,
+        )
+        replacement = await FakeEa.connect(port, ChartRole.EXECUTION, "GBPUSD")
+        connection_ports.append(replacement.ws.local_address[1])
+        await replacement.send(frame)
+        assert await consumer.received() == frame
+
+        assert transaction_source_lines(caplog) == [
+            f"transaction from: role=execution symbol=GBPUSD connection={connection} "
+            f"serving=True type={int(TransactionType.REQUEST)} order=0 deal=0 result_order=0 "
+            "request_id=11 request_symbol=EURUSD"
+            for connection in connection_ports
+        ]
+        await consumer.close()
+        await replacement.close()
         await spawner.close()
     server.close()
 

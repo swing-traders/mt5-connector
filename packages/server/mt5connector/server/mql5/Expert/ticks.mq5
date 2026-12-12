@@ -19,9 +19,6 @@ input string ExecutionTemplate = "ticks_execution.tpl";
 // The whole time from a dead connection's last pong to the hub dropping it, while the hub's writes
 // to it drain: the hub's ping interval, ping timeout and close timeout together.
 input int HubPingTimeoutSec = 50;
-// The burst test's records of each order sent, printed after the drain that sent it; only the burst
-// test's image turns them on.
-input bool TimeOrders = false;
 
 // The most new ticks one read takes; the next read resumes where it stopped.
 #define TICK_BATCH 1000
@@ -120,29 +117,6 @@ public:
 
     OutcomeRing(const string named) : symbol(named), held(0), next(0) {}
 };
-
-// The burst test's EA records of one venue action, in GetMicrosecondCount's microseconds: when the
-// drain took its request, when its translation started, and when OrderSendAsync returned.
-struct OrderTiming
-{
-    ulong hubId;
-    int position;
-    ulong readAt;
-    ulong callAt;
-    ulong returnAt;
-    bool sent;
-    uint retcode;
-    uint requestId;
-    ulong magic;
-    string symbol;
-    string comment;
-};
-
-// The drain under way, counted from the EA's start, when it took the message being served, and the
-// orders it sent, printed once it ends.
-ulong g_pass = 0;
-ulong g_readAt = 0;
-OrderTiming g_orderTimings[];
 
 WebSocketClient<Hybi> *wss = NULL;
 bool g_helloSent = false;
@@ -1147,33 +1121,6 @@ void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &
 
 // ── The execution EA's calls: every symbol's order intents and outcomes ──────────────────────────
 
-void RecordOrderTiming(const ulong requestId, const MqlTradeRequest &request, const bool sent,
-                       const MqlTradeResult &result, const ulong callAt, const ulong returnAt)
-{
-    const int position = ArraySize(g_orderTimings);
-    ArrayResize(g_orderTimings, position + 1);
-    g_orderTimings[position].hubId = requestId;
-    g_orderTimings[position].position = position;
-    g_orderTimings[position].readAt = g_readAt;
-    g_orderTimings[position].callAt = callAt;
-    g_orderTimings[position].returnAt = returnAt;
-    g_orderTimings[position].sent = sent;
-    g_orderTimings[position].retcode = result.retcode;
-    g_orderTimings[position].requestId = result.request_id;
-    g_orderTimings[position].magic = request.magic;
-    g_orderTimings[position].symbol = request.symbol;
-    g_orderTimings[position].comment = request.comment;
-}
-
-// The burst test's clock, read only while it times orders.
-ulong OrderClock()
-{
-    ulong now = 0;
-    if (TimeOrders)
-        now = GetMicrosecondCount();
-    return now;
-}
-
 // Answers one venue action's row: the request sent or built, MT5's result, and the error a send
 // the terminal refused left.
 void AnswerRow(Answer &answer, const MqlTradeRequest &request, const MqlTradeResult &result,
@@ -1188,13 +1135,12 @@ void AnswerRow(Answer &answer, const MqlTradeRequest &request, const MqlTradeRes
 // Sends a request blind; the row it answers means sent, and the REQUEST transaction carrying its
 // request_id is the venue's verdict. A request the terminal refuses itself is answered with the
 // result and the error that say why.
-void SendRow(const ulong requestId, Answer &answer, MqlTradeRequest &request, const ulong callAt)
+void SendRow(Answer &answer, MqlTradeRequest &request)
 {
     MqlTradeResult result;
     ZeroMemory(result);
     ResetLastError();
     const bool sent = OrderSendAsync(request, result);
-    const ulong returnAt = OrderClock();
     int error = 0;
     if (!sent)
     {
@@ -1202,22 +1148,18 @@ void SendRow(const ulong requestId, Answer &answer, MqlTradeRequest &request, co
         PrintFormat("ticks: '%s' the terminal refused a trade request: retcode %u, error %d",
                     request.symbol, result.retcode, error);
     }
-    if (TimeOrders)
-        RecordOrderTiming(requestId, request, sent, result, callAt, returnAt);
     AnswerRow(answer, request, result, error);
 }
 
 // Answers a request the EA does not send because a translation found nothing, with the venue's own
 // retcode and words for that condition.
-void StateRow(const ulong requestId, Answer &answer, const MqlTradeRequest &request,
-              const uint retcode, const string comment, const ulong callAt)
+void StateRow(Answer &answer, const MqlTradeRequest &request,
+              const uint retcode, const string comment)
 {
     MqlTradeResult result;
     ZeroMemory(result);
     result.retcode = retcode;
     result.comment = comment;
-    if (TimeOrders)
-        RecordOrderTiming(requestId, request, false, result, callAt, OrderClock());
     AnswerRow(answer, request, result, 0);
 }
 
@@ -1272,8 +1214,7 @@ ENUM_ORDER_TYPE_FILLING DealFilling(const string symbol)
 
 // Sends a market deal of the side at its price with the symbol's filling, or states that the symbol
 // has no quote. Instant and request execution need the price; market execution ignores it.
-void SendDeal(const ulong requestId, Answer &answer, MqlTradeRequest &request,
-              const ENUM_COMMAND_SIDE side, const ulong callAt)
+void SendDeal(Answer &answer, MqlTradeRequest &request, const ENUM_COMMAND_SIDE side)
 {
     request.action = TRADE_ACTION_DEAL;
     if (side == COMMAND_SIDE_BUY)
@@ -1285,12 +1226,12 @@ void SendDeal(const ulong requestId, Answer &answer, MqlTradeRequest &request,
     {
         request.price = price;
         request.type_filling = DealFilling(request.symbol);
-        SendRow(requestId, answer, request, callAt);
+        SendRow(answer, request);
     }
     else
     {
-        StateRow(requestId, answer, request, TRADE_RETCODE_PRICE_OFF,
-                 "There are no quotes to process the request", callAt);
+        StateRow(answer, request, TRADE_RETCODE_PRICE_OFF,
+                 "There are no quotes to process the request");
     }
 }
 
@@ -1344,8 +1285,7 @@ ENUM_ORDER_TYPE PendingType(const ENUM_COMMAND_KIND kind, const ENUM_COMMAND_SID
     return type;
 }
 
-void ServeSubmit(const ulong requestId, RequestArguments &arguments, Answer &answer,
-                 const ulong callAt)
+void ServeSubmit(RequestArguments &arguments, Answer &answer)
 {
     MqlTradeRequest request;
     ZeroMemory(request);
@@ -1358,7 +1298,7 @@ void ServeSubmit(const ulong requestId, RequestArguments &arguments, Answer &ans
     if (kind == COMMAND_KIND_MARKET)
     {
         request.deviation = (ulong)arguments.Integer(HUB_ARG_SUBMIT_DEVIATION);
-        SendDeal(requestId, answer, request, side, callAt);
+        SendDeal(answer, request, side);
     }
     else
     {
@@ -1369,14 +1309,13 @@ void ServeSubmit(const ulong requestId, RequestArguments &arguments, Answer &ans
         LayOutPrices(request, kind, arguments.Double(HUB_ARG_SUBMIT_PRICE),
                      arguments.Double(HUB_ARG_SUBMIT_TRIGGER));
         LayOutExpiry(request, arguments.Integer(HUB_ARG_SUBMIT_EXPIRY));
-        SendRow(requestId, answer, request, callAt);
+        SendRow(answer, request);
     }
 }
 
 // A close: a deal of the side against the position's ticket. A position the terminal no longer
 // holds is stated closed: a deal naming no position would open a new one.
-void ServeClose(const ulong requestId, RequestArguments &arguments, Answer &answer,
-                const ulong callAt)
+void ServeClose(RequestArguments &arguments, Answer &answer)
 {
     MqlTradeRequest request;
     ZeroMemory(request);
@@ -1389,16 +1328,15 @@ void ServeClose(const ulong requestId, RequestArguments &arguments, Answer &answ
     request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_CLOSE_POSITION));
     const ENUM_COMMAND_SIDE side = (ENUM_COMMAND_SIDE)arguments.Integer(HUB_ARG_CLOSE_SIDE);
     if (request.position == 0)
-        StateRow(requestId, answer, request, TRADE_RETCODE_POSITION_CLOSED,
-                 "Position with the specified POSITION_IDENTIFIER has already been closed", callAt);
+        StateRow(answer, request, TRADE_RETCODE_POSITION_CLOSED,
+                 "Position with the specified POSITION_IDENTIFIER has already been closed");
     else
-        SendDeal(requestId, answer, request, side, callAt);
+        SendDeal(answer, request, side);
 }
 
 // A bracket: both levels of the position's stop loss and take profit, 0 clearing one. The exit's
 // slot and generation name it to the client alone: the venue holds one level per slot.
-void ServeBracket(const ulong requestId, RequestArguments &arguments, Answer &answer,
-                  const ulong callAt)
+void ServeBracket(RequestArguments &arguments, Answer &answer)
 {
     MqlTradeRequest request;
     ZeroMemory(request);
@@ -1409,14 +1347,13 @@ void ServeBracket(const ulong requestId, RequestArguments &arguments, Answer &an
     request.tp = arguments.Double(HUB_ARG_BRACKET_TP);
     request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_BRACKET_POSITION));
     if (request.position == 0)
-        StateRow(requestId, answer, request, TRADE_RETCODE_POSITION_CLOSED,
-                 "Position with the specified POSITION_IDENTIFIER has already been closed", callAt);
+        StateRow(answer, request, TRADE_RETCODE_POSITION_CLOSED,
+                 "Position with the specified POSITION_IDENTIFIER has already been closed");
     else
-        SendRow(requestId, answer, request, callAt);
+        SendRow(answer, request);
 }
 
-void ServeModify(const ulong requestId, RequestArguments &arguments, Answer &answer,
-                 const ulong callAt)
+void ServeModify(RequestArguments &arguments, Answer &answer)
 {
     MqlTradeRequest request;
     ZeroMemory(request);
@@ -1427,12 +1364,11 @@ void ServeModify(const ulong requestId, RequestArguments &arguments, Answer &ans
     LayOutPrices(request, (ENUM_COMMAND_KIND)arguments.Integer(HUB_ARG_MODIFY_KIND),
                  arguments.Double(HUB_ARG_MODIFY_PRICE), arguments.Double(HUB_ARG_MODIFY_TRIGGER));
     LayOutExpiry(request, arguments.Integer(HUB_ARG_MODIFY_EXPIRY));
-    SendRow(requestId, answer, request, callAt);
+    SendRow(answer, request);
 }
 
 // A cancel: one remove per ticket, in the order named, each its own row.
-void ServeCancel(const ulong requestId, RequestArguments &arguments, Answer &answer,
-                 const ulong callAt)
+void ServeCancel(RequestArguments &arguments, Answer &answer)
 {
     for (int i = 0; i < ArraySize(arguments.tickets); i++)
     {
@@ -1442,62 +1378,35 @@ void ServeCancel(const ulong requestId, RequestArguments &arguments, Answer &ans
         request.symbol = arguments.String(HUB_ARG_CANCEL_SYMBOL);
         request.magic = (ulong)arguments.Integer(HUB_ARG_CANCEL_MAGIC);
         request.order = arguments.tickets[i];
-        ulong startedAt = callAt;
-        if (i > 0)
-            startedAt = OrderClock();
-        SendRow(requestId, answer, request, startedAt);
+        SendRow(answer, request);
     }
 }
 
 // Translates an order intent into the venue's requests from the terminal's own memory and sends
 // each blind; no call here waits, so none announces a busy. The symbol and magic go into every
 // request, which keys its outcome.
-void ServeExecution(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &arguments,
-                    Answer &answer)
+void ServeExecution(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &answer)
 {
-    const ulong callAt = OrderClock();
     switch (call)
     {
     case HUB_CALL_SUBMIT:
-        ServeSubmit(requestId, arguments, answer, callAt);
+        ServeSubmit(arguments, answer);
         break;
     case HUB_CALL_CLOSE:
-        ServeClose(requestId, arguments, answer, callAt);
+        ServeClose(arguments, answer);
         break;
     case HUB_CALL_BRACKET:
-        ServeBracket(requestId, arguments, answer, callAt);
+        ServeBracket(arguments, answer);
         break;
     case HUB_CALL_MODIFY:
-        ServeModify(requestId, arguments, answer, callAt);
+        ServeModify(arguments, answer);
         break;
     case HUB_CALL_CANCEL:
-        ServeCancel(requestId, arguments, answer, callAt);
+        ServeCancel(arguments, answer);
         break;
     default:
         answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
         break;
-    }
-}
-
-// Prints the order records of the drain that started at `started` and forgets them.
-void PrintOrderTimings(const ulong started)
-{
-    const int orders = ArraySize(g_orderTimings);
-    if (orders > 0)
-    {
-        PrintFormat("ticks: drain timing: pass=%I64u orders=%d E_START=%I64u E_END=%I64u", g_pass,
-                    orders, started, GetMicrosecondCount());
-        for (int i = 0; i < orders; i++)
-            PrintFormat("ticks: order timing: hub_id=%I64u pass=%I64u position=%d E_READ=%I64u "
-                        "E_CALL=%I64u E_RETURN=%I64u sent=%s retcode=%u request_id=%u "
-                        "symbol=%s magic=%I64u comment=%s",
-                        g_orderTimings[i].hubId, g_pass, g_orderTimings[i].position,
-                        g_orderTimings[i].readAt, g_orderTimings[i].callAt,
-                        g_orderTimings[i].returnAt, g_orderTimings[i].sent ? "true" : "false",
-                        g_orderTimings[i].retcode, g_orderTimings[i].requestId,
-                        g_orderTimings[i].symbol, g_orderTimings[i].magic,
-                        g_orderTimings[i].comment);
-        ArrayResize(g_orderTimings, 0);
     }
 }
 
@@ -1600,7 +1509,7 @@ void Serve(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &ar
         ServeDeals(requestId, call, arguments, r.answer);
         break;
     case ROLE_EXECUTION:
-        ServeExecution(requestId, call, arguments, r.answer);
+        ServeExecution(call, arguments, r.answer);
         break;
     }
     Prepared(r, GetLastError());
@@ -5133,27 +5042,17 @@ void OnHubFrame(const uchar &data[])
 // Read what the hub sent
 void ReadHub()
 {
-    ulong started = 0;
-    if (TimeOrders)
-    {
-        g_pass++;
-        started = GetMicrosecondCount();
-    }
     // The library answers a ping and acknowledges a close only while it reads, and it reads nothing
     // while a message it holds is unread.
     IWebSocketMessage *msg = wss.readMessage(false);
     while (msg != NULL)
     {
-        if (TimeOrders)
-            g_readAt = GetMicrosecondCount();
         uchar data[];
         msg.getData(data);
         delete msg;
         OnHubFrame(data);
         msg = wss.readMessage(false);
     }
-    if (TimeOrders)
-        PrintOrderTimings(started);
 }
 
 // Publish the symbol's ticks since its cursor, a batch per frame

@@ -436,6 +436,8 @@ The image tier runs against a built image when `MT5_IMAGE_TEST` names it, as the
 
 The live hub tier, `tests/live/`, runs against two running images' hubs on one account when `MT5_LIVE_HUB_SYMBOL` names a symbol that account trades, weekends included; the server README's [live hub tier](packages/server/mt5connector/server/README.md#the-live-hub-tier) playbook starts both and runs it. Every case leaves the account flat:
 
+- the execution burst: 150 minimum-volume entries from five nodes on ten symbols over three rounds, every entry placed and answered without refusal, and the account flat after each round;
+- orders answered with queued publisher reads, a cold count or another node adding a timeframe; live cases check outcomes, and offline hub cases hold publisher work to prove ordering;
 - every read the spawner and a publisher serve, and a deal read by its ticket;
 - the symbol's ticks and M1 bars;
 - a pending order whose expiration has passed, which the venue refuses, and a command for a symbol no publisher serves;

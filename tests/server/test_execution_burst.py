@@ -4,7 +4,9 @@ and fake EAs."""
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from ea_wire import FakeEa, answer, arguments_of, command_row, zeroed
 from hub_doubles import run_hub, verified
 from mirror_samples import BROKER_EPOCH
@@ -186,3 +188,107 @@ async def test_the_burst_trades_the_first_ten_symbols_tradeable_now_whatever_the
         "SEKUSD",
     ]
     assert burst.volume == dict.fromkeys(burst.symbols, VOLUME)
+
+
+@pytest.mark.parametrize(
+    ("complete", "delivered", "repeated", "extra", "passes"),
+    [
+        (True, True, False, False, True),
+        (True, True, True, False, True),
+        (True, False, False, False, False),
+        (True, True, False, True, False),
+        (False, True, False, False, False),
+    ],
+    ids=["complete", "repeated", "missing-verdict", "unclaimed-verdict", "missing-entry"],
+)
+def test_burst_judges_entry_records_and_received_verdict_frames(
+    complete, delivered, repeated, extra, passes, capsys
+):
+    burst = Burst(SimpleNamespace(redact=str), None, None, {}, nodes=5, symbols=10, rounds=3)
+    burst.symbols = [f"SYMBOL{index}" for index in range(10)]
+    records = [
+        execution_burst.Entry(
+            round_,
+            node,
+            symbol,
+            f"{round_}-{node}-{index}",
+            request_id=(round_ - 1) * 50 + node * 10 + index + 1,
+        )
+        for round_ in range(1, 4)
+        for node in range(5)
+        for index, symbol in enumerate(burst.symbols)
+    ]
+    burst.entries = records if complete else records[:-1]
+    frames = burst.entries if delivered else burst.entries[:-1]
+    for record in frames:
+        frame = execution_burst.binary.TradeTransaction(
+            zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+            zeroed(binary.TRADE_REQUEST, magic=MAGIC + record.node, symbol=record.symbol),
+            zeroed(
+                binary.TRADE_RESULT,
+                request_id=record.request_id,
+                retcode=mirror.TRADE_RETCODE_DONE,
+            ),
+        )
+        burst.nodes[record.node].take(frame)
+        if repeated:
+            burst.nodes[record.node].take(frame)
+    if extra:
+        burst.nodes[0].take(
+            execution_burst.binary.TradeTransaction(
+                zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+                zeroed(binary.TRADE_REQUEST, magic=MAGIC, symbol=burst.symbols[0]),
+                zeroed(binary.TRADE_RESULT, request_id=999, retcode=mirror.TRADE_RETCODE_DONE),
+            )
+        )
+
+    assert execution_burst.judge(burst) is passes
+    if repeated:
+        assert "2 verdicts" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("sent", "verdict", "refusal"),
+    [
+        (mirror.TRADE_RETCODE_PLACED, mirror.TRADE_RETCODE_DONE, None),
+        (mirror.TRADE_RETCODE_TOO_MANY_REQUESTS, mirror.TRADE_RETCODE_DONE, "refused 10024"),
+        (
+            mirror.TRADE_RETCODE_INVALID_EXPIRATION,
+            mirror.TRADE_RETCODE_DONE,
+            "refused by the terminal",
+        ),
+        (mirror.TRADE_RETCODE_PLACED, mirror.TRADE_RETCODE_TOO_MANY_REQUESTS, "refused 10024"),
+        (mirror.TRADE_RETCODE_PLACED, mirror.TRADE_RETCODE_INVALID_EXPIRATION, "not done"),
+    ],
+    ids=["placed-and-done", "send-10024", "send-refused", "venue-10024", "venue-refused"],
+)
+async def test_an_entry_requires_placed_and_done_and_refuses_10024(sent, verdict, refusal):
+    burst = Burst(SimpleNamespace(redact=str), None, None, {}, nodes=1, symbols=1, rounds=1)
+    burst.symbols = ["EURUSD"]
+    burst.volume = {"EURUSD": VOLUME}
+    burst.nodes[0].session = SimpleNamespace(
+        request=AsyncMock(
+            return_value=SimpleNamespace(
+                result=(
+                    SimpleNamespace(
+                        request={}, result={"retcode": sent, "request_id": 77}, error=0
+                    ),
+                )
+            )
+        )
+    )
+    burst.nodes[0].take(
+        execution_burst.binary.TradeTransaction(
+            zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
+            zeroed(binary.TRADE_REQUEST, magic=MAGIC, symbol="EURUSD"),
+            zeroed(binary.TRADE_RESULT, request_id=77, retcode=verdict),
+        )
+    )
+    entry = burst.entry(1, 0, 0)
+
+    if refusal is None:
+        await burst.entered(entry, burst.entry_intent(entry))
+        assert execution_burst.judge(burst)
+    else:
+        with pytest.raises(execution_burst.BurstFailure, match=refusal):
+            await burst.entered(entry, burst.entry_intent(entry))

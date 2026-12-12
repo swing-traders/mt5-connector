@@ -67,7 +67,7 @@ class HubSettings:
     resync_hour: int
     resync_reopen_seconds: float
     history_store: Path
-    # The burst test's timing records of each order, logged as it ends.
+    # Which EA connection sent each trade transaction.
     order_timing: bool
 
     def __post_init__(self) -> None:

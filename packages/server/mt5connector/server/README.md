@@ -341,7 +341,7 @@ The entrypoint reads `MT5_MAX_BARS` and the hub the rest from the environment on
 | `MT5_HUB_CONSUMER_QUEUE_BOUND` | the most frames queued for a consumer; one more closes it | `10000` |
 | `MT5_HUB_EA_QUEUE_BOUND` | the most frames queued for an EA; a request past it is answered `overflow`, any other frame closes it | `10000` |
 | `MT5_HUB_PENDING_BOUND` | the most requests of one consumer pending at once; one more is answered `overflow` | `1000` |
-| `MT5_HUB_ORDER_TIMING` | `1` logs the burst test's timing records of each order as it ends, and which EA connection sent each trade transaction; `0` keeps none | `0` |
+| `MT5_HUB_ORDER_TIMING` | `1` logs which EA connection sent each trade transaction; `0` keeps none | `0` |
 
 The credentials reach the processes as environment variables at start; the image never carries them.
 
@@ -819,7 +819,9 @@ Publisher preparation honours the hub's advertised deferrals without an overall 
 
 If restart preparation fails, the case prints the complete existing container log and terminal-probe observations, preserving earlier chart work. Those logs contain opens, failures and hellos; they do not record every outgoing open frame, spawner receipt or `PrepareOpen` decision.
 
-`tests/live/test_ea_scheduling.py` covers the role budgets. The venue-verdict cases require the demo half and compare no reads versus fifty reads ahead, with and without another cold publisher. The tick-burst case uses a disabled-trading custom symbol on the owned terminal; it places no order.
+`tests/live/test_ea_scheduling.py` checks successful publisher reads, order answers and venue verdicts with zero or fifty quote reads queued, with and without a second cold publisher. The cold-sibling quote read also completes. `tests/live/test_execution_live.py` checks order outcomes alongside a cold count or another node adding a timeframe. These live cases assert outcomes only. The held cold-count and timeframe ordering is proven in `tests/server/test_hub_orders.py`. The tick-burst case uses a disabled-trading custom symbol on the owned terminal; it places no order.
+
+The execution burst places 150 minimum-volume market entries from five nodes on ten symbols over three rounds. It requires every entry placed and answered without refusal, and the account flat after each round. The command-line burst driver uses the same outcome judge. Neither collects per-order timing records. The separation of execution from publisher work is enforced by design and review.
 
 `tests/live/test_history_busy.py` reads history only on `ACX.MAD` and `ARM.NAS.a`, each case separately on a fresh throwaway history volume. It refuses any other symbol at setup, as well as one that is not fully tradable, is charted, or has existing tick or bar files, and records the real hub-relayed busy frames at the consumer. The paused-call case reads `ARM.NAS.a` and stops only the owned container's `terminal64.exe` after a per-call busy and keeps it stopped until the paused read expires and the hub closes the history EA for its overdue pong, then resumes it, and requires the next read to answer. These cases place no order. The queue, series-call and polling-wait bounds of a cold `ranges` are checked by `tests/live/test_spawner_history.py` on the shared spawner terminal's one cold `ACX.MAD` read, which also carries its first tick, slow-pass report and re-sync teardown.
 
