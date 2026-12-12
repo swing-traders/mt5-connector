@@ -37,6 +37,17 @@ The gap category records its verified native custom-symbol import as its local h
 
 Spawner cases share one owned demo terminal and its native chart probe. They open publisher charts on fully tradable symbols from the broker's listing. The concurrency history cases read only the fixed short-archive stock CFDs declared in `tests/live/certification.py`; chart load downloads no other symbol's archive. The restart case keeps the container and terminal data, and the paused case stops the terminal process until its read ends and its EA disconnects.
 
+The execution burst sends 150 minimum-volume market entries from five nodes on ten symbols over three rounds. It requires every entry placed and answered without refusal, and a flat account after each round. The separate `python -m functional.execution_burst --nodes 5 --symbols 10 --rounds 3 --env-file "$private_settings"` driver uses the same outcome judge. Neither case collects per-order timings or makes a latency verdict.
+
+The live queued-read cases assert outcomes:
+
+- The account-queue case completes twenty account reads across ten sessions, sees a first answer part on every session, keeps issuing publisher quote reads while the account work runs, and checks for no overdue pong.
+- The venue-verdict case queues zero or fifty quote reads on the traded symbol, checks one synchronous order-result row and its REQUEST verdict for positive MT5 retcodes, and completes every queued quote read. Its cold-sibling variants also subscribe to a second symbol and complete that symbol's quote read. They assert no completion order between these operations.
+- The cold-count execution case observes a publisher busy with a cold count and requires one synchronous order-result row with a positive MT5 retcode. Its publisher quote probe is cancelled during cleanup.
+- The added-timeframe case concurrently subscribes one node to M15 bars and submits another node's market entry, requires the entry placed and DONE, checks its verdict reached that node, and flattens the account.
+
+The held-publisher ordering is proven by `tests/server/test_hub_orders.py`: `test_an_order_passes_its_symbols_publisher_blocked_in_a_cold_count` and `test_a_nodes_order_is_not_delayed_by_another_node_adding_a_timeframe_on_its_symbol`. Repeated REQUEST verdicts are reported without failing the burst. Execution isolation remains a design and review requirement.
+
 Broker disruption disconnects a separate egress network. The harness's published hub port stays on a control network without a default route, so health reads and refused commands remain observable during the outage. Execution cases use the execution EA opened at terminal startup; held-position setup checks synchronous submission before waiting for a venue verdict.
 
 The polling case creates a custom symbol without importing ticks or bars and checks that its native store first dates are zero. That holds the history EA in its store poll until the test observes the pacing busy, bounded by its 16-second EA allowance plus the hub's request margin, then cancels the read. The ordinary cold-symbol first-tick comparison remains separate.

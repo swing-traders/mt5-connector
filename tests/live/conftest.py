@@ -140,7 +140,6 @@ def shared_spawner_terminal(directory):
                 f"/home/mt5/.wine/drive_c/certprobe/{script}.ex5",
                 f"/opt/mt5-baked/terminal/MQL5/Scripts/{script}.ex5",
             )
-        runtime.command("podman", "exec", "--user", "root", name, "sh", "/opt/mt5/order-timing.sh")
         runtime.stop(name)
         runtime.start(name)
         runtime.authorized(name, values["MT5_SERVER"])

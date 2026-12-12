@@ -76,7 +76,6 @@ HistoryTemplate=ticks_history.tpl
 AccountTemplate=ticks_account.tpl
 ExecutionTemplate=ticks_execution.tpl
 HubPingTimeoutSec=50
-TimeOrders=false
 </inputs>
 </expert>
 

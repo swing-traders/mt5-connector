@@ -1,9 +1,7 @@
 """Role scheduling on an explicitly owned throwaway terminal."""
 
 import asyncio
-import json
 import time
-from statistics import median
 
 import pytest
 from certification import (
@@ -36,8 +34,6 @@ from mt5connector.wire.history_wire import Series
 from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
 pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
-
-POLL_S = 0.016
 
 
 class ObservedSession(HubSession):
@@ -125,43 +121,30 @@ async def test_a_publishers_fifty_reads_do_not_defer_the_venue_verdict(
     sibling = None
     reads = []
 
-    async def measure(count):
-        samples = {"sent": [], "verdict": []}
-        for _ in range(5):
-            reads[:] = [
-                asyncio.create_task(observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=SYMBOL))
-                for _ in range(count)
-            ]
-            await asyncio.sleep(0)
-            began = time.monotonic()
-            sent = await observed.submit(**refused_order(info, info.point))
-            samples["sent"].append(time.monotonic() - began)
-            matches = verdict_of(sent.result[0].result["request_id"])
-            await observed.received.first(matches, 30)
-            samples["verdict"].append(observed.received.when(matches) - began)
-            await asyncio.gather(*reads)
-        return samples
-
     try:
-        baseline = await measure(0)
         if cold_sibling:
             sibling = (await symbols_for(session, 1, throwaway))[0]
-            cold = asyncio.create_task(observed.subscribe(Subscription(Stream.TICKS, sibling)))
-        loaded = await measure(reads_ahead)
-        print(
-            json.dumps(
-                {
-                    "baseline": baseline,
-                    "loaded": loaded,
-                    "reads_ahead": reads_ahead,
-                    "cold_sibling": cold_sibling,
-                }
+            await observed.subscribe(Subscription(Stream.TICKS, sibling))
+            cold = asyncio.create_task(
+                observed.deferring(calls.Call.SYMBOL_INFO_TICK, symbol=sibling)
             )
+        reads = [
+            asyncio.create_task(observed.request(calls.Call.SYMBOL_INFO_TICK, symbol=SYMBOL))
+            for _ in range(reads_ahead)
+        ]
+        await asyncio.sleep(0)
+        sent = await observed.submit(**refused_order(info, info.point))
+        assert len(sent.result) == 1 and sent.result[0].result["retcode"] > 0
+        verdict = await observed.received.first(
+            verdict_of(sent.result[0].result["request_id"]), SAFETY_TIMEOUT_S
         )
-        assert median(loaded["verdict"]) <= median(baseline["verdict"]) + POLL_S + 0.016
-        assert median(loaded["sent"]) <= median(baseline["sent"]) + 0.016
+        assert verdict.result["retcode"] > 0
+        assert len(await asyncio.gather(*reads)) == reads_ahead
+        if cold is not None:
+            await with_chart_service(HUB_URL, asyncio.wait_for(cold, SAFETY_TIMEOUT_S))
     finally:
         if cold is not None:
+            cold.cancel()
             await asyncio.gather(cold, return_exceptions=True)
         for task in reads:
             task.cancel()

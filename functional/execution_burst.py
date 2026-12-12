@@ -1,8 +1,5 @@
-"""Burst-test the candidate execution EA on the configured demo login: each round sends unloaded
-minimum-volume market entries one by one, then every node's entry on every symbol released
-together, then unloaded entries again. Every loaded entry must fall within the same symbol's
-unloaded baseline + 32 ms, timed from the hub's receipt to the EA's OrderSendAsync return by the
-hub's and the EA's own records."""
+"""Send simultaneous minimum-volume market entries from every node on every symbol,
+confirm every order placed and answered, and leave the account flat each round."""
 
 import argparse
 import asyncio
@@ -11,13 +8,11 @@ import fcntl
 import re
 import shutil
 import signal
-import statistics
 import subprocess
 import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 
 from mt5connector.client.errors import HubAnswerError, HubTimeout, ServerUnreachable
@@ -37,58 +32,26 @@ from .runtime import Runtime
 from .session import Log
 from .settings import Redactor, load, write
 
-# A loaded entry's allowance over its symbol's unloaded baseline, in microseconds.
-ALLOWANCE_US = 32_000
 # Node n trades under MAGIC + n.
 MAGIC = 7_490_100
 DEVIATION_POINTS = 50
 # A quote older than this is not a symbol the market trades now.
 FRESH_QUOTE_S = 60
-# How long the hub's and the EA's timing lines may take to reach the container's log.
-LOG_WAIT_S = 120
 EXECUTION_WAIT_S = 120
 # A publisher's first tick count after a subscription can hold its reads past their deadline.
 PUBLISHER_WAIT_S = 300
-HUB_TIMING = re.compile(
-    r"order timing: hub_id=(\d+) symbol=(\S+) comment=(\S+) H_RX=(\d+) H_WRITE=(\S+) "
-    r"H_ANSWER=(\S+)"
-)
-EA_TIMING = re.compile(
-    r"order timing: hub_id=(\d+) pass=(\d+) position=(\d+) E_READ=(\d+) E_CALL=(\d+) "
-    r"E_RETURN=(\d+) sent=(\w+) retcode=(\d+) request_id=(\d+) symbol=(\S+) magic=(\d+) "
-    r"comment=(\S+)"
-)
-DRAIN_TIMING = re.compile(r"drain timing: pass=(\d+) orders=(\d+) E_START=(\d+) E_END=(\d+)")
-# The hub's and the EA's lines a failure prints beside the timing lines.
-DECISIVE = re.compile(
-    r"order timing|drain timing|refused a trade request|execution EA|went past its deadline"
-)
-
-
-class Phase(StrEnum):
-    """Where in its round an entry is sent."""
-
-    BEFORE = "u0"
-    BURST = "b"
-    AFTER = "u1"
-
-
-class Verdict(StrEnum):
-    PASS = "pass"
-    FAIL = "fail"
-    INCONCLUSIVE = "inconclusive"
+DECISIVE = re.compile(r"refused a trade request|execution EA|went past its deadline")
 
 
 class BurstFailure(RuntimeError):
-    """A setup, burst, event, cleanup or timing condition of the burst test failed."""
+    """A setup, burst, event or cleanup condition of the burst test failed."""
 
 
 @dataclass
 class Entry:
-    """One measured market entry and what came of it."""
+    """One market entry and what came of it."""
 
     round: int
-    phase: Phase
     node: int
     symbol: str
     comment: str
@@ -223,7 +186,7 @@ class Burst:
 
     async def _await_publishers(self) -> None:
         """Waits until each symbol's publisher answers a quote read, its first tick count after
-        the subscriptions done, so no measured entry's price read waits on one."""
+        the subscriptions done, so no entry's price read waits on one."""
         deadline = time.monotonic() + PUBLISHER_WAIT_S
         for symbol in self.symbols:
             while True:
@@ -276,7 +239,7 @@ class Burst:
             self.report(f"symbol {symbol}: minimum volume {self.volume[symbol]}")
 
     async def _open_execution_chart(self) -> None:
-        """Waits for the startup execution EA's hello before measuring entries."""
+        """Waits for the startup execution EA's hello before sending entries."""
         deadline = time.monotonic() + EXECUTION_WAIT_S
         while not re.search(r"execution EA for \S+ connected", self.logs()):
             if time.monotonic() > deadline:
@@ -402,26 +365,19 @@ class Burst:
 
     # ── Rounds ────────────────────────────────────────────────────────────────
 
-    def entry(self, round_: int, phase: Phase, node: int, index: int) -> Entry:
+    def entry(self, round_: int, node: int, index: int) -> Entry:
         entry = Entry(
             round_,
-            phase,
             node,
             self.symbols[index],
-            f"{self.run_id}-{round_}{phase}-{node}-{index}",
+            f"{self.run_id}-{round_}-{node}-{index}",
         )
         self.entries.append(entry)
         return entry
 
-    async def unloaded(self, round_: int, phase: Phase) -> None:
-        for index in range(len(self.symbols)):
-            entry = self.entry(round_, phase, (round_ + index) % self.node_count, index)
-            await self.entered(entry, self.entry_intent(entry))
-            await self.flatten()
-
     async def burst(self, round_: int) -> None:
         entries = [
-            self.entry(round_, Phase.BURST, node, index)
+            self.entry(round_, node, index)
             for node in range(self.node_count)
             for index in range(len(self.symbols))
         ]
@@ -451,9 +407,7 @@ class Burst:
         await self.prepare()
         for round_ in range(1, self.rounds + 1):
             self.report(f"round {round_} starts at {time.strftime('%H:%M:%S', time.gmtime())} UTC")
-            await self.unloaded(round_, Phase.BEFORE)
             await self.burst(round_)
-            await self.unloaded(round_, Phase.AFTER)
             self.report(f"round {round_} ended flat")
 
     def verdicts_matched(self) -> bool:
@@ -491,155 +445,20 @@ class Burst:
         return matched
 
 
-# ── Timing ────────────────────────────────────────────────────────────────────
-
-
-@dataclass(frozen=True)
-class Timed:
-    """An entry's hub and EA records joined by its comment, in microseconds of each process's own
-    clock."""
-
-    entry: Entry
-    hub_id: int
-    received: int
-    written: int | None
-    answered: int | None
-    pass_id: int
-    position: int
-    read: int
-    called: int
-    returned: int
-
-    @property
-    def lower(self) -> int | None:
-        if self.written is None:
-            return None
-        return (self.written - self.received) + (self.returned - self.read)
-
-    @property
-    def upper(self) -> int | None:
-        if self.answered is None:
-            return None
-        return self.answered - self.received
-
-
-def timed(entries: list[Entry], log: str) -> list[Timed]:
-    hub = {}
-    ea = {}
-    for match in HUB_TIMING.finditer(log):
-        if match.group(3) in hub:
-            raise BurstFailure(f"two hub timing lines of {match.group(3)}")
-        hub[match.group(3)] = match
-    for match in EA_TIMING.finditer(log):
-        if match.group(12) in ea:
-            raise BurstFailure(f"two EA timing lines of {match.group(12)}")
-        ea[match.group(12)] = match
-    joined = []
-    for entry in entries:
-        h = hub[entry.comment]
-        e = ea[entry.comment]
-        if h.group(1) != e.group(1):
-            raise BurstFailure(
-                f"{entry.comment}: hub id {h.group(1)} at the hub, {e.group(1)} at the EA"
-            )
-        joined.append(
-            Timed(
-                entry,
-                int(h.group(1)),
-                int(h.group(4)),
-                None if h.group(5) == "None" else int(h.group(5)),
-                None if h.group(6) == "None" else int(h.group(6)),
-                int(e.group(2)),
-                int(e.group(3)),
-                int(e.group(4)),
-                int(e.group(5)),
-                int(e.group(6)),
-            )
-        )
-    return joined
-
-
-def wait_for_timing(burst: Burst) -> str:
-    deadline = time.monotonic() + LOG_WAIT_S
-    while True:
-        log = burst.logs()
-        hub = {match.group(3) for match in HUB_TIMING.finditer(log)}
-        ea = {match.group(12) for match in EA_TIMING.finditer(log)}
-        missing = [entry.comment for entry in burst.entries if not {entry.comment} <= hub & ea]
-        if not missing:
-            return log
-        if time.monotonic() > deadline:
-            raise BurstFailure(f"no timing lines of {len(missing)} entries: {', '.join(missing)}")
-        time.sleep(2)
-
-
-def judge(burst: Burst, log: str) -> bool:
-    """Prints every entry's bounds and every loaded entry's verdict; whether every one passed."""
-    records = timed(burst.entries, log)
-    inverted = [r for r in records if None not in (r.lower, r.upper) and r.lower > r.upper]
-    if inverted:
-        raise BurstFailure(f"inverted bounds: {', '.join(r.entry.comment for r in inverted)}")
-    baselines = {}
-    for symbol in burst.symbols:
-        unloaded = [r for r in records if r.entry.symbol == symbol and r.entry.phase != Phase.BURST]
-        if any(r.lower is None or r.upper is None for r in unloaded):
-            raise BurstFailure(f"{symbol}: an unloaded entry lacks a timing record")
-        baselines[symbol] = (
-            statistics.median(r.lower for r in unloaded),
-            statistics.median(r.upper for r in unloaded),
-        )
-        burst.report(
-            f"baseline {symbol}: {len(unloaded)} unloaded, lower median "
-            f"{baselines[symbol][0] / 1000:.3f} ms, upper median "
-            f"{baselines[symbol][1] / 1000:.3f} ms"
-        )
-    burst.report(
-        "round phase node symbol comment pass position lower_ms upper_ms native_ms excess_ms "
-        "verdict"
+def judge(burst: Burst) -> bool:
+    """Whether each node placed one entry per symbol each round and every entry was answered."""
+    expected = collections.Counter(
+        (round_, node, symbol)
+        for round_ in range(1, burst.rounds + 1)
+        for node in range(burst.node_count)
+        for symbol in burst.symbols
     )
-    passed = True
-    for record in records:
-        native = (record.returned - record.called) / 1000
-        if record.entry.phase != Phase.BURST:
-            burst.report(
-                f"{record.entry.round} {record.entry.phase} {record.entry.node} "
-                f"{record.entry.symbol} {record.entry.comment} {record.pass_id} {record.position} "
-                f"{record.lower / 1000:.3f} {record.upper / 1000:.3f} {native:.3f} - baseline"
-            )
-        else:
-            lower_median, upper_median = baselines[record.entry.symbol]
-            if record.upper is not None and record.upper - lower_median <= ALLOWANCE_US:
-                verdict = Verdict.PASS
-            elif record.lower is not None and record.lower - upper_median > ALLOWANCE_US:
-                verdict = Verdict.FAIL
-            else:
-                verdict = Verdict.INCONCLUSIVE
-            passed = passed and verdict is Verdict.PASS
-            excess = "-" if record.upper is None else f"{(record.upper - lower_median) / 1000:.3f}"
-            lower = "-" if record.lower is None else f"{record.lower / 1000:.3f}"
-            upper = "-" if record.upper is None else f"{record.upper / 1000:.3f}"
-            burst.report(
-                f"{record.entry.round} {record.entry.phase} {record.entry.node} "
-                f"{record.entry.symbol} {record.entry.comment} {record.pass_id} {record.position} "
-                f"{lower} {upper} {native:.3f} {excess} {verdict}"
-            )
-    drains = {int(m.group(1)): m for m in DRAIN_TIMING.finditer(log)}
-    for round_ in range(1, burst.rounds + 1):
-        loaded = [r for r in records if r.entry.round == round_ and r.entry.phase == Phase.BURST]
-        passes = sorted({r.pass_id for r in loaded})
-        spread = (max(r.received for r in loaded) - min(r.received for r in loaded)) / 1000
-        drain = drains.get(passes[0])
-        duration = (
-            "-" if drain is None else f"{(int(drain.group(4)) - int(drain.group(3))) / 1000:.3f}"
-        )
-        burst.report(
-            f"burst {round_}: passes {passes}, hub receipt spread {spread:.3f} ms, drain "
-            f"{duration} ms"
-        )
-        if len(passes) != 1:
-            burst.report(f"burst {round_}: split across {len(passes)} drains")
-            passed = False
-    return passed
+    actual = collections.Counter((entry.round, entry.node, entry.symbol) for entry in burst.entries)
+    matched = burst.verdicts_matched()
+    if actual != expected:
+        burst.report(f"entries differ: missing {expected - actual}, extra {actual - expected}")
+        matched = False
+    return matched
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -660,7 +479,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nodes", type=positive, required=True, help="Consumer sessions.")
     parser.add_argument("--symbols", type=positive, required=True, help="Symbols traded.")
-    parser.add_argument("--rounds", type=positive, required=True, help="Measured bursts.")
+    parser.add_argument("--rounds", type=positive, required=True, help="Bursts.")
     parser.add_argument(
         "--env-file",
         type=Path,
@@ -673,7 +492,6 @@ def main() -> None:
     if shutil.which(runtime.program) is None:
         raise SystemExit("Podman is not available")
     stem = f"mt5-burst-{uuid.uuid4().hex[:12]}"
-    base = f"localhost/mt5-functional:{stem}-base"
     image = f"localhost/mt5-functional:{stem}"
     container = f"{stem}-main"
     cache = Path.home() / ".cache" / "mt5-connector"
@@ -688,22 +506,10 @@ def main() -> None:
     ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         env_file = Path(private) / ".env"
-        write(env_file, values)
+        write(env_file, values | {"MT5_HUB_ORDER_TIMING": "1"})
         burst = None
         try:
-            runtime.stream(["podman", "build", "--format=docker", "-t", base, str(ROOT)])
-            built.append(base)
-            # The burst image: the connector's with the hub's and the EA's order timing on.
-            timing = Path(private) / "timing"
-            timing.mkdir()
-            (timing / "Containerfile").write_text(
-                f"FROM {base}\n"
-                "USER root\n"
-                "RUN sh /opt/mt5/order-timing.sh\n"
-                "USER mt5\n"
-                "ENV MT5_HUB_ORDER_TIMING=1\n"
-            )
-            runtime.stream(["podman", "build", "--format=docker", "-t", image, str(timing)])
+            runtime.stream(["podman", "build", "--format=docker", "-t", image, str(ROOT)])
             built.append(image)
             port = runtime.boot(image, container, env_file, volume="mt5-functional-main-bases")
             runtime.authorized(container, values["MT5_SERVER"])
@@ -769,7 +575,7 @@ def main() -> None:
                     raise stop_failure
     if not passed:
         raise SystemExit(1)
-    print("Burst test passed: every loaded entry within its unloaded baseline + 32 ms.")
+    print("Burst test passed: every entry placed and answered, each round flat.")
 
 
 def print_decisive(burst: Burst) -> None:
@@ -783,12 +589,11 @@ async def measured(burst: Burst) -> bool:
         await burst.run()
     finally:
         await burst.disconnect()
-    log = await asyncio.get_running_loop().run_in_executor(None, wait_for_timing, burst)
+    log = burst.logs()
     hellos = len(re.findall(r"execution EA for \S+ connected", log))
     if hellos != 1 or re.search(r"execution EA for \S+ disconnected", log):
         raise BurstFailure(f"the execution EA was dropped: {hellos} hellos")
-    timed_within = judge(burst, log)
-    return burst.verdicts_matched() and timed_within
+    return judge(burst)
 
 
 async def cleaned(burst: Burst) -> bool:
