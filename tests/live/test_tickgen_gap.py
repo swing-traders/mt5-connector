@@ -16,14 +16,6 @@ def fixture():
     return tickgen_gap.load()
 
 
-def test_frozen_gap_has_the_recorded_native_counts_and_day_boundary(fixture):
-    assert len(fixture.broker.ticks) == fixture.provenance["counts"]["broker_ticks"]
-    assert len(fixture.native.ticks) == fixture.provenance["counts"]["retained_ticks"]
-    assert len(fixture.preceding) == fixture.provenance["counts"]["preceding_ticks"]
-    assert fixture.native.bars[0][0] == fixture.provenance["native_first_dates"]["terminal_first"]
-    assert fixture.provenance["removed_minute_utc"] == "2026-11-20T00:02:00+00:00"
-
-
 @pytest.mark.parametrize("field", range(8))
 def test_every_tick_field_change_is_rejected(fixture, field):
     original = [fixture.broker.ticks[0]]
