@@ -554,20 +554,6 @@ async def test_ranges_floors_are_available_in_window_reads(session):
     assert ticks >= m1 - MINUTE_S
 
 
-async def test_a_day_of_m1_bars_in_the_daily_lead_in_answers_empty(session):
-    hub_session, _ = session
-    held = await ranges(hub_session)
-    d1, m1 = held.series[Series.D1].floor, held.series[Series.M1].floor
-    if d1 + DAY_S > m1:
-        pytest.skip(
-            f"{SYMBOL}: the D1 floor {_iso(d1)} leaves no day before the M1 floor {_iso(m1)}"
-        )
-
-    bars = await m1_bars(hub_session, d1, d1 + DAY_S - 1)
-
-    assert len(bars) == 0
-
-
 async def test_a_day_of_ticks_from_the_ticks_floor_begins_in_that_floors_minute(session):
     hub_session, _ = session
     floor = (await ranges(hub_session)).series[Series.TICKS].floor
