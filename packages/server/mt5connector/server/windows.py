@@ -1,9 +1,5 @@
-"""True-UTC windows on the broker's clock: the broker bounds a window is read across, and the broker
-seconds that read into it at either occurrence of a repeated hour."""
+"""Conservative broker bounds covering a true-UTC read across clock changes."""
 
-import numpy as np
-
-from mt5connector.server.eras import Eras
 from mt5connector.server.wire.broker_clock import BrokerClock
 
 _DAY_S = 86_400
@@ -20,12 +16,3 @@ def broker_window(clock: BrokerClock, start: int, end: int) -> tuple[int, int]:
 
 def _offset_s(clock: BrokerClock, utc_epoch: int) -> int:
     return int(clock.offset_at(utc_epoch).total_seconds())
-
-
-def reading_into(clock: BrokerClock, seconds: np.ndarray, start: int, end: int) -> np.ndarray:
-    """Which broker seconds read into true-UTC [start, end] at either occurrence, so a window in a
-    repeated hour's second pass holds the records stamped in it."""
-    eras = Eras(clock)
-    first = eras.to_utc(seconds)
-    last = eras.last_occurrence(seconds)
-    return ((start <= first) & (first <= end)) | ((start <= last) & (last <= end))

@@ -27,9 +27,8 @@ from .push_wire import (
     Subscription,
 )
 
-# The header's one accepted version, the paced protocol's; neither it nor any header byte can open
-# a JSON text.
-VERSION = 3
+# History window metadata is part of the binary contract; peers must share this version.
+VERSION = 4
 # version, kind, flags, correlation id, count, payload length
 HEADER = struct.Struct("<BBHQII")
 

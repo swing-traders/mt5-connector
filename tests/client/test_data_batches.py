@@ -14,6 +14,7 @@ from test_data import (
     ticks_request,
 )
 
+from mt5connector.client.hub import Answered
 from mt5connector.client.parsing import quote_ticks_from_rows, venue_bar
 
 STAMP = 1_760_000_000_000_000_000
@@ -63,8 +64,8 @@ async def test_large_history_keeps_every_field_and_yields_between_batches(bars):
     ticking = asyncio.create_task(counter())
     try:
         with (
-            patch("mt5connector.client.history.bars", return_value=rows),
-            patch("mt5connector.client.history.ticks", return_value=rows),
+            patch("mt5connector.client.history.bars", return_value=Answered(rows, 0)),
+            patch("mt5connector.client.history.ticks", return_value=Answered(rows, 0)),
             patch("time.time_ns", return_value=STAMP),
         ):
             if bars:

@@ -14,11 +14,13 @@ from mt5connector.client.errors import InvalidWindow
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind
+from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import BARS, Series, TickFlags
 
 Call = calls.Call
 _BARS = np.dtype(list(BARS.dtype))
 _TICKS = np.dtype(list(mirror.TICKS.dtype))
+NS = 1_000_000_000
 NINE = 1_752_570_000
 
 
@@ -44,28 +46,33 @@ async def session(hub):
 
 
 async def test_bars_are_the_rows_the_hub_answers_asked_by_the_series_timeframe(hub, session):
-    hub.answers[Call.COPY_RATES_RANGE] = [rows(3)]
+    hub.answers[Call.COPY_RATES_RANGE] = [HistoryRows(rows(3), (NINE + 180) * NS)]
 
-    read = await asyncio.wait_for(history.bars(session, "X", Series.M1, NINE, NINE + 179), 2)
+    read = await asyncio.wait_for(
+        history.bars(session, "X", Series.M1, (NINE) * NS, (NINE + 180) * NS), 2
+    )
 
     (request,) = hub.asked(Call.COPY_RATES_RANGE)
     assert calls.decode_arguments(calls.CALLS[Call.COPY_RATES_RANGE], request) == {
         "symbol": "X",
         "timeframe": mirror.TIMEFRAME_M1,
-        "date_from": NINE,
-        "date_to": NINE + 179,
+        "date_from": (NINE) * NS,
+        "date_to": (NINE + 180) * NS,
     }
-    assert read.dtype == _BARS
-    assert read.tolist() == rows(3).tolist()
+    assert read.result.dtype == _BARS
+    assert read.result.tolist() == rows(3).tolist()
+    assert read.served_through == (NINE + 180) * NS
 
 
 async def test_bars_the_hub_defers_syncing_are_asked_again_after_its_delay(hub, session):
     syncing = binary.AnswerError(ErrorKind.SYNCING, "unproven", 50)
     hub.answers[Call.COPY_RATES_RANGE] = [syncing, rows(3)]
 
-    read = await asyncio.wait_for(history.bars(session, "X", Series.M1, NINE, NINE + 179), 2)
+    read = await asyncio.wait_for(
+        history.bars(session, "X", Series.M1, (NINE) * NS, (NINE + 180) * NS), 2
+    )
 
-    assert len(read) == 3
+    assert len(read.result) == 3
     assert len(hub.asked(Call.COPY_RATES_RANGE)) == 2
 
 
@@ -73,7 +80,9 @@ async def test_bars_the_hub_answers_invalid_window_raise_and_are_never_asked_aga
     hub.answers[Call.COPY_RATES_RANGE] = [binary.AnswerError(ErrorKind.INVALID_WINDOW, "future")]
 
     with pytest.raises(InvalidWindow, match="^copy_rates_range: future$"):
-        await asyncio.wait_for(history.bars(session, "X", Series.H1, NINE, NINE + 3_599), 2)
+        await asyncio.wait_for(
+            history.bars(session, "X", Series.H1, (NINE) * NS, (NINE + 3_599) * NS), 2
+        )
     await asyncio.sleep(0.1)
 
     assert len(hub.asked(Call.COPY_RATES_RANGE)) == 1
@@ -84,20 +93,22 @@ async def test_ticks_are_the_rows_the_hub_answers_asked_by_the_flags_value(hub, 
     ticks["time_msc"] = [NINE * 1000 + 1, NINE * 1000 + 2]
     hub.answers[Call.COPY_TICKS_RANGE] = [ticks]
 
-    read = await asyncio.wait_for(history.ticks(session, "X", NINE, NINE + 59), 2)
-    every = await asyncio.wait_for(history.ticks(session, "X", NINE, NINE, TickFlags.ALL), 2)
+    read = await asyncio.wait_for(history.ticks(session, "X", (NINE) * NS, (NINE + 59) * NS), 2)
+    every = await asyncio.wait_for(
+        history.ticks(session, "X", NINE * NS, NINE * NS + 2_000_000, TickFlags.ALL), 2
+    )
 
     first, second = hub.asked(Call.COPY_TICKS_RANGE)
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
     assert calls.decode_arguments(row, first) == {
         "symbol": "X",
-        "date_from": NINE,
-        "date_to": NINE + 59,
+        "date_from": (NINE) * NS,
+        "date_to": (NINE + 59) * NS,
         "flags": mirror.COPY_TICKS_INFO,
     }
     assert calls.decode_arguments(row, second)["flags"] == mirror.COPY_TICKS_ALL
-    assert read["time_msc"].tolist() == [NINE * 1000 + 1, NINE * 1000 + 2]
-    assert len(every) == 2
+    assert read.result["time_msc"].tolist() == [NINE * 1000 + 1, NINE * 1000 + 2]
+    assert len(every.result) == 2
 
 
 async def test_ranges_are_the_hubs_ranges_of_the_symbol(hub, session):
@@ -105,8 +116,6 @@ async def test_ranges_are_the_hubs_ranges_of_the_symbol(hub, session):
         100_000,
         {Series.M1: calls.SeriesRange(NINE, NINE + 5, 2)},
         first_tick=NINE + 30,
-        claimable_through=NINE + 86_400,
-        resync_failure="202611: the month did not return",
     )
     hub.answers[Call.RANGES] = [held]
 
@@ -147,16 +156,18 @@ async def test_a_read_waits_out_syncing_and_returns_its_rows_after_the_delay(
 
     monkeypatch.setattr(hub, "_answered", timed_answer)
     if kind == "bars":
-        read = await asyncio.wait_for(history.bars(session, "X", Series.M1, NINE, NINE), 2)
+        read = await asyncio.wait_for(
+            history.bars(session, "X", Series.M1, (NINE) * NS, (NINE) * NS), 2
+        )
     elif kind == "ticks":
-        read = await asyncio.wait_for(history.ticks(session, "X", NINE, NINE), 2)
+        read = await asyncio.wait_for(history.ticks(session, "X", (NINE) * NS, (NINE) * NS), 2)
     else:
         read = await asyncio.wait_for(history.ranges(session, "X"), 2)
 
     if kind == "ranges":
         assert read == answers[kind]
     else:
-        assert read.tolist() == answers[kind].tolist()
+        assert read.result.tolist() == answers[kind].tolist()
     assert len(hub.asked(call)) == 2
     assert asked_at[1] - answered_at[0] >= 0.075
 
@@ -173,16 +184,12 @@ async def test_a_read_waits_out_no_publisher_then_syncing_before_its_answer(hub,
     assert len(hub.asked(Call.RANGES)) == 3
 
 
-async def test_a_read_states_its_source_only_when_it_is_the_terminals(hub, session):
-    hub.answers[Call.COPY_RATES_RANGE] = [rows(1), rows(1)]
-    await history.bars(session, "X", Series.M1, NINE, NINE, source=calls.Source.TERMINAL)
-    await history.bars(session, "X", Series.M1, NINE, NINE)
-    terminal, synced = hub.asked(Call.COPY_RATES_RANGE)
-    row = calls.CALLS[Call.COPY_RATES_RANGE]
-    assert calls.decode_arguments(row, terminal)["source"] is calls.Source.TERMINAL
-    assert terminal.count == 5
-    assert "source" not in calls.decode_arguments(row, synced)
-    count, body = calls.encode_arguments(
-        row, {"symbol": "X", "timeframe": mirror.TIMEFRAME_M1, "date_from": NINE, "date_to": NINE}
-    )
-    assert (synced.count, synced.arguments) == (count, body)
+async def test_an_empty_history_answer_keeps_its_boundary_without_generated_minutes(hub, session):
+    hub.answers[Call.COPY_TICKS_RANGE] = [HistoryRows(np.zeros(0, dtype=_TICKS), (NINE + 10) * NS)]
+
+    read = await history.ticks(session, "X", (NINE + 10) * NS, (NINE + 10) * NS, TickFlags.TRADE)
+
+    assert read.result.size == 0
+    assert read.result.dtype == _TICKS
+    assert read.served_through == (NINE + 10) * NS
+    assert read.generated_minutes == ()

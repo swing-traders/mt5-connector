@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common import SocketState
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.core.datetime import dt_to_unix_nanos
 from nautilus_trader.data.messages import (
     RequestBars,
     RequestData,
@@ -45,7 +46,7 @@ from mt5connector.client.parsing import (
     venue_bars,
     venue_series,
 )
-from mt5connector.wire import binary, calls
+from mt5connector.wire import binary
 from mt5connector.wire.history_wire import BAR_CLOSE
 from mt5connector.wire.push_wire import Stream, Subscription
 
@@ -343,17 +344,16 @@ class MT5DataClient(LiveMarketDataClient):
         symbol = request.instrument_id.symbol.value
         instrument = self._instrument(symbol)
         self._conn.ensure_connected()
-        start = _epoch_s(request.start)
-        end = self._end_s(request.end)
+        start = dt_to_unix_nanos(request.start)
+        end = self._end_ns(request.end)
         try:
-            rows = await history.ticks(
-                self._conn.session, symbol, start, end, source=calls.Source.TERMINAL
-            )
+            answered = await history.ticks(self._conn.session, symbol, start, end)
         except (HubAnswerError, ServerUnreachable) as exc:
             self._log.error(
                 f"MT5DataClient: ticks for {symbol} {_iso(start)}..{_iso(end)} failed: {exc}"
             )
         else:
+            rows = answered.result
             ticks = []
             for start in range(0, len(rows), _CONSTRUCTION_BATCH):
                 if start:
@@ -375,18 +375,15 @@ class MT5DataClient(LiveMarketDataClient):
         series = venue_series(request.bar_type)
         instrument = self._instrument(symbol)
         self._conn.ensure_connected()
-        # The request names closes; the hub serves bars by their open.
-        first_close = _epoch_s(request.start)
-        last_close = self._end_s(request.end)
-        first_open, last_open = history.opens_closing(series, first_close, last_close)
+        first_close = dt_to_unix_nanos(request.start)
+        last_close = self._end_ns(request.end)
         try:
-            rows = await history.bars(
+            answered = await history.bars(
                 self._conn.session,
                 symbol,
                 series,
-                first_open,
-                last_open,
-                source=calls.Source.TERMINAL,
+                first_close,
+                last_close,
             )
         except (HubAnswerError, ServerUnreachable) as exc:
             self._log.error(
@@ -394,7 +391,7 @@ class MT5DataClient(LiveMarketDataClient):
                 f"{_iso(first_close)}..{_iso(last_close)} failed: {exc}"
             )
         else:
-            rows = history.closing(rows, first_close, last_close)
+            rows = answered.result
             bars = []
             for start in range(0, len(rows), _CONSTRUCTION_BATCH):
                 if start:
@@ -409,12 +406,12 @@ class MT5DataClient(LiveMarketDataClient):
             )
             self._log.debug(f"MT5DataClient: delivered {len(bars):,} bars for {symbol}")
 
-    def _end_s(self, end) -> int:
-        """A request's end in epoch seconds; a request without one ends now."""
+    def _end_ns(self, end) -> int:
+        """The exact request end in UTC nanoseconds; an omitted end is now."""
         if end is None:
-            return self._clock.timestamp_ns() // 1_000_000_000
+            return self._clock.timestamp_ns()
         else:
-            return _epoch_s(end)
+            return dt_to_unix_nanos(end)
 
     async def _request_order_book_snapshot(self, request) -> None:
         self._log.warning("MT5 does not support order book snapshots")
@@ -431,16 +428,12 @@ def _bar_subscription(bar_type: BarType) -> Subscription:
     return Subscription(Stream.BARS, bar_type.instrument_id.symbol.value, venue_series(bar_type))
 
 
-def _epoch_s(value) -> int:
-    """A request bound — a datetime, or epoch nanoseconds — in epoch seconds."""
-    if hasattr(value, "timestamp"):
-        return int(value.timestamp())
-    else:
-        return value // 1_000_000_000
-
-
 def _iso(epoch: int) -> str:
-    return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
+    seconds, nanoseconds = divmod(epoch, 1_000_000_000)
+    text = datetime.fromtimestamp(seconds, UTC).isoformat(timespec="seconds")
+    if nanoseconds:
+        return text.replace("+00:00", f".{nanoseconds:09d}+00:00")
+    return text
 
 
 def _register_settlement(instruments: list[InstrumentAny]) -> None:

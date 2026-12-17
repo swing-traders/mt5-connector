@@ -12,6 +12,13 @@ import numpy as np
 
 from . import binary, mirror
 from .binary import CodecError, Reader, Writer
+from .history_result import (
+    HistoryRows,
+    NativeHistoryRows,
+    join_history,
+    read_history,
+    write_history,
+)
 from .history_wire import BARS, TICK_TIMEFRAME, Series, bar_series
 from .push_wire import ChartRole, CommandKind, CommandSide, CommandSlot
 
@@ -79,14 +86,11 @@ class ArgType(StrEnum):
     REQUEST_IDS = "request_ids"
     # A count, then each order ticket as a uint64.
     TICKETS = "tickets"
+    # Exact history-window bounds, on UTC to the hub and on the broker clock to the EA.
+    EPOCH_NS = "epoch_nanoseconds"
 
 
 _SYMBOL_ACCOUNT_CALLS = frozenset({Call.POSITIONS_GET, Call.ORDERS_GET, Call.SYMBOL_MARGIN_RATE})
-
-
-class Source(IntEnum):
-    SERVER_SYNCED = 0
-    TERMINAL = 1
 
 
 class Shape(StrEnum):
@@ -144,7 +148,6 @@ class Row:
     layout: binary.Layout | None = None
     # The argument sets of which a call carries at least one in full.
     forms: tuple[tuple[str, ...], ...] = ()
-    hub_arguments: tuple[Argument, ...] = ()
     roles: frozenset[ChartRole] = frozenset()
 
     def __post_init__(self):
@@ -154,7 +157,7 @@ class Row:
 
 @dataclass(frozen=True)
 class SeriesRange:
-    """A series' floor in true UTC, when the hub learned it, and its generation."""
+    """A first bar close or tick minute in UTC seconds, its measurement time and generation."""
 
     floor: int
     measured_at: int
@@ -163,13 +166,11 @@ class SeriesRange:
 
 @dataclass(frozen=True)
 class Ranges:
-    """A symbol's floors, first real tick, certified UTC-day edge and latest re-sync failure."""
+    """A symbol's available floors and first real tick."""
 
     maxbars: int
     series: dict[Series, SeriesRange]
     first_tick: int = 0
-    claimable_through: int = 0
-    resync_failure: str = ""
 
 
 @dataclass(frozen=True)
@@ -187,7 +188,6 @@ _ARG_TYPES = {
     mirror.ParamKind.DATETIME: ArgType.EPOCH,
 }
 _SYMBOL = Argument("symbol", ArgType.STRING, required=True)
-_SOURCE = Argument("source", ArgType.INTEGER, required=False)
 _MAGIC = Argument("magic", ArgType.INTEGER, required=True)
 _COMMENT = Argument("comment", ArgType.STRING, required=True)
 _SIDE = Argument("side", ArgType.INTEGER, required=True, enum=CommandSide)
@@ -206,9 +206,12 @@ def _package(call: Call, name: mirror.FunctionName, role: ChartRole, wait: Wait)
     """The row of a call that is one package function, its arguments and answer as the inventory
     declares them."""
     function = mirror.FUNCTIONS[name]
-    arguments = tuple(
-        Argument(param.name, _ARG_TYPES[param.kind], param.required) for param in function.params
-    )
+    arguments = []
+    for param in function.params:
+        kind = _ARG_TYPES[param.kind]
+        if kind is ArgType.EPOCH and call in (Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE):
+            kind = ArgType.EPOCH_NS
+        arguments.append(Argument(param.name, kind, param.required))
     struct_layout = None
     if name is mirror.FunctionName.SYMBOLS_GET:
         shape = Shape.STRUCTS
@@ -227,13 +230,12 @@ def _package(call: Call, name: mirror.FunctionName, role: ChartRole, wait: Wait)
         shape = Shape.RATES
     return Row(
         call,
-        arguments,
+        tuple(arguments),
         shape,
         role,
         wait,
         struct_layout,
         function.forms,
-        (_SOURCE,) if role is ChartRole.HISTORY else (),
         roles=frozenset({ChartRole.PUBLISHER}) if call in _SYMBOL_ACCOUNT_CALLS else frozenset(),
     )
 
@@ -288,7 +290,6 @@ CALLS: dict[Call, Row] = {
             Shape.RANGES,
             ChartRole.HISTORY,
             Wait.HISTORY,
-            hub_arguments=(_SOURCE,),
         ),
         # The execution EA answers each request id the symbol's outcome ring holds with its REQUEST
         # transaction.
@@ -411,14 +412,10 @@ def routed_symbol(row: Row, arguments: dict[str, object]) -> str | None:
 # ── Arguments ─────────────────────────────────────────────────────────────────
 
 
-def _all_arguments(row: Row) -> tuple[Argument, ...]:
-    return row.arguments + row.hub_arguments
-
-
 def encode_arguments(row: Row, arguments: dict[str, object]) -> tuple[int, bytes]:
     """The count and the bytes of a request's arguments, each by its index in the row; raises
     ValueError for an argument the row does not take, one of the wrong type, or a missing one."""
-    known = {argument.name for argument in _all_arguments(row)}
+    known = {argument.name for argument in row.arguments}
     unknown = sorted(set(arguments) - known)
     if unknown:
         raise ValueError(f"{row.call.name.lower()}: unknown argument: {', '.join(unknown)}")
@@ -427,7 +424,7 @@ def encode_arguments(row: Row, arguments: dict[str, object]) -> tuple[int, bytes
         raise ValueError(refusal)
     writer = Writer()
     count = 0
-    for index, argument in enumerate(_all_arguments(row)):
+    for index, argument in enumerate(row.arguments):
         if argument.name in arguments:
             writer.u8(index)
             _write_argument(writer, row, argument, arguments[argument.name])
@@ -444,15 +441,12 @@ def decode_arguments(row: Row, request: binary.Request) -> dict[str, object]:
     for _ in range(request.count):
         at = reader.offset
         index = reader.u8("argument index")
-        if not last < index < len(_all_arguments(row)):
+        if not last < index < len(row.arguments):
             raise CodecError(f"argument offset {at}: index {index} is out of order or range")
         last = index
-        argument = _all_arguments(row)[index]
+        argument = row.arguments[index]
         arguments[argument.name] = _read_argument(reader, argument)
-        if argument is _SOURCE:
-            members = Source
-        else:
-            members = argument.enum
+        members = argument.enum
         if members is not None:
             try:
                 arguments[argument.name] = members(arguments[argument.name])
@@ -470,7 +464,7 @@ def decode_arguments(row: Row, request: binary.Request) -> dict[str, object]:
 def _arguments_refusal(row: Row, given: set[str]) -> str | None:
     missing = [
         argument.name
-        for argument in _all_arguments(row)
+        for argument in row.arguments
         if argument.required and argument.name not in given
     ]
     if missing:
@@ -483,7 +477,7 @@ def _arguments_refusal(row: Row, given: set[str]) -> str | None:
 
 def _write_argument(writer: Writer, row: Row, argument: Argument, value: object) -> None:
     where = f"{row.call.name.lower()}.{argument.name}"
-    if argument.type is ArgType.INTEGER or argument.type is ArgType.EPOCH:
+    if argument.type in (ArgType.INTEGER, ArgType.EPOCH, ArgType.EPOCH_NS):
         if not _is_integer(value):
             raise ValueError(f"{where}: {value!r} is not an integer")
         writer.i64(value)
@@ -510,7 +504,7 @@ def _write_argument(writer: Writer, row: Row, argument: Argument, value: object)
 
 
 def _read_argument(reader: Reader, argument: Argument) -> object:
-    if argument.type is ArgType.INTEGER or argument.type is ArgType.EPOCH:
+    if argument.type in (ArgType.INTEGER, ArgType.EPOCH, ArgType.EPOCH_NS):
         return reader.i64(argument.name)
     elif argument.type is ArgType.STRING:
         return reader.string(argument.name)
@@ -533,7 +527,14 @@ def read_ea_result(row: Row, answer: binary.Answer) -> object:
     if not answer.last and row.shape not in _ROWS:
         raise CodecError(f"{row.call.name.lower()}: a {row.shape} answer in a part before its last")
     reader = Reader(answer.result)
-    value = _read_value(row, reader, answer.count, binary.Sender.EA)
+    if row.shape in (Shape.TICKS, Shape.RATES):
+        sampled_at = reader.i64("sampled_at")
+        history = _read_value(row, reader, answer.count, binary.Sender.EA)
+        value = NativeHistoryRows(
+            history.rows, history.served_through, history.generated_minutes, sampled_at=sampled_at
+        )
+    else:
+        value = _read_value(row, reader, answer.count, binary.Sender.EA)
     reader.done()
     return value
 
@@ -561,17 +562,13 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
         count = 1
         binary.write_pod(writer, binary.TICK, mirror.TICKS, value)
     elif row.shape is Shape.TICKS:
-        count = len(value)
-        writer.raw(np.ascontiguousarray(value, dtype=_TICKS).tobytes())
+        return write_history(value, _TICKS)
     elif row.shape is Shape.RATES:
-        count = len(value)
-        writer.raw(np.ascontiguousarray(value, dtype=_BARS).tobytes())
+        return write_history(value, _BARS)
     elif row.shape is Shape.RANGES:
         count = len(value.series)
         writer.i64(value.maxbars)
         writer.i64(value.first_tick)
-        writer.i64(value.claimable_through)
-        writer.string(value.resync_failure)
         for series, entry in value.series.items():
             writer.string(series)
             writer.i64(entry.floor)
@@ -600,7 +597,7 @@ def joined(row: Row, parts: list[object]) -> object:
     if row.shape in (Shape.STRUCTS, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS):
         return tuple(record for part in parts for record in part)
     elif row.shape is Shape.TICKS or row.shape is Shape.RATES:
-        return np.concatenate(parts)
+        return join_history(parts)
     elif len(parts) == 1:
         return parts[0]
     else:
@@ -610,7 +607,9 @@ def joined(row: Row, parts: list[object]) -> object:
 def typed(row: Row, value: object) -> object:
     """A result as a session hands it back: a struct as its record type, rows as numpy arrays,
     transactions as the frames a live one arrives as."""
-    if row.shape is Shape.STRUCT:
+    if isinstance(value, HistoryRows):
+        return value.rows
+    elif row.shape is Shape.STRUCT:
         return STRUCT_TYPES[row.layout.name](**value)
     elif row.shape is Shape.STRUCTS:
         return tuple(STRUCT_TYPES[row.layout.name](**record) for record in value)
@@ -630,25 +629,23 @@ def _read_value(row: Row, reader: Reader, count: int, sender: binary.Sender) -> 
         _one(row, count)
         return binary.read_pod(reader, binary.TICK, mirror.TICKS)
     elif row.shape is Shape.TICKS:
-        return _rows(reader, count, _TICKS)
+        return read_history(reader, count, _TICKS)
     elif row.shape is Shape.RATES and sender is binary.Sender.EA:
-        return _rows(reader, count, _RATES)
+        return read_history(reader, count, _RATES)
     elif row.shape is Shape.RATES:
-        return _rows(reader, count, _BARS)
+        return read_history(reader, count, _BARS)
     elif row.shape is Shape.RANGES and sender is binary.Sender.EA:
         return _measured_floors(reader, count)
     elif row.shape is Shape.RANGES:
         maxbars = reader.i64("maxbars")
         first_tick = reader.i64("first_tick")
-        claimable_through = reader.i64("claimable_through")
-        resync_failure = reader.string("resync_failure")
         series = {}
         for _ in range(count):
             name = reader.member(Series, "series")
             series[name] = SeriesRange(
                 reader.i64("floor"), reader.i64("measured_at"), reader.i64("generation")
             )
-        return Ranges(maxbars, series, first_tick, claimable_through, resync_failure)
+        return Ranges(maxbars, series, first_tick)
     elif row.shape is Shape.SCHEDULE:
         _one(row, count)
         return binary.read_schedule(reader)
@@ -680,10 +677,6 @@ def _measured_floors(reader: Reader, count: int) -> MeasuredFloors:
             raise CodecError(f"result offset {at}: timeframe {timeframe} is repeated")
         floors[series] = reader.i64("floor")
     return MeasuredFloors(maxbars, floors, first_tick)
-
-
-def _rows(reader: Reader, count: int, dtype: np.dtype) -> np.ndarray:
-    return np.frombuffer(reader.raw(count * dtype.itemsize, "rows"), dtype=dtype)
 
 
 def _one(row: Row, count: int) -> None:

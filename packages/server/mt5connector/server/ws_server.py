@@ -7,11 +7,10 @@ each one's queue of frames not yet sent; the EA serving each role and symbol, an
 last told each publisher; the spawner; the MQL5 error of the spawner's last failure to open each
 chart, standing until the spawner answers that chart opened or its EA says hello; when each chart
 was last in use, and when the spawner was last told to close each chart whose close is pending,
-which outlives the chart's EA; the closes the re-sync owns; the UTC open of the last bar fanned out
+which outlives the chart's EA; the UTC open of the last bar fanned out
 of each series; the latest commission schedule and trading sessions relayed for each symbol; the
 floors learned from ranges answers; the pending requests and clock gate; the reads cancelled, until
-their EA answers the cancel, sends their last part or leaves. The history re-sync record alone
-is persisted on the history volume.
+their EA answers the cancel, sends their last part or leaves. No history-control state is persisted.
 Nothing is replayed to a consumer that reconnects."""
 
 import asyncio
@@ -38,15 +37,15 @@ from mt5connector.server.commissions import (
     commission_schedule,
     commissions_refusal,
 )
+from mt5connector.server.encoding import bar_close
 from mt5connector.server.floors import FloorStore
 from mt5connector.server.hub_gate import ClockGate
 from mt5connector.server.hub_health import health
+from mt5connector.server.hub_history import Results
 from mt5connector.server.hub_requests import Pending, Requests
-from mt5connector.server.hub_resync import Resync
 from mt5connector.server.hub_utc import (
     WINDOWS,
     Conversion,
-    Results,
     broker_arguments,
     published,
     window_refusal,
@@ -126,11 +125,6 @@ class _Consumer:
     subscriptions: set[Subscription] = field(default_factory=set)
 
 
-@dataclass(frozen=True)
-class _PassRead:
-    symbol: str
-
-
 @dataclass
 class _Hold:
     """An EA-wide busy's hold: when its busy arrived, when it ends unless the EA is heard from
@@ -184,9 +178,6 @@ class Hub:
         self._failed: dict[ChartKey, int] = {}
         self._used: dict[ChartKey, float] = {}
         self._close_sent: dict[ChartKey, float] = {}
-        self._resync_closing: set[ChartKey] = set()
-        self._closed_at: dict[ChartKey, float] = {}
-        self._started_at = time.monotonic()
         self._bar_opens: dict[Subscription, int] = {}
         self._commissions = CommissionStore()
         self._sessions = SessionStore()
@@ -194,59 +185,6 @@ class Hub:
         self._first_ticks: dict[str, int] = {}
         self._repeated_hours = RepeatedHours()
         self._closing: set[asyncio.Task] = set()
-        self._resync = Resync(
-            clock,
-            settings,
-            ready=lambda: self._gate.verification is not None and self._spawner is not None,
-            release=self._resync_release,
-            closed_at=lambda symbol: self._closed_at.get(
-                (ChartRole.HISTORY, symbol), self._started_at
-            ),
-            monotonic=lambda: time.monotonic(),
-            request=self._resync_request,
-        )
-
-    def _resync_release(self, symbol: str) -> bool:
-        key = (ChartRole.HISTORY, symbol)
-        now = time.monotonic()
-        ea = self._served.get(key)
-        if ea is not None:
-            if not self._requests.of_ea(ea) and (
-                key not in self._close_sent or now - self._close_sent[key] >= _CLOSE_BOUND_S
-            ):
-                self._resync_closing.add(key)
-                self._close_chart(key, now)
-            return False
-        elif key not in self._failed and (
-            key in self._used or self._in_use(key, now, include_resync=False)
-        ):
-            # A recorded use outlives the idle grace until the chart is closed, so a long spawner
-            # outage cannot release the re-sync while its open is unanswered.
-            self.use_chart(key)
-            return False
-        else:
-            return True
-
-    def _resync_request(self, call: calls.Call, arguments: dict) -> bool:
-        """Uses the pass's history chart, sending the pass's read once its EA serves it; a failure
-        to open it fails the attempt when the spawner answers it, not at the read."""
-        key = (ChartRole.HISTORY, arguments["symbol"])
-        if key in self._close_sent:
-            if key in self._served:
-                return False
-            self._close_sent.pop(key, None)
-            self._resync_closing.discard(key)
-        if self.use_chart(key) is ChartState.PUBLISHED:
-            self._send(
-                _PassRead(arguments["symbol"]),
-                -1,
-                calls.CALLS[call],
-                arguments,
-                arguments["symbol"],
-            )
-            return True
-        else:
-            return False
 
     def start(self) -> None:
         """Arms the clock gate's bootstrap window."""
@@ -309,17 +247,11 @@ class Hub:
         """Sends again the open of each chart in use that no EA serves, closes idle symbol charts
         and withdraws their unused opens, and renews pending closes past their bound; the spawner,
         account and execution charts stay open, and the account and execution charts are in use
-        while a spawner is connected. A running re-sync's history chart opens only through the
-        re-sync's own uses."""
-        self._finish_resync_closes()
+        while a spawner is connected."""
         now = time.monotonic()
         # The spawner is read per key: a close that overflows its queue drops it mid-sweep.
         for key, sent in list(self._close_sent.items()):
-            if (
-                self._spawner is not None
-                and key not in self._resync_closing
-                and now - sent >= _CLOSE_BOUND_S
-            ):
+            if self._spawner is not None and now - sent >= _CLOSE_BOUND_S:
                 if key not in self._served or self._in_use(key, now):
                     del self._close_sent[key]
                 else:
@@ -340,9 +272,7 @@ class Hub:
             if self._spawner is None or key in self._close_sent:
                 pass
             elif chart_role in (ChartRole.ACCOUNT, ChartRole.EXECUTION) or self._in_use(key, now):
-                if key not in self._served and not (
-                    chart_role is ChartRole.HISTORY and self._resync.running(symbol)
-                ):
+                if key not in self._served:
                     self._request_chart(key)
             elif chart_role not in _TERMINAL_ROLES:
                 if key in self._served:
@@ -386,7 +316,6 @@ class Hub:
                 self._on_consumer_frame(ws, self._consumers[ws], frame)
 
     def _hello(self, ws, hello: binary.AdapterHello | binary.EaHello) -> None:
-        self._finish_resync_closes()
         if isinstance(hello, binary.EaHello):
             ea = _Ea(hello.chart_role, hello.symbol, self._outbound(ws))
             self._eas[ws] = ea
@@ -415,8 +344,7 @@ class Hub:
             if ea.chart_role is ChartRole.SPAWNER:
                 self._spawner = ws
                 for key in list(self._close_sent):
-                    if key not in self._resync_closing:
-                        del self._close_sent[key]
+                    del self._close_sent[key]
                 for key in ((ChartRole.ACCOUNT, None), _EXECUTION):
                     if key not in self._served:
                         self._request_chart(key)
@@ -426,10 +354,6 @@ class Hub:
                 # says hello again in between: that hello is no use.
                 if ea.key not in self._close_sent:
                     self._used[ea.key] = time.monotonic()
-                    if ea.chart_role is ChartRole.HISTORY:
-                        self._resync.hello(ea.symbol, int(time.time()))
-                elif ea.chart_role is ChartRole.HISTORY:
-                    self._resync.closing_hello(ea.symbol)
             if ea.chart_role is ChartRole.PUBLISHER:
                 self._told[ea.symbol] = self._wanted(ea.symbol)
                 self._to_ea(ws, self._told[ea.symbol])
@@ -632,11 +556,6 @@ class Hub:
                 self._chart_status,
             )
             self._failed[key] = frame.error
-            if frame.chart_role is ChartRole.HISTORY:
-                for pending in self._requests.all():
-                    if isinstance(pending.consumer, _PassRead) and pending.symbol == frame.symbol:
-                        self._requests.remove(pending)
-                self._resync.chart_failed(frame.symbol, frame.error, int(time.time()))
         else:
             logger.info(
                 "the spawner keeps the %s chart of %s open: %d positions, %d pending orders",
@@ -649,7 +568,6 @@ class Hub:
             if key in self._close_sent:
                 logger.info("chart close answered: %s %s", frame.chart_role, frame.symbol)
             self._close_sent.pop(key, None)
-            self._resync_closing.discard(key)
 
     def _close_chart(self, key: ChartKey, now: float) -> None:
         # Recorded first: a send that overflows the spawner's queue drops it, clearing every close.
@@ -669,26 +587,14 @@ class Hub:
             logger.info("chart open sent: %s %s", chart_role, symbol)
             self._to_ea(self._spawner, binary.OpenChart(chart_role, symbol))
 
-    def _finish_resync_closes(self) -> None:
-        for key in list(self._resync_closing):
-            if not self._resync.running(key[1]):
-                self._close_sent.pop(key, None)
-                self._resync_closing.remove(key)
-
-    def _in_use(self, key: ChartKey, now: float, *, include_resync: bool = True) -> bool:
-        """Whether subscriptions, requests, downloads, re-syncs or the idle grace hold a chart."""
+    def _in_use(self, key: ChartKey, now: float) -> bool:
+        """Whether subscriptions, pending requests or the idle grace hold a chart."""
         chart_role, symbol = key
         subscribed = chart_role is ChartRole.PUBLISHER and bool(self._subscribers.get(symbol))
         ea = self._served.get(key)
         waited_on = ea is not None and len(self._requests.of_ea(ea)) > 0
-        downloading = chart_role is ChartRole.HISTORY and self._resync.first_download_running(
-            symbol
-        )
-        resyncing = (
-            include_resync and chart_role is ChartRole.HISTORY and self._resync.running(symbol)
-        )
         recent = now - self._used.get(key, -math.inf) < self._settings.chart_idle_seconds
-        return subscribed or waited_on or downloading or resyncing or recent
+        return subscribed or waited_on or recent
 
     def _mark_used(self, subscriptions: Iterable[Subscription]) -> None:
         now = time.monotonic()
@@ -709,7 +615,6 @@ class Hub:
         row = calls.CALLS[call]
         arguments = calls.decode_arguments(row, frame)
         symbol = calls.routed_symbol(row, arguments)
-        source = arguments.pop("source", calls.Source.SERVER_SYNCED)
         if row.shape is calls.Shape.RATES:
             bar_series(arguments["timeframe"])
         if self._gate.verification is None:
@@ -722,23 +627,14 @@ class Hub:
         elif self._requests.asked_by(ws) >= self._settings.pending_bound:
             message = f"{self._settings.pending_bound} requests pending"
             self._error(ws, frame.request_id, 0, ErrorKind.OVERFLOW, message)
-        elif row.wait is calls.Wait.HISTORY and (
-            reason := self._resync.unsettled(
-                symbol, int(time.time()), source, first_tick=self._first_ticks.get(symbol, 0)
-            )
-        ):
-            self._deferred(ws, frame.request_id, ErrorKind.SYNCING, reason)
-        elif row.wait is calls.Wait.HISTORY and (ChartRole.HISTORY, symbol) in self._resync_closing:
-            message = f"the history chart of {symbol} is closing for its re-sync"
-            self._deferred(ws, frame.request_id, ErrorKind.SYNCING, message)
         elif call is calls.Call.COMMISSION_SCHEDULE:
             self._relay_read(ws, frame.request_id, row, arguments["symbol"], self._commissions)
         elif call is calls.Call.TRADING_SESSIONS:
             self._relay_read(ws, frame.request_id, row, arguments["symbol"], self._sessions)
         elif call in WINDOWS:
-            self._window_read(ws, frame.request_id, row, arguments, source)
+            self._window_read(ws, frame.request_id, row, arguments)
         else:
-            self._send(ws, frame.request_id, row, arguments, symbol, source)
+            self._send(ws, frame.request_id, row, arguments, symbol)
 
     def _window_read(
         self,
@@ -746,14 +642,13 @@ class Hub:
         client_id: int,
         row: calls.Row,
         arguments: dict[str, object],
-        source: calls.Source = calls.Source.SERVER_SYNCED,
     ) -> None:
         """Sends a range read to its EA, or answers it invalid_window when its true-UTC window
         starts after it ends or after the terminal's time."""
         refusal = window_refusal(arguments, self._gate.terminal_time())
         if refusal is None:
             symbol = calls.routed_symbol(row, arguments)
-            self._send(ws, client_id, row, arguments, symbol, source)
+            self._send(ws, client_id, row, arguments, symbol)
         else:
             self._error(ws, client_id, 0, ErrorKind.INVALID_WINDOW, refusal)
 
@@ -764,7 +659,6 @@ class Hub:
         row: calls.Row,
         arguments: dict[str, object],
         symbol: str | None,
-        source: calls.Source = calls.Source.SERVER_SYNCED,
     ) -> None:
         """Sends a request to the EA serving its role and symbol, every order intent and outcome
         read to the execution EA whatever the symbol's publisher; with none, has the spawner open
@@ -791,9 +685,6 @@ class Hub:
         ):
             results = Results(row, arguments, self._clock, self._repeated_hours)
             pending = self._requests.add(ws, client_id, row, symbol, ea, results)
-            if row.wait is calls.Wait.HISTORY and not isinstance(ws, _PassRead):
-                pending.first_download = self._resync.join_first_download(symbol)
-            pending.source = source
             count, body = calls.encode_arguments(row, broker_arguments(row, arguments, self._clock))
             self._to_ea(ea, binary.Request(pending.hub_id, row.call, count, body))
             hold = self._eas[ea].hold
@@ -876,10 +767,6 @@ class Hub:
                 f"{pending.held} was confirmed"
             )
         elif answer.error is not None:
-            if pending.first_download:
-                self._resync.end_first_download(
-                    pending.symbol, syncing=answer.error.kind is ErrorKind.SYNCING
-                )
             self._requests.remove(pending)
             passed = dataclasses.replace(
                 answer, request_id=pending.client_id, part=pending.next_part
@@ -894,14 +781,6 @@ class Hub:
             # Composed before the request leaves: a part the hub cannot pass on refuses its EA, and
             # the request, still pending on it, is answered ea_gone.
             value = calls.read_ea_result(pending.served, answer)
-            if pending.first_download:
-                self._resync.first_download(
-                    pending.symbol,
-                    int(time.time()),
-                    has_ticks=pending.served.shape is not calls.Shape.RANGES
-                    or value.first_tick != 0,
-                )
-                pending.first_download = False
             if pending.served.shape is calls.Shape.RANGES:
                 passed = self._measured(pending, answer, value)
             else:
@@ -909,12 +788,6 @@ class Hub:
                 passed = binary.Answer(
                     pending.client_id, answer.part, answer.last, answer.last_error, count, result
                 )
-            if (
-                pending.served.wait is calls.Wait.HISTORY
-                and pending.source is calls.Source.TERMINAL
-                and passed.error is None
-            ):
-                self._resync.terminal_read(pending.symbol)
             pending.next_part += 1
             if passed.error is not None:
                 self._requests.remove(pending)
@@ -927,40 +800,21 @@ class Hub:
 
     def _crossed(self, pending: Pending, answer: binary.Answer) -> None:
         """Takes an EA's answer to a read it was told is cancelled, passing nothing on: a part
-        crossing the cancel gives the hub what it tells the hub itself, the end of the symbol's
-        first download and a ranges answer's floors, and its last part or the `cancelled` answer
-        ends the read."""
+        crossing the cancel still supplies a ranges answer's floors, and its last part or the
+        `cancelled` answer ends the read."""
         if answer.error is not None:
             del self._cancelled[pending.hub_id]
-            if pending.first_download:
-                self._resync.end_first_download(
-                    pending.symbol, syncing=answer.error.kind is ErrorKind.SYNCING
-                )
         else:
             if answer.last:
                 del self._cancelled[pending.hub_id]
             value = calls.read_ea_result(pending.served, answer)
-            if pending.first_download:
-                self._resync.first_download(
-                    pending.symbol,
-                    int(time.time()),
-                    has_ticks=pending.served.shape is not calls.Shape.RANGES
-                    or value.first_tick != 0,
-                )
-                pending.first_download = False
             if pending.served.shape is calls.Shape.RANGES:
                 self._keep_floors(pending.symbol, value)
 
     def _pass_part(self, pending: Pending, passed: binary.Answer) -> None:
-        """Queues a result part for the request's consumer; the re-sync takes its part at once, and
-        a part with no consumer left to take it is confirmed at once."""
+        """Queues a part for its consumer, or confirms it when that consumer has left."""
         consumer = self._consumers.get(pending.consumer)
-        if isinstance(pending.consumer, _PassRead):
-            self._resync.answer(pending.consumer.symbol, passed, int(time.time()))
-            pending.written = True
-            pending.received = True
-            self._confirmed(pending)
-        elif consumer is None:
+        if consumer is None:
             pending.written = True
             pending.received = True
             self._confirmed(pending)
@@ -1045,7 +899,7 @@ class Hub:
         """Settles a read with no answer: its part and busy notice still unsent are dropped, a write
         already started finishes, and an EA still producing it is told once, by its credit still
         unsent turned into the cancel; the read is held until the EA's answer to the cancel or
-        its last part, which ends any first download it joined."""
+        its last part."""
         if pending.queued is not None:
             pending.queued.dropped = True
         if pending.notice is not None:
@@ -1057,8 +911,6 @@ class Hub:
                 pending.control.frame = binary.Cancel(pending.hub_id)
             else:
                 self._to_ea(pending.ea, binary.Cancel(pending.hub_id))
-        elif pending.first_download:
-            self._resync.end_first_download(pending.symbol)
 
     def _busy(self, ws, ea: _Ea, busy: binary.Busy) -> None:
         """Moves a request's deadline and its EA's keepalive tolerance to the busy's bound, and
@@ -1138,8 +990,6 @@ class Hub:
                 pending.notice = notice
 
     def _expired(self, pending: Pending) -> None:
-        if pending.first_download:
-            self._resync.end_first_download(pending.symbol)
         ea = self._eas[pending.ea]
         logger.error(
             "request %d, %s, to the %s EA for %s went past its deadline unanswered",
@@ -1179,18 +1029,6 @@ class Hub:
         """Takes a history EA's ranges answer as the symbol's floors, and answers the consumer the
         symbol's ranges from the store."""
         self._keep_floors(pending.symbol, measured)
-        if not isinstance(pending.consumer, _PassRead) and self._first_ticks[pending.symbol] != 0:
-            reason = self._resync.unsettled(
-                pending.symbol,
-                int(time.time()),
-                pending.source,
-                first_tick=self._first_ticks[pending.symbol],
-            )
-            if reason:
-                error = binary.AnswerError(
-                    ErrorKind.SYNCING, reason, int(self._settings.retry_after_s * 1000)
-                )
-                return binary.Answer(pending.client_id, 0, True, 0, error=error)
         ranges = self._ranges(pending.symbol, measured.maxbars)
         count, result = calls.write_result(pending.served, ranges)
         return binary.Answer(pending.client_id, 0, True, answer.last_error, count, result)
@@ -1202,24 +1040,25 @@ class Hub:
         )
 
     def _ranges(self, symbol: str, maxbars: int) -> calls.Ranges:
-        """The symbol's ranges and certified UTC-day edge."""
+        """The symbol's available ranges in true UTC."""
         conversion = Conversion(self._clock, self._repeated_hours)
         floors = self._floors.of_symbol(symbol)
         series = {}
         for name in Series:
             if name in floors:
                 floor = floors[name]
-                advertised = conversion.utc(
-                    mirror.EpochUnit.SECONDS, floor.value, f"{symbol} {name}", "floor"
-                )
+                if name is Series.TICKS:
+                    advertised = conversion.utc(
+                        mirror.EpochUnit.SECONDS, floor.value, f"{symbol} {name}", "floor"
+                    )
+                else:
+                    advertised = bar_close(self._clock, name, floor.value)
                 series[name] = calls.SeriesRange(advertised, floor.measured_at, floor.generation)
         first_tick = self._first_ticks.get(symbol, 0)
         return calls.Ranges(
             maxbars,
             series,
             first_tick,
-            self._resync.claimable_through(symbol, first_tick, int(time.time())),
-            self._resync.failure(symbol),
         )
 
     def _deferred(self, ws, client_id: int, kind: ErrorKind, message: str) -> None:
@@ -1252,9 +1091,6 @@ class Hub:
 
     def _to_consumer(self, ws, frame: binary.Frame) -> None:
         """Queues a frame for a consumer still connected."""
-        if isinstance(ws, _PassRead) and isinstance(frame, binary.Answer):
-            self._resync.answer(ws.symbol, frame, int(time.time()))
-            return
         consumer = self._consumers.get(ws)
         if consumer is not None:
             self._enqueue(ws, consumer, binary.encode(frame))
@@ -1385,9 +1221,8 @@ class Hub:
         """Forgets a connection. A consumer's subscriptions leave the wanted frames with it, its
         reads are cancelled, and its commands still produced are answered to no one; an EA that
         served its role and symbol leaves them unserved, each request it still produced answered
-        ea_gone, a re-sync's history close still pending, a chart still in use requested again,
+        ea_gone, a chart still in use requested again,
         and one out of use closed; a last part it sent is still delivered."""
-        self._finish_resync_closes()
         consumer = self._consumers.pop(ws, None)
         ea = self._eas.pop(ws, None)
         if consumer is not None:
@@ -1410,9 +1245,7 @@ class Hub:
             for hub_id in [
                 hub_id for hub_id, cancelled in self._cancelled.items() if cancelled.ea is ws
             ]:
-                cancelled = self._cancelled.pop(hub_id)
-                if cancelled.first_download:
-                    self._resync.end_first_download(cancelled.symbol)
+                self._cancelled.pop(hub_id)
             if self._served.get(ea.key) is ws:
                 logger.info(
                     "%s EA for %s disconnected: %s", ea.chart_role, ea.symbol, ws.remote_address
@@ -1420,38 +1253,28 @@ class Hub:
                 del self._served[ea.key]
                 if ea.key in self._close_sent:
                     logger.info("chart close answered: %s %s", ea.chart_role, ea.symbol)
-                if ea.chart_role is ChartRole.HISTORY and ea.key in self._close_sent:
-                    self._closed_at[ea.key] = time.monotonic()
                 message = f"the {ea.chart_role} EA for {ea.symbol} left"
-                if ea.chart_role is ChartRole.HISTORY and ea.key not in self._close_sent:
-                    self._resync.ea_gone(ea.symbol, int(time.time()))
                 for pending in self._requests.of_ea(ws):
-                    if pending.first_download:
-                        self._resync.end_first_download(pending.symbol)
                     self._requests.remove(pending)
-                    if not isinstance(pending.consumer, _PassRead):
-                        self._error(
-                            pending.consumer,
-                            pending.client_id,
-                            pending.next_part,
-                            ErrorKind.EA_GONE,
-                            message,
-                        )
+                    self._error(
+                        pending.consumer,
+                        pending.client_id,
+                        pending.next_part,
+                        ErrorKind.EA_GONE,
+                        message,
+                    )
                 if ea.chart_role is ChartRole.SPAWNER:
                     self._spawner = None
                     self._chart_status = None
                     for key in list(self._close_sent):
-                        if key not in self._resync_closing:
-                            del self._close_sent[key]
+                        del self._close_sent[key]
                 elif ea.chart_role in (ChartRole.ACCOUNT, ChartRole.EXECUTION):
                     self._request_chart(ea.key)
                 else:
                     if ea.chart_role is ChartRole.PUBLISHER:
                         del self._told[ea.symbol]
                     now = time.monotonic()
-                    if ea.key in self._resync_closing:
-                        pass
-                    elif self._in_use(ea.key, now, include_resync=ea.key not in self._close_sent):
+                    if self._in_use(ea.key, now):
                         self.use_chart(ea.key)
                     elif self._spawner is not None and ea.key not in self._close_sent:
                         logger.info(
@@ -1479,15 +1302,10 @@ async def _serve(settings: HubSettings) -> None:
     clock = BrokerClock(settings.broker_tz, timedelta(hours=settings.broker_offset_hours))
     hub = Hub(clock, settings)
     hub.start()
-    try:
-        async with serve_hub(hub, "0.0.0.0", settings.hub_port):
-            while True:
-                await asyncio.sleep(_IDLE_SWEEP_S)
-                # Let an expired download hand its chart to the due pass before idle cleanup.
-                await hub._resync.sweep(int(time.time()))
-                hub.close_idle_charts()
-    finally:
-        await hub._resync.close()
+    async with serve_hub(hub, "0.0.0.0", settings.hub_port):
+        while True:
+            await asyncio.sleep(_IDLE_SWEEP_S)
+            hub.close_idle_charts()
 
 
 def main() -> None:

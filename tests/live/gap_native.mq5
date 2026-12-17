@@ -88,8 +88,7 @@ void OnStart()
     const long gap = 1795140120;
     ResetLastError();
     const bool readOnly = FileIsExist("read-only.marker");
-    const bool reload = FileIsExist("reload.marker");
-    if (!readOnly && !reload && !CustomSymbolCreate(CUSTOM, "NativeGapProof", "BTCUSD.a"))
+    if (!readOnly && !CustomSymbolCreate(CUSTOM, "NativeGapProof", "BTCUSD.a"))
     {
         PrintFormat("CUSTOM_PROBE_CREATE_FAILED %d", GetLastError());
         return;
@@ -143,7 +142,6 @@ void OnStart()
     Fact(meta, "first_imported_bar", lo);
     Fact(meta, "last_imported_bar", hi - 59);
     Fact(meta, "read_only", readOnly);
-    Fact(meta, "reload", reload);
     Fact(meta, "custom", SymbolInfoInteger(CUSTOM, SYMBOL_CUSTOM));
     Fact(meta, "written_ticks", written);
     Fact(meta, "deleted_ticks", deleted);

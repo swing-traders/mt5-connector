@@ -4,7 +4,6 @@ under its deadline and behind the clock gate, with every epoch converted at the 
 import asyncio
 import calendar
 import dataclasses
-import json
 import logging
 import time
 from datetime import UTC, datetime
@@ -42,7 +41,6 @@ from websockets.frames import CloseCode
 from mt5connector.client.config import MT5Config
 from mt5connector.client.hub import HubSession
 from mt5connector.server import hub_gate, ws_server
-from mt5connector.server.hub_resync import Resync
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import ErrorKind
 from mt5connector.server.wire.history_wire import TICK_TIMEFRAME, Series
@@ -54,6 +52,7 @@ from mt5connector.server.wire.push_wire import (
     TransactionType,
 )
 
+NS = 1_000_000_000
 Call = calls.Call
 # Mid-July 2025 the broker's clock runs three hours ahead of true UTC.
 SUMMER_UTC = calendar.timegm((2025, 7, 15, 10, 0, 0))
@@ -63,10 +62,14 @@ HOUR = 3_600
 HISTORY_ARGUMENTS = {
     Call.COPY_RATES_RANGE: {
         "timeframe": mirror.TIMEFRAME_M1,
-        "date_from": UTC_EPOCH,
-        "date_to": UTC_EPOCH + 60,
+        "date_from": (UTC_EPOCH) * NS,
+        "date_to": (UTC_EPOCH + 60) * NS,
     },
-    Call.COPY_TICKS_RANGE: {"date_from": UTC_EPOCH, "date_to": UTC_EPOCH + 60, "flags": 1},
+    Call.COPY_TICKS_RANGE: {
+        "date_from": (UTC_EPOCH) * NS,
+        "date_to": (UTC_EPOCH + 60) * NS,
+        "flags": 1,
+    },
     Call.RANGES: {},
 }
 
@@ -385,7 +388,7 @@ async def test_an_unanswered_chart_open_defers_reads_and_is_sent_again_on_the_ne
             if call is Call.SYMBOL_INFO_TICK:
                 assert result["time"] == UTC_EPOCH
             else:
-                assert result["time"].tolist() == [UTC_EPOCH]
+                assert result.rows["time"].tolist() == [UTC_EPOCH]
         finally:
             if ea is not None:
                 await ea.close()
@@ -978,23 +981,23 @@ async def test_a_bar_window_reaches_the_ea_on_the_brokers_clock_and_its_rows_ret
             Call.COPY_RATES_RANGE,
             symbol="EURUSD",
             timeframe=mirror.TIMEFRAME_M1,
-            date_from=SUMMER_UTC,
-            date_to=SUMMER_UTC + HOUR,
+            date_from=(SUMMER_UTC) * NS,
+            date_to=(SUMMER_UTC + HOUR) * NS,
         )
         request = await eurusd.request()
         await eurusd.send(
             answer(request.request_id, Call.COPY_RATES_RANGE, [rates(SUMMER_BROKER + 1_800)])
         )
         reply = await consumer.received()
-        bars = calls.read_hub_result(calls.CALLS[Call.COPY_RATES_RANGE], reply)
+        bars = calls.read_hub_result(calls.CALLS[Call.COPY_RATES_RANGE], reply).rows
 
         assert arguments_of(request) == (
             Call.COPY_RATES_RANGE,
             {
                 "symbol": "EURUSD",
                 "timeframe": mirror.TIMEFRAME_M1,
-                "date_from": SUMMER_BROKER,
-                "date_to": SUMMER_BROKER + HOUR,
+                "date_from": (SUMMER_BROKER) * NS,
+                "date_to": (SUMMER_BROKER + HOUR) * NS,
             },
         )
         assert (reply.request_id, reply.part, reply.last) == (1, 0, True)
@@ -1015,8 +1018,8 @@ async def test_an_answer_in_parts_reaches_the_consumer_part_by_part_in_true_utc(
             4,
             Call.COPY_TICKS_RANGE,
             symbol="EURUSD",
-            date_from=UTC_EPOCH,
-            date_to=UTC_EPOCH + 60,
+            date_from=(UTC_EPOCH) * NS,
+            date_to=(UTC_EPOCH + 60) * NS,
             flags=1,
         )
         request = await eurusd.request()
@@ -1036,7 +1039,9 @@ async def test_an_answer_in_parts_reaches_the_consumer_part_by_part_in_true_utc(
             (0, False, 1),
             (1, True, 2),
         ]
-        times = [calls.read_hub_result(row, part)["time_msc"].tolist() for part in (first, second)]
+        times = [
+            calls.read_hub_result(row, part).rows["time_msc"].tolist() for part in (first, second)
+        ]
         assert times == [[UTC_EPOCH * 1000 + 1], [UTC_EPOCH * 1000 + 2, UTC_EPOCH * 1000 + 3]]
         await consumer.close()
         await eurusd.close()
@@ -1121,21 +1126,21 @@ async def test_a_tick_read_reaches_the_history_ea_on_its_broker_window_with_no_f
             1,
             Call.COPY_TICKS_RANGE,
             symbol="EURUSD",
-            date_from=UTC_EPOCH,
-            date_to=UTC_EPOCH + 60,
+            date_from=(UTC_EPOCH) * NS,
+            date_to=(UTC_EPOCH + 60) * NS,
             flags=1,
         )
         request = await eurusd.request()
         await eurusd.send(answer(request.request_id, Call.COPY_TICKS_RANGE, [tick()]))
         reply = await consumer.received()
-        ticks = calls.read_hub_result(calls.CALLS[Call.COPY_TICKS_RANGE], reply)
+        ticks = calls.read_hub_result(calls.CALLS[Call.COPY_TICKS_RANGE], reply).rows
 
         assert arguments_of(request) == (
             Call.COPY_TICKS_RANGE,
             {
                 "symbol": "EURUSD",
-                "date_from": BROKER_EPOCH,
-                "date_to": BROKER_EPOCH + 60,
+                "date_from": (BROKER_EPOCH) * NS,
+                "date_to": (BROKER_EPOCH + 60) * NS,
                 "flags": 1,
             },
         )
@@ -1162,83 +1167,36 @@ def floors_of(ranges: calls.Ranges) -> dict[Series, tuple[int, int]]:
     return {series: (entry.floor, entry.generation) for series, entry in ranges.series.items()}
 
 
-@pytest.fixture
-def ranges_store(tmp_path):
-    (tmp_path / "broker" / "ticks" / "EURUSD").mkdir(parents=True)
-    metadata = tmp_path / ".mt5-connector"
-    metadata.mkdir()
-    (metadata / "resync.json").write_text(
-        json.dumps(
-            {
-                "EURUSD": {
-                    "months": {},
-                    "outcome": "downloaded",
-                    "month": "",
-                    "reason": "",
-                }
-            }
-        )
-    )
-    return tmp_path
-
-
 def assert_ranges_facts(ranges):
     assert ranges.first_tick == UTC_EPOCH + 30
-    # The fixture has no tick files, so no store has appeared yet.
-    assert ranges.claimable_through == 0
-    assert ranges.resync_failure == ""
 
 
-@pytest.mark.parametrize("has_file", [False, True], ids=["empty-directory", "first-file"])
-def test_a_claimable_store_edge_appears_with_its_first_tick_file(ranges_store, has_file):
-    if has_file:
-        (ranges_store / "broker/ticks/EURUSD/202507.tkc").write_bytes(b"tick history")
-    resync = Resync(
-        CLOCK,
-        settings(history_store=ranges_store),
-        ready=lambda: False,
-        release=lambda symbol: True,
-        closed_at=lambda symbol: 0,
-        monotonic=lambda: 0,
-        request=lambda call, arguments: False,
-    )
-    edge = resync.claimable_through("EURUSD", UTC_EPOCH + 30, int(time.time()))
-    if has_file:
-        assert edge == 1_752_537_600
-    else:
-        assert edge == 0
+@pytest.mark.parametrize(
+    ("series", "timeframe", "close"),
+    [
+        (Series.M1, mirror.TIMEFRAME_M1, calendar.timegm((2026, 10, 31, 21, 1, 0))),
+        (Series.D1, mirror.TIMEFRAME_D1, calendar.timegm((2026, 11, 1, 22, 0, 0))),
+        (Series.W1, mirror.TIMEFRAME_W1, calendar.timegm((2026, 11, 7, 22, 0, 0))),
+    ],
+)
+async def test_a_bar_series_floor_names_its_first_close(series, timeframe, close):
+    hub, server, port = await run_hub()
+    async with verified(port) as spawner:
+        ea = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
+        consumer = await Consumer.connect(port)
+        opened = calendar.timegm((2026, 11, 1, 0, 0, 0))
+
+        _, ranges = await ranges_read(consumer, ea, 1, [(timeframe, opened)])
+
+        assert floors_of(ranges) == {series: (close, 1)}
+        await consumer.close()
+        await ea.close()
+        await spawner.close()
+    server.close()
 
 
-def test_the_ranges_answer_names_the_records_latest_failure(ranges_store):
-    path = ranges_store / ".mt5-connector" / "resync.json"
-    path.write_text(
-        json.dumps(
-            {
-                "EURUSD": {
-                    "months": {},
-                    "outcome": "failed",
-                    "month": "202507",
-                    "reason": "the measurement did not restore the month",
-                }
-            }
-        )
-    )
-    resync = Resync(
-        CLOCK,
-        settings(history_store=ranges_store),
-        ready=lambda: False,
-        release=lambda symbol: True,
-        closed_at=lambda symbol: 0,
-        monotonic=lambda: 0,
-        request=lambda call, arguments: False,
-    )
-    assert resync.failure("EURUSD") == "202507: the measurement did not restore the month"
-
-
-async def test_a_ranges_answer_is_stored_and_reaches_the_consumer_in_true_utc_by_generation(
-    ranges_store,
-):
-    hub, server, port = await run_hub(history_store=ranges_store)
+async def test_a_ranges_answer_is_stored_and_reaches_the_consumer_in_true_utc_by_generation():
+    hub, server, port = await run_hub()
     async with verified(port) as spawner:
         eurusd = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
         consumer = await Consumer.connect(port)
@@ -1260,8 +1218,8 @@ async def test_a_ranges_answer_is_stored_and_reaches_the_consumer_in_true_utc_by
         assert first.maxbars == 100_000
         assert list(first.series) == [Series.M1, Series.H1, Series.TICKS]
         assert floors_of(first) == {
-            Series.M1: (UTC_EPOCH + HOUR, 1),
-            Series.H1: (UTC_EPOCH, 1),
+            Series.M1: (UTC_EPOCH + HOUR + 60, 1),
+            Series.H1: (UTC_EPOCH + HOUR, 1),
             Series.TICKS: (UTC_EPOCH + 30, 1),
         }
         assert all(
@@ -1269,8 +1227,8 @@ async def test_a_ranges_answer_is_stored_and_reaches_the_consumer_in_true_utc_by
         )
         assert floors_of(again) == floors_of(first)
         assert floors_of(moved) == {
-            Series.M1: (UTC_EPOCH + 2 * HOUR, 2),
-            Series.H1: (UTC_EPOCH, 1),
+            Series.M1: (UTC_EPOCH + 2 * HOUR + 60, 2),
+            Series.H1: (UTC_EPOCH + HOUR, 1),
             Series.TICKS: (UTC_EPOCH + 30, 1),
         }
         for ranges in (first, again, moved):
@@ -1281,10 +1239,8 @@ async def test_a_ranges_answer_is_stored_and_reaches_the_consumer_in_true_utc_by
     server.close()
 
 
-async def test_a_ranges_answer_omitting_a_series_the_last_one_carried_no_longer_advertises_it(
-    ranges_store,
-):
-    hub, server, port = await run_hub(history_store=ranges_store)
+async def test_a_ranges_answer_omitting_a_series_the_last_one_carried_no_longer_advertises_it():
+    hub, server, port = await run_hub()
     async with verified(port) as spawner:
         eurusd = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
         consumer = await Consumer.connect(port)
@@ -1295,7 +1251,7 @@ async def test_a_ranges_answer_omitting_a_series_the_last_one_carried_no_longer_
         _, emptied = await ranges_read(consumer, eurusd, 2, [h1, ticks])
 
         assert floors_of(emptied) == {
-            Series.H1: (UTC_EPOCH, 1),
+            Series.H1: (UTC_EPOCH + HOUR, 1),
             Series.TICKS: (UTC_EPOCH + 30, 1),
         }
         assert_ranges_facts(emptied)
@@ -1305,10 +1261,8 @@ async def test_a_ranges_answer_omitting_a_series_the_last_one_carried_no_longer_
     server.close()
 
 
-async def test_a_series_back_in_a_ranges_answer_after_one_omitted_it_steps_its_generation(
-    ranges_store,
-):
-    hub, server, port = await run_hub(history_store=ranges_store)
+async def test_a_series_back_in_a_ranges_answer_after_one_omitted_it_steps_its_generation():
+    hub, server, port = await run_hub()
     async with verified(port) as spawner:
         eurusd = await FakeEa.connect(port, ChartRole.HISTORY, "EURUSD")
         consumer = await Consumer.connect(port)
@@ -1319,7 +1273,7 @@ async def test_a_series_back_in_a_ranges_answer_after_one_omitted_it_steps_its_g
         await ranges_read(consumer, eurusd, 2, [h1])
         _, back = await ranges_read(consumer, eurusd, 3, [h1, m1])
 
-        assert floors_of(back) == {Series.M1: (UTC_EPOCH, 2), Series.H1: (UTC_EPOCH, 1)}
+        assert floors_of(back) == {Series.M1: (UTC_EPOCH + 60, 2), Series.H1: (UTC_EPOCH + HOUR, 1)}
         assert_ranges_facts(back)
         await consumer.close()
         await eurusd.close()
@@ -1332,7 +1286,11 @@ async def test_a_window_starting_past_the_clocks_range_after_it_ends_is_refused_
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         consumer = await Consumer.connect(port)
-        window = {"symbol": "EURUSD", "date_from": 10**12, "date_to": UTC_EPOCH}
+        window = {
+            "symbol": "EURUSD",
+            "date_from": (UTC_EPOCH + 60) * NS,
+            "date_to": (UTC_EPOCH) * NS,
+        }
         if call is Call.COPY_RATES_RANGE:
             await consumer.ask(1, call, timeframe=mirror.TIMEFRAME_M1, **window)
         else:
@@ -1696,8 +1654,8 @@ async def test_a_bar_read_of_a_timeframe_no_series_serves_is_refused():
         Call.COPY_RATES_RANGE,
         symbol="EURUSD",
         timeframe=mirror.TIMEFRAME_MN1,
-        date_from=UTC_EPOCH,
-        date_to=UTC_EPOCH + 3_600,
+        date_from=(UTC_EPOCH) * NS,
+        date_to=(UTC_EPOCH + 3_600) * NS,
     )
 
     assert await consumer.received() == binary.Refusal(
@@ -1780,12 +1738,17 @@ async def _window_read(port, call, date_from, date_to, rows):
                 call,
                 symbol="EURUSD",
                 timeframe=mirror.TIMEFRAME_M1,
-                date_from=date_from,
-                date_to=date_to,
+                date_from=(date_from) * NS,
+                date_to=(date_to) * NS,
             )
         else:
             await consumer.ask(
-                1, call, symbol="EURUSD", date_from=date_from, date_to=date_to, flags=1
+                1,
+                call,
+                symbol="EURUSD",
+                date_from=(date_from) * NS,
+                date_to=(date_to) * NS,
+                flags=1,
             )
         request = await eurusd.request()
         await eurusd.send(answer(request.request_id, call, rows))
@@ -1793,7 +1756,7 @@ async def _window_read(port, call, date_from, date_to, rows):
         await consumer.close()
         await eurusd.close()
         await spawner.close()
-    return arguments_of(request)[1], calls.read_hub_result(calls.CALLS[call], reply)
+    return arguments_of(request)[1], calls.read_hub_result(calls.CALLS[call], reply).rows
 
 
 async def test_a_window_about_the_repeated_hour_is_read_across_every_broker_stamp_reading_into_it():
@@ -1809,10 +1772,10 @@ async def test_a_window_about_the_repeated_hour_is_read_across_every_broker_stam
         port, Call.COPY_RATES_RANGE, start, start + 30 * 60, [rates(stamp) for stamp in stamps]
     )
 
-    assert arguments["date_from"] <= broker_hour
-    assert arguments["date_to"] >= broker_hour + HOUR - 1
-    # Broker 08:10 and 08:50 read into the window, each at its first occurrence's true UTC.
-    assert bars["time"].tolist() == [AUTUMN + 5 * HOUR + 10 * 60, AUTUMN + 5 * HOUR + 50 * 60]
+    assert arguments["date_from"] <= broker_hour * NS
+    assert arguments["date_to"] >= (broker_hour + HOUR - 1) * NS
+    # The repeated stamps still read as their first occurrence; only the 05:51 close is inside.
+    assert bars["time"].tolist() == [AUTUMN + 5 * HOUR + 50 * 60]
     server.close()
 
 
@@ -1827,8 +1790,8 @@ async def test_a_window_about_the_skipped_hour_holds_the_records_stamped_in_it()
         port, Call.COPY_TICKS_RANGE, start, start + 10 * 60, [tick(stamp) for stamp in stamps]
     )
 
-    assert arguments["date_from"] <= SPRING + 9 * HOUR
-    assert arguments["date_to"] >= SPRING + 10 * HOUR + 10 * 60
+    assert arguments["date_from"] <= (SPRING + 9 * HOUR) * NS
+    assert arguments["date_to"] >= (SPRING + 10 * HOUR + 10 * 60) * NS
     assert ticks["time"].tolist() == [start + 5 * 60, start + 5 * 60]
     server.close()
 
@@ -1885,12 +1848,17 @@ async def test_a_window_invalid_in_true_utc_about_a_clock_change_is_refused_by_t
                 call,
                 symbol="EURUSD",
                 timeframe=mirror.TIMEFRAME_M1,
-                date_from=date_from,
-                date_to=date_to,
+                date_from=(date_from) * NS,
+                date_to=(date_to) * NS,
             )
         else:
             await consumer.ask(
-                1, call, symbol="EURUSD", date_from=date_from, date_to=date_to, flags=1
+                1,
+                call,
+                symbol="EURUSD",
+                date_from=(date_from) * NS,
+                date_to=(date_to) * NS,
+                flags=1,
             )
         reply = await consumer.received()
 
@@ -1898,8 +1866,8 @@ async def test_a_window_invalid_in_true_utc_about_a_clock_change_is_refused_by_t
         assert reply.error.message == message
         valid = {
             "symbol": "EURUSD",
-            "date_from": SPRING - 86_400,
-            "date_to": SPRING - 86_400 + 60,
+            "date_from": (SPRING - 86_400) * NS,
+            "date_to": (SPRING - 86_400 + 60) * NS,
         }
         if call is Call.COPY_RATES_RANGE:
             valid["timeframe"] = mirror.TIMEFRAME_M1
@@ -1911,8 +1879,8 @@ async def test_a_window_invalid_in_true_utc_about_a_clock_change_is_refused_by_t
             call,
             valid
             | {
-                "date_from": CLOCK.to_broker(SPRING - 86_400),
-                "date_to": CLOCK.to_broker(SPRING - 86_400 + 60),
+                "date_from": (CLOCK.to_broker(SPRING - 86_400)) * NS,
+                "date_to": (CLOCK.to_broker(SPRING - 86_400 + 60)) * NS,
             },
         )
         await consumer.close()
@@ -1934,8 +1902,8 @@ async def test_a_window_before_the_terminals_time_on_a_constant_offset_day_reach
     )
 
     assert (arguments["date_from"], arguments["date_to"]) == (
-        day + 10 * HOUR,
-        day + 10 * HOUR + 60,
+        (day + 10 * HOUR) * NS,
+        (day + 10 * HOUR + 60) * NS,
     )
     server.close()
 
@@ -1948,13 +1916,18 @@ async def test_a_range_reads_zero_bound_reaches_the_ea_as_zero(call):
 
     # 1970-01-02 00:00Z read on the broker's EST-based clock of that winter is broker 02:00.
     assert arguments["date_from"] == 0
-    assert arguments["date_to"] >= 86_400 + 2 * HOUR
+    assert arguments["date_to"] >= (86_400 + 2 * HOUR) * NS
     server.close()
 
 
 # ── Pacing ────────────────────────────────────────────────────────────────────
 
-TICKS_READ = {"symbol": "EURUSD", "date_from": UTC_EPOCH, "date_to": UTC_EPOCH + 60, "flags": 1}
+TICKS_READ = {
+    "symbol": "EURUSD",
+    "date_from": (UTC_EPOCH) * NS,
+    "date_to": (UTC_EPOCH + 60) * NS,
+    "flags": 1,
+}
 
 
 async def _paced(hub_settings, *, held=False, consumers=1):
@@ -2033,8 +2006,6 @@ def _record(call: Call, n: int):
 
 
 def _required(call: Call) -> dict:
-    """The call's required arguments and its window: the symbol EURUSD, every epoch the shared
-    one."""
     values = {}
     for argument in calls.CALLS[call].arguments:
         if argument.name == "symbol" or (
@@ -2043,6 +2014,11 @@ def _required(call: Call) -> dict:
             values[argument.name] = "EURUSD"
         elif argument.type is calls.ArgType.EPOCH:
             values[argument.name] = UTC_EPOCH
+        elif argument.type is calls.ArgType.EPOCH_NS:
+            if argument.name == "date_to":
+                values[argument.name] = (UTC_EPOCH + HOUR) * NS
+            else:
+                values[argument.name] = UTC_EPOCH * NS
         elif argument.name == "timeframe":
             values[argument.name] = mirror.TIMEFRAME_M1
         elif argument.required and argument.type is calls.ArgType.INTEGER:
@@ -2119,9 +2095,11 @@ async def _delivered(history: Peer, node: Peer, asked: int, parts: list[list]) -
 def _joined_ticks(node: Peer) -> list[int]:
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
     answers = [reply for reply in _replies(node) if isinstance(reply, binary.Answer)]
-    return calls.joined(row, [calls.read_hub_result(row, part) for part in answers])[
-        "time_msc"
-    ].tolist()
+    return (
+        calls.joined(row, [calls.read_hub_result(row, part) for part in answers])
+        .rows["time_msc"]
+        .tolist()
+    )
 
 
 async def test_a_fifty_part_answer_through_a_queue_of_two_arrives_whole_once_without_overflow():
@@ -2651,7 +2629,9 @@ async def _paced_rows(call: Call, arguments: dict, parts: list[list]):
         (k, k == len(parts) - 1) for k in range(len(parts))
     ]
     await _end(peers, tasks)
-    return calls.joined(row, [calls.read_hub_result(row, reply) for reply in answers])
+    return calls.typed(
+        row, calls.joined(row, [calls.read_hub_result(row, reply) for reply in answers])
+    )
 
 
 @pytest.mark.parametrize("empty_first", [False, True], ids=["split", "empty-converted-part"])
@@ -2673,13 +2653,13 @@ async def test_a_paced_bar_read_across_the_repeated_hour_joins_to_the_true_utc_r
     arguments = {
         "symbol": "EURUSD",
         "timeframe": mirror.TIMEFRAME_M1,
-        "date_from": start,
-        "date_to": start + 30 * 60,
+        "date_from": (start) * NS,
+        "date_to": (start + 30 * 60) * NS,
     }
 
     bars = await _paced_rows(Call.COPY_RATES_RANGE, arguments, parts)
 
-    assert bars["time"].tolist() == [AUTUMN + 5 * HOUR + 10 * 60, AUTUMN + 5 * HOUR + 50 * 60]
+    assert bars["time"].tolist() == [AUTUMN + 5 * HOUR + 50 * 60]
 
 
 async def test_a_paced_tick_read_across_the_skipped_hour_joins_to_the_true_utc_rows():
@@ -2688,7 +2668,12 @@ async def test_a_paced_tick_read_across_the_skipped_hour_joins_to_the_true_utc_r
     start = SPRING + 7 * HOUR
     parts = [[tick(SPRING + 9 * HOUR + 5 * 60)], [tick(SPRING + 9 * HOUR + 30 * 60)]]
     parts.append([tick(SPRING + 10 * HOUR + 5 * 60)])
-    arguments = {"symbol": "EURUSD", "date_from": start, "date_to": start + 10 * 60, "flags": 1}
+    arguments = {
+        "symbol": "EURUSD",
+        "date_from": (start) * NS,
+        "date_to": (start + 10 * 60) * NS,
+        "flags": 1,
+    }
 
     ticks = await _paced_rows(Call.COPY_TICKS_RANGE, arguments, parts)
 
@@ -2696,12 +2681,12 @@ async def test_a_paced_tick_read_across_the_skipped_hour_joins_to_the_true_utc_r
 
 
 async def test_the_largest_bar_part_reaches_its_node_whole_in_true_utc():
-    count = calls.PART_BYTES // binary.RATES.size
+    count = (calls.PART_BYTES - 20) // binary.RATES.size
     arguments = {
         "symbol": "EURUSD",
         "timeframe": mirror.TIMEFRAME_M1,
-        "date_from": SUMMER_UTC,
-        "date_to": SUMMER_UTC + 60 * count,
+        "date_from": (SUMMER_UTC) * NS,
+        "date_to": (SUMMER_UTC + 60 * count) * NS,
     }
     parts = [[rates(SUMMER_BROKER + 60 * n) for n in range(count)], [rates(SUMMER_BROKER)]]
 

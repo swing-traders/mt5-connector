@@ -82,7 +82,7 @@ async def symbols_for(session, count, control=None):
         json.loads(os.environ.get("MT5_CERT_EXCLUDED_SYMBOLS", "[]"))
     )
     if control is not None:
-        excluded.add(control.resync_symbol)
+        excluded.add(control.history_symbol)
         rows = await control.observations()
         excluded |= set(selected_symbols(rows)) | set(listed_charts(rows).values())
         now = time.time()
@@ -376,67 +376,34 @@ async def test_fifteen_closes_do_not_delay_a_fresh_open(live, throwaway, stray):
 
 
 @asynccontextmanager
-async def resync_then_fresh_publisher(session, throwaway):
-    """Checks that a fresh publisher opens and says hello after the body's first history read."""
-    assert_history_symbol(throwaway.resync_symbol)
+async def history_then_fresh_publisher(session, throwaway):
+    """Checks that a fresh publisher opens after the body's history read."""
+    assert_history_symbol(throwaway.history_symbol)
     fresh = (await symbols_for(session, 1, throwaway))[0]
     since = time.time()
     try:
-        unused = await throwaway.run(
-            "exec",
-            throwaway.container,
-            "python3",
-            "-c",
-            "import json,os,sys; "
-            "from mt5connector.server.settings import read_hub_settings; "
-            "root=read_hub_settings(os.environ).history_store; "
-            "record=root/'.mt5-connector/resync.json'; "
-            "print(json.dumps({'files':list(map(str,root.glob('*/ticks/'+sys.argv[1]+'/*.tkc'))),"
-            "'recorded':record.exists() and sys.argv[1] in json.loads(record.read_text())}))",
-            throwaway.resync_symbol,
-        )
-        prepared = json.loads(unused)
-        assert (
-            not prepared["files"] and not prepared["recorded"]
-        ), "the re-sync setup requires a symbol with no tick store or first-download record"
         yield
-        async with asyncio.timeout(SAFETY_TIMEOUT_S):
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: throwaway.logs(since),
-                    lambda text: f"re-sync of {throwaway.resync_symbol}:" in text
-                    and f"chart close pending: {ChartRole.HISTORY} {throwaway.resync_symbol}"
-                    in text,
-                    SAFETY_TIMEOUT_S,
-                    "the re-sync's history close",
-                ),
-            )
-            await session.subscribe(Subscription(Stream.TICKS, fresh))
-            await with_chart_service(
-                HUB_URL,
-                until(
-                    lambda: throwaway.logs(since),
-                    lambda text: f"the spawner opened the publisher chart of {fresh}" in text
-                    and f"publisher EA for {fresh} connected:" in text,
-                    SAFETY_TIMEOUT_S,
-                    "the unrelated publisher's chart-open acknowledgement and hello",
-                ),
-            )
-            snapshot = await throwaway.history_snapshot(throwaway.resync_symbol)
-            print(json.dumps({"after_first_download": snapshot}, sort_keys=True))
+        await session.subscribe(Subscription(Stream.TICKS, fresh))
+        await with_chart_service(
+            HUB_URL,
+            until(
+                lambda: throwaway.logs(since),
+                lambda text: f"the spawner opened the publisher chart of {fresh}" in text
+                and f"publisher EA for {fresh} connected:" in text,
+                SAFETY_TIMEOUT_S,
+                "the unrelated publisher's chart-open acknowledgement and hello",
+            ),
+        )
     finally:
         await unsubscribe(session, [fresh])
 
 
 async def fresh_publisher_after_history_read(live, throwaway):
     session, _ = live
-    async with resync_then_fresh_publisher(session, throwaway):
+    async with history_then_fresh_publisher(session, throwaway):
         ranges = await with_chart_service(
             HUB_URL,
-            session.deferring(
-                Call.RANGES, symbol=throwaway.resync_symbol, source=calls.Source.TERMINAL
-            ),
+            session.deferring(Call.RANGES, symbol=throwaway.history_symbol),
         )
         assert ranges.result.first_tick > 0, "the prepared history needs real ticks"
 
@@ -655,7 +622,7 @@ async def restart_loses_an_inflight_read_refuses_outage_and_replays_subscription
     try:
         await session.subscribe(Subscription(Stream.TICKS, SYMBOL))
         await publisher_ready(session, SYMBOL)
-        await ask(session, Call.RANGES, symbol=COLD_READ_SYMBOL, source=calls.Source.TERMINAL)
+        await ask(session, Call.RANGES, symbol=COLD_READ_SYMBOL)
     except BaseException:
         print(
             f"restart preparation failed for {SYMBOL!r} and {COLD_READ_SYMBOL!r}"
@@ -674,10 +641,9 @@ async def restart_loses_an_inflight_read_refuses_outage_and_replays_subscription
             session.request(
                 Call.COPY_TICKS_RANGE,
                 symbol=COLD_READ_SYMBOL,
-                date_from=now - 30 * DAY_S,
-                date_to=now,
+                date_from=(now - 30 * DAY_S) * 1_000_000_000,
+                date_to=now * 1_000_000_000,
                 flags=mirror.COPY_TICKS_INFO,
-                source=calls.Source.TERMINAL,
             )
         )
         await until(

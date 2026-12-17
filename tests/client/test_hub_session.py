@@ -1441,8 +1441,8 @@ async def test_an_undecodable_stream_frame_fails_nothing_and_the_session_answers
 # ── Pacing ────────────────────────────────────────────────────────────────────
 
 
-# The header version of the release before part pacing.
-UNPACED_VERSION = 2
+# The header version before history completion metadata.
+PREVIOUS_VERSION = 3
 
 
 def ticks_of(*msc):
@@ -1633,11 +1633,11 @@ async def test_a_command_cancelled_once_sent_is_not_cancelled_at_the_hub(hub, mo
 
 async def test_a_consumer_on_the_previous_wire_version_is_refused_at_its_hello(tmp_path):
     clock = BrokerClock(ZoneInfo("America/New_York"), timedelta(hours=7))
-    hub = Hub(clock, read_hub_settings({"MT5_HISTORY_STORE": str(tmp_path)}))
+    hub = Hub(clock, read_hub_settings({}))
     server = await serve_hub(hub, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     hello = binary.encode(binary.AdapterHello())
-    previous = bytes([UNPACED_VERSION]) + hello[1:]
+    previous = bytes([PREVIOUS_VERSION]) + hello[1:]
 
     async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
         await ws.send(previous)
@@ -1645,6 +1645,8 @@ async def test_a_consumer_on_the_previous_wire_version_is_refused_at_its_hello(t
         with pytest.raises(websockets.ConnectionClosed) as closed:
             await asyncio.wait_for(ws.recv(), 1)
 
-    assert refusal == binary.Refusal(f"offset 0: version {UNPACED_VERSION} is not {binary.VERSION}")
+    assert refusal == binary.Refusal(
+        f"offset 0: version {PREVIOUS_VERSION} is not {binary.VERSION}"
+    )
     assert closed.value.rcvd.code == 1002
     server.close()

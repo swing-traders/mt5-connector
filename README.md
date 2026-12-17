@@ -111,6 +111,8 @@ just lint
 just test
 ```
 
+The unit suite needs a C++17 compiler on a host with 64-bit `long`. It executes the EA's history functions with deterministic terminal doubles; the image build checks MQL5 syntax.
+
 ---
 
 ## Quick start
@@ -285,7 +287,7 @@ Its loads — NautilusTrader's `load_all_async` and `load_ids_async`, and `load_
 
 The data and execution clients run in NautilusTrader's `TradingNode`, and the node's instrument set is NT's own: each client loads what its `instrument_provider` config names, as NT's adapters do.
 
-The data client's history requests accept anything the terminal holds, including its live recording. They wait only while their symbol's months are deleted for re-sync, until its fresh measurement restores them. Catalog downloads retain the server-synced default and claim certified whole days.
+Warmup and ingest use the same closed-history admission. Each successful answer states its served boundary; loading defers without publishing an incomplete window. Live ticks remain unfiltered.
 
 - `build_mt5_node_config` makes both clients the node's default route and gives each its `InstrumentProviderConfig(load_ids=...)`: the data client the instruments the node reads, those it trades and those it follows; the execution client those it trades.
 - A client loads what its config names when it connects — its `load_ids`, or with `load_all=True` every symbol the terminal serves — with the symbols quoting the currency pairs their conversions need (`quoted_pairs()`); reading each opens its chart, of which the terminal holds at most `CHARTS_MAX` (100) at once. A config that names neither is refused at connect with `MT5ConfigError`.
@@ -375,13 +377,13 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 
 `mt5connector.client.instrument_type_for_symbol(entry)` takes one entry from the account EA's `SYMBOLS_GET` registry and returns the NautilusTrader instrument class its definition would build. It needs only `trade_calc_mode` and opens no chart. A mode the connector cannot type, or an entry missing that field, returns `None`, so a caller can omit that entry and continue listing the rest. Resolving an exact symbol through the definition builder retains its existing refusals.
 
-`mt5connector.client.history` reads history as coroutines on the hub session each is handed as its first argument, every epoch true-UTC seconds:
+`mt5connector.client.history` reads history as coroutines on the hub session each is handed as its first argument. Request bounds and completion boundaries are true-UTC nanoseconds:
 
-- `bars(session, symbol, series, first_open_s, last_open_s)` answers the bars of a `Series` opened in that window as a numpy array of `MqlRates`' fields and each bar's `time_close`; `ticks(session, symbol, start_s, end_s, flags=TickFlags.INFO)` the ticks of those seconds as the package's array; and `ranges(session, symbol)` the hub's `Ranges`: the terminal's `maxbars`, each series' `SeriesRange` floor, the first real tick's `first_tick`, the exclusive UTC-day edge `claimable_through` certified by the hub's re-sync record, and its latest `resync_failure`, empty after success.
-- Each takes keyword-only `source=Source.SERVER_SYNCED`, with `Source` in `wire.calls`. `syncing`, `not_ready` and `no_publisher` are retried after their delays, with no deadline of their own. Any other error is the hub's `HubAnswerError` raised — `InvalidWindow` for a window starting after the terminal's time — and an answer lost to the session's deadline or a reconnect raises `ResponseLost`.
-- The server-synced default sends no extra wire argument and waits for any due re-sync. `source=Source.TERMINAL` accepts the terminal's live recording and waits only from a re-sync's deletion until measurement restores the months. This changes the gate, not the returned rows or ranges fields. The data client uses `TERMINAL` in its three history paths; catalog providers use the default.
-- `opens_closing(series, first_close, last_close)` gives the opens a window of closes is read by, and `closing(rows, first_close, last_close)` keeps the bars closing in it.
-- A caller awaits one on its connection's session, on the loop the connection was connected on: `await history.bars(conn.session, "EURUSDm", Series.H1, first_open_s, last_open_s)`.
+- `bars(session, symbol, series, start_ns, end_ns)` and `ticks(session, symbol, start_ns, end_ns, flags=TickFlags.INFO)` take exact inclusive UTC nanosecond bounds and return `Answered`: typed arrays in `result`, the inclusive `served_through` boundary in nanoseconds, and `generated_minutes` as UTC minute opens in seconds. Bars are selected by their close; ticks by their own timestamp. Empty answers also state the boundary.
+- Bars are closed at the terminal's sampled time; ticks come from finished minutes. Real ticks must fit their M1 bar's bid range, endpoints and BID count, otherwise the entire minute uses the existing generator. Selection and caller bounds are applied afterward. The generated-minute list names only minutes whose generated ticks the answer actually returns.
+- `ranges(session, symbol)` returns the terminal's `maxbars`, each available `SeriesRange` floor and the first real tick's `first_tick`. A bar series' floor is its first bar's close, in true-UTC seconds; tick floors name the first available minute. Window reads do not require discovery first.
+- `syncing`, `not_ready` and `no_publisher` are retried after their delays until the caller cancels. Other errors are explicit. A catalog claim must lie within the boundary of a complete successful read. Generated-minute flags are answer metadata and are not catalog records.
+- A caller awaits one on its connection's session, on the loop the connection was connected on: `await history.bars(conn.session, "EURUSDm", Series.H1, start_ns, end_ns)`.
 
 ---
 
@@ -441,9 +443,9 @@ The live hub tier, `tests/live/`, runs against two running images' hubs on one a
 - every read the spawner and a publisher serve, and a deal read by its ticket;
 - the symbol's ticks and M1 bars;
 - a pending order whose expiration has passed, which the venue refuses, and a command for a symbol no publisher serves;
-- its history: the floors `ranges` reports against a bar read from 1970 and the first real tick, windows before the M1 floor, before the ticks' floor and in the daily lead-in, one starting after the terminal's time, a cold M1 window, a day of ticks from the ticks' floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
-- the era spread rule: minutes from the spread floor on and before the first real tick synthesised from their M1 bars with each bar's own spread; a positive-volume bar with no tick inside the tick era fails the read;
-- on the terminal whose `MaxBars` is capped, the one window over the span cap a capped frame allows, whole and as thirds, a wide read beginning at the M1 floor `ranges` reports or one period after it, and a day of ticks between the ticks' floor and the M1 floor, settled with no minute synthesised.
+- its history: the first closes `ranges` reports against available bar windows, the first available tick minute, the daily lead-in, a window starting after the terminal's time, a cold M1 window, a day of ticks from the tick floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
+- the generator: a bar-bearing minute with no real ticks is generated from its M1 bar with that bar's spread, including gaps inside the tick era; fitting real minutes stay unchanged;
+- on the terminal whose `MaxBars` is capped, a window from the first M1 close that `ranges` reports through the present, read whole and as thirds.
 
 ---
 

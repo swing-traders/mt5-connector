@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 from certification import (
-    COLD_READ_SYMBOL,
     Throwaway,
     chart_service,
     read_health,
@@ -167,7 +166,6 @@ def shared_spawner_terminal(directory):
                 "MT5_CERT_CONTAINER": name,
                 "MT5_CERT_NETWORK": network,
                 "MT5_CERT_PROBE_FILE": COMMON + "/connector-chart-probe.tsv",
-                "MT5_CERT_RESYNC_SYMBOL": COLD_READ_SYMBOL,
                 "MT5_CERT_RUNTIME": "podman",
             }.items():
                 patch.setenv(key, value)

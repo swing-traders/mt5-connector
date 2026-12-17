@@ -54,7 +54,6 @@ def probe_control(monkeypatch, tmp_path):
         "MT5_CERT_CONTAINER": "owned-test",
         "MT5_CERT_NETWORK": "owned-network",
         "MT5_CERT_PROBE_FILE": str(tmp_path / "probe.tsv"),
-        "MT5_CERT_RESYNC_SYMBOL": "",
         "MT5_CERT_RUNTIME": "podman",
     }.items():
         monkeypatch.setenv(key, value)
@@ -733,7 +732,7 @@ async def test_fresh_publisher_selection_excludes_the_history_symbols(monkeypatc
     )
     monkeypatch.setattr(hub_certification, "SYMBOL", "SPAWNER")
     control = SimpleNamespace(
-        resync_symbol="HISTORY",
+        history_symbol="HISTORY",
         observations=AsyncMock(return_value=[]),
         logs=AsyncMock(return_value=""),
     )
@@ -749,9 +748,6 @@ async def test_a_fresh_publisher_waits_for_its_open_and_hello_after_history(
     hello = "INFO publisher EA for OTHER connected: test-peer"
     log = "\n".join(
         [
-            f"INFO re-sync of {COLD_READ_SYMBOL}: due",
-            f"INFO chart close pending: history {COLD_READ_SYMBOL}",
-            f"INFO chart close answered: history {COLD_READ_SYMBOL}",
             hello if missing == "acknowledgement" else acknowledgement,
         ]
     )
@@ -765,11 +761,9 @@ async def test_a_fresh_publisher_waits_for_its_open_and_hello_after_history(
         subscribe=AsyncMock(),
     )
     control = SimpleNamespace(
-        resync_symbol=COLD_READ_SYMBOL,
+        history_symbol=COLD_READ_SYMBOL,
         container="owned-test",
-        run=AsyncMock(return_value='{"files": [], "recorded": false}'),
         logs=logs,
-        history_snapshot=AsyncMock(return_value={}),
     )
     monkeypatch.setattr(hub_certification, "symbols_for", AsyncMock(return_value=["OTHER"]))
     monkeypatch.setattr(hub_certification, "unsubscribe", AsyncMock())
@@ -1197,18 +1191,18 @@ async def test_same_symbol_backlog_is_held_until_the_fresh_open_is_acknowledged(
     assert {row.symbol for row in rows if row.event is ProbeEvent.CHART_GONE} == {*old, "FRESH"}
 
 
-@pytest.mark.parametrize("case", ["cold-read", "re-sync", "first-tick"])
+@pytest.mark.parametrize("case", ["cold-read", "history-open", "first-tick"])
 async def test_a_history_case_refuses_a_symbol_outside_the_history_pair(monkeypatch, case):
     session = SimpleNamespace(deferring=AsyncMock(), request=AsyncMock())
-    control = SimpleNamespace(resync_symbol="USDJPY.a", run=AsyncMock())
+    control = SimpleNamespace(history_symbol="USDJPY.a", run=AsyncMock())
     monkeypatch.setenv("MT5_CERT_FIRST_TICK_SYMBOL", "USDJPY.a")
     monkeypatch.setenv("MT5_CERT_FIRST_TICK_FROM_MSC", "1")
     if case == "cold-read":
         reading = history_busy.cold_symbol(session, control, "USDJPY.a")
-    elif case == "re-sync":
+    elif case == "history-open":
         reading = hub_certification.fresh_publisher_after_history_read((session, object()), control)
     else:
-        reading = first_tick.the_stores_first_tick_is_measured_against_the_m1_frame(
+        reading = first_tick.the_stores_first_tick_matches_the_native_read(
             (session, object()), control
         )
     with pytest.raises(AssertionError, match="reads history only on ACX.MAD, ARM.NAS.a"):

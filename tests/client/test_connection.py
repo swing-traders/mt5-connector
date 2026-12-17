@@ -372,10 +372,13 @@ class TestSession:
         hub.answers[Call.COPY_RATES_RANGE] = [bars]
         conn = await connect()
 
-        read = await history.bars(conn.session, "X", Series.M1, NINE, NINE + 179)
+        read = await history.bars(
+            conn.session, "X", Series.M1, NINE * 1_000_000_000, (NINE + 180) * 1_000_000_000
+        )
 
-        assert read.dtype == np.dtype(list(BARS.dtype))
-        assert read.tolist() == bars.tolist()
+        assert read.result.dtype == np.dtype(list(BARS.dtype))
+        assert read.result.tolist() == bars.tolist()
+        assert read.served_through == (NINE + 180) * 1_000_000_000
 
     async def test_a_read_raises_what_the_hub_answered(self, hub, connect):
         hub.answers[Call.COPY_RATES_RANGE] = [
@@ -384,7 +387,9 @@ class TestSession:
         conn = await connect()
 
         with pytest.raises(InvalidWindow):
-            await history.bars(conn.session, "X", Series.M1, NINE, NINE)
+            await history.bars(
+                conn.session, "X", Series.M1, NINE * 1_000_000_000, NINE * 1_000_000_000
+            )
 
     def test_the_session_of_a_connection_not_connected_is_refused(self, config):
         conn = MT5Connection(config)

@@ -9,6 +9,7 @@ import websockets
 
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import FrameKind, Reader, Writer
+from mt5connector.server.wire.history_result import HistoryRows
 from mt5connector.server.wire.push_wire import ChartRole, CommandKind, CommandSide, Role
 
 _RATES = np.dtype(list(mirror.RATES.dtype))
@@ -128,6 +129,10 @@ def ea_result(call: calls.Call, value):
     """The count and bytes of an EA's answer part: rows as the EA packs them, and a ranges answer,
     `value` its MaxBars and its (timeframe, floor) pairs, as the MaxBars then each pair."""
     row = calls.CALLS[call]
+    boundary = 2_000_000_000_000_000_000
+    history = value if isinstance(value, HistoryRows) else HistoryRows(value, boundary)
+    if row.shape in (calls.Shape.RATES, calls.Shape.TICKS):
+        value = history.rows
     if row.shape is calls.Shape.RATES:
         rows = np.array([tuple(r[name] for name in mirror.RATES.names) for r in value], _RATES)
         count, body = len(rows), rows.tobytes()
@@ -145,6 +150,15 @@ def ea_result(call: calls.Call, value):
         count, body = len(floors), writer.payload()
     else:
         count, body = calls.write_result(row, value)
+    if row.shape in (calls.Shape.RATES, calls.Shape.TICKS):
+        writer = Writer()
+        writer.i64(2_000_000_000)
+        writer.i64(history.served_through)
+        writer.u32(len(history.generated_minutes))
+        for minute in history.generated_minutes:
+            writer.i64(minute)
+        writer.raw(body)
+        body = writer.payload()
     return count, body
 
 

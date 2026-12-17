@@ -4,7 +4,6 @@ connection double driving the handler directly, and EAs relaying live server-tim
 import asyncio
 import contextlib
 import json
-import os
 import time
 import urllib.error
 import urllib.request
@@ -17,7 +16,7 @@ from ea_wire import FakeEa, encode_ea
 from mirror_samples import CLOCK
 
 from mt5connector.server import hub_requests, ws_server
-from mt5connector.server.settings import HubSettings, read_hub_settings
+from mt5connector.server.settings import HubSettings
 from mt5connector.server.wire import binary, calls
 from mt5connector.server.wire.push_wire import ChartRole
 from mt5connector.server.ws_server import Hub, serve_hub
@@ -44,11 +43,6 @@ def settings(**overrides) -> HubSettings:
         "consumer_queue_bound": 10_000,
         "ea_queue_bound": 10_000,
         "pending_bound": 1_000,
-        "resync_hour": 1,
-        "resync_reopen_seconds": 600,
-        "history_store": read_hub_settings(
-            {"MT5_HISTORY_STORE": os.environ["MT5_HISTORY_STORE"]}
-        ).history_store,
         "order_timing": False,
     }
     return HubSettings(**(defaults | overrides))

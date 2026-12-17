@@ -29,6 +29,7 @@ from nautilus_trader.core.nautilus_pyo3 import (
     WebSocketConfig,
 )
 
+from mt5connector.client.answers import Answered
 from mt5connector.client.constants import RECONNECT_MULTIPLIER
 from mt5connector.client.errors import (
     Deferred,
@@ -49,6 +50,7 @@ from mt5connector.client.errors import (
 )
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind
+from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import bar_series
 from mt5connector.wire.push_wire import PING_INTERVAL_S, Subscription, TransactionType
 
@@ -76,15 +78,6 @@ class _SendErrorKind(StrEnum):
     WRITE_FAILED = "write failed"
     WRITE_TIMED_OUT = "write timed out"
     COMPLETION_LOST = "completion lost"
-
-
-@dataclass(frozen=True)
-class Answered:
-    """A request's result, typed as the registry gives it, and the MQL5 error its answer folds
-    in."""
-
-    result: object
-    last_error: int
 
 
 @dataclass
@@ -441,7 +434,16 @@ class HubSession:
                 flight.parts.append(calls.read_hub_result(flight.row, answer))
                 if answer.last:
                     joined = calls.joined(flight.row, flight.parts)
-                    answered = Answered(calls.typed(flight.row, joined), answer.last_error)
+                    result = calls.typed(flight.row, joined)
+                    if isinstance(joined, HistoryRows):
+                        answered = Answered(
+                            result,
+                            answer.last_error,
+                            joined.served_through,
+                            joined.generated_minutes,
+                        )
+                    else:
+                        answered = Answered(result, answer.last_error)
             except binary.CodecError as failure:
                 self._end(answer.request_id)
                 _fail(flight, ProtocolError(f"hub session: {failure}"))

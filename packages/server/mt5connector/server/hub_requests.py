@@ -4,14 +4,11 @@ produces it.
 State: each pending request under the hub's own id, and under its consumer's id for it — the
 consumer that asked it, none once that consumer left; the call it asks; the EA; its deadline and the
 timer armed for it, none while a part of it awaits confirmation; how long a busy said its EA would
-wait; the next answer part expected, the conversion its parts go through, its source and whether it
-joined the symbol's first download; the part passed on and not yet confirmed, whether its write to
-the consumer completed and whether the consumer's receipt arrived; whether its last part is passed
-on; its part queued and not yet written, its busy notice queued and not yet sent, and its credit
-queued to its EA and not yet written. A request
-leaves on its last part's confirmation, on an error, on its deadline, on its cancellation and when
-its EA leaves before its last part; whatever its EA sends for it after that is dropped with a
-warning. Nothing is persisted."""
+wait; the next answer part expected and the conversion its parts go through; the part passed on
+and not yet confirmed, whether its write completed and its receipt arrived; whether its last part
+is passed on; its queued part, busy notice and credit. A request leaves on its last part's
+confirmation, an error, its deadline, cancellation or its EA leaving before its last part.
+Later answers are dropped with a warning. Nothing is persisted."""
 
 import asyncio
 import logging
@@ -19,7 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from mt5connector.server.hub_utc import Results
+from mt5connector.server.hub_history import Results
 from mt5connector.server.wire import calls
 
 logger = logging.getLogger(__name__)
@@ -40,8 +37,6 @@ class Pending:
     timer: asyncio.TimerHandle | None = None
     busy_until: float | None = None
     next_part: int = 0
-    first_download: bool = False
-    source: calls.Source = calls.Source.SERVER_SYNCED
     held: int | None = None
     written: bool = False
     received: bool = False

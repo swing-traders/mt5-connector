@@ -63,8 +63,8 @@ async def test_pacing_history_answers_b_while_a_withholds_its_receipt(scenario):
     window = {
         "symbol": COLD_READ_SYMBOL,
         "timeframe": mirror.TIMEFRAME_M1,
-        "date_from": end - 365 * DAY_S,
-        "date_to": end,
+        "date_from": (end - 365 * DAY_S) * 1_000_000_000,
+        "date_to": end * 1_000_000_000,
     }
     expected = (
         await with_chart_service(url, synced(session, calls.Call.COPY_RATES_RANGE, **window))
@@ -72,11 +72,14 @@ async def test_pacing_history_answers_b_while_a_withholds_its_receipt(scenario):
     assert len(expected) > calls.PART_BYTES // binary.RATES.size, len(expected)
     async with held_part(url, calls.Call.COPY_RATES_RANGE, **window) as (reader, first):
         assert not first.last, first
-        narrow = {**window, "date_from": end - DAY_S}
+        narrow = {**window, "date_from": (end - DAY_S) * 1_000_000_000}
         b = (
             await with_chart_service(url, synced(session, calls.Call.COPY_RATES_RANGE, **narrow))
         ).result
-        np.testing.assert_array_equal(b, expected[expected["time"] >= narrow["date_from"]])
+        closes = expected["time_close"].astype(object) * 1_000_000_000
+        np.testing.assert_array_equal(
+            b, expected[(closes >= narrow["date_from"]) & (closes <= narrow["date_to"])]
+        )
         # An answer on A's connection is an ordering barrier; another part of request 1 fails.
         await request(reader, 2, calls.Call.ACCOUNT_INFO)
         barrier = await answer(reader, 2)

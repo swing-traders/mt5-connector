@@ -61,10 +61,7 @@ async def next_request(ea: FakeEa, call: Call):
 
 @pytest.fixture
 async def hub_with_eas(tmp_path, monkeypatch):
-    monkeypatch.setenv("MT5_HISTORY_STORE", str(tmp_path))
-    bound = read_hub_settings(
-        {"MT5_HUB_PENDING_BOUND": PENDING_BOUND, "MT5_HISTORY_STORE": str(tmp_path)}
-    ).pending_bound
+    bound = read_hub_settings({"MT5_HUB_PENDING_BOUND": PENDING_BOUND}).pending_bound
     hub, server, port = await run_hub(pending_bound=bound)
     async with verified(port) as spawner:
         account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")

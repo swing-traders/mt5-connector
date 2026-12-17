@@ -54,8 +54,9 @@ async def cold_symbol(session, control, symbol):
             "python3",
             "-c",
             "import json,os,sys; "
-            "from mt5connector.server.settings import read_hub_settings; "
-            "root=read_hub_settings(os.environ).history_store; symbol=sys.argv[1]; "
+            "from pathlib import Path; "
+            "root=Path(os.environ['WINEPREFIX'])/'drive_c/Program Files/MetaTrader 5/Bases'; "
+            "symbol=sys.argv[1]; "
             "print(json.dumps({'ticks':list(map(str,root.glob('*/ticks/'+symbol+'/*.tkc'))),"
             "'bars':list(map(str,root.glob('*/history/'+symbol+'/*')))}))",
             symbol,

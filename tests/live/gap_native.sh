@@ -36,7 +36,6 @@ cp /job/input/native-*.csv "$td/MQL5/Files/"
 case "$PROBE_MODE" in
     install) ;;
     read) : >"$td/MQL5/Files/read-only.marker" ;;
-    reload) : >"$td/MQL5/Files/reload.marker" ;;
     *) echo CUSTOM_PROBE_MODE_INVALID; exit 2 ;;
 esac
 (

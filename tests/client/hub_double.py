@@ -8,6 +8,7 @@ from websockets.exceptions import ConnectionClosed
 
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import Sender
+from mt5connector.wire.history_result import HistoryRows
 
 
 def tick_rows(*records):
@@ -83,7 +84,12 @@ class HubDouble:
                 binary.encode(binary.Answer(request.request_id, 0, True, 0, error=answer))
             )
         else:
-            count, body = calls.write_result(calls.CALLS[calls.Call(request.call)], answer)
+            row = calls.CALLS[calls.Call(request.call)]
+            if row.shape in (calls.Shape.RATES, calls.Shape.TICKS) and isinstance(
+                answer, np.ndarray
+            ):
+                answer = HistoryRows(answer, calls.decode_arguments(row, request)["date_to"])
+            count, body = calls.write_result(row, answer)
             await ws.send(binary.encode(binary.Answer(request.request_id, 0, True, 0, count, body)))
 
     async def push(self, frame):
@@ -102,7 +108,10 @@ class HubDouble:
         ]
 
     async def answer(self, request: binary.Request, value, *, part=0, last=True, last_error=0):
-        count, body = calls.write_result(calls.CALLS[calls.Call(request.call)], value)
+        row = calls.CALLS[calls.Call(request.call)]
+        if row.shape in (calls.Shape.RATES, calls.Shape.TICKS) and isinstance(value, np.ndarray):
+            value = HistoryRows(value, calls.decode_arguments(row, request)["date_to"])
+        count, body = calls.write_result(row, value)
         await self.push(binary.Answer(request.request_id, part, last, last_error, count, body))
 
     async def fail(self, request: binary.Request, error: binary.AnswerError, last_error=0):

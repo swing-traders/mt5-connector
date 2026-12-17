@@ -13,7 +13,7 @@ import test_history_busy as history_busy
 import test_hub_certification as certification_cases
 from certification import COLD_READ_SYMBOL, synced, until, with_chart_service
 from test_first_tick import (
-    the_stores_first_tick_is_measured_against_the_m1_frame as native_first_tick_case,
+    the_stores_first_tick_matches_the_native_read as native_first_tick_case,
 )
 from test_hub_live import CLOCK
 from test_spawner_live import scenario as scenario
@@ -30,7 +30,7 @@ async def test_cold_production_first_tick_matches_native_oracle(scenario, monkey
     try:
         symbol = COLD_READ_SYMBOL
         since = time.time()
-        async with certification_cases.resync_then_fresh_publisher(session, control):
+        async with certification_cases.history_then_fresh_publisher(session, control):
             await history_busy.a_cold_measurement_answers_with_bounded_busy(observed, control)
             answer = await with_chart_service(
                 url, synced(observed, calls.Call.RANGES, symbol=symbol)

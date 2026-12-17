@@ -53,6 +53,7 @@ from mt5connector.client.parsing import venue_series
 from mt5connector.client.providers import MT5InstrumentProvider
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind
+from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import BARS
 from mt5connector.wire.push_wire import Stream, Subscription
 
@@ -120,9 +121,12 @@ class NodeHub(HubDouble):
         elif call is Call.RANGES:
             return calls.Ranges(100_000, {})
         elif call is Call.COPY_RATES_RANGE:
-            return np.array(
-                [(NOW_S - 120, 1.085, 1.09, 1.08, 1.088, 10, 2, 0, NOW_S - 60)],
-                dtype=np.dtype(list(BARS.dtype)),
+            return HistoryRows(
+                np.array(
+                    [(NOW_S - 120, 1.085, 1.09, 1.08, 1.088, 10, 2, 0, NOW_S - 60)],
+                    dtype=np.dtype(list(BARS.dtype)),
+                ),
+                arguments["date_to"],
             )
         else:
             raise AssertionError(f"no answer for {call.name}")

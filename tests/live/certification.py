@@ -289,7 +289,7 @@ class Throwaway:
         self.control_file = str(
             PurePosixPath(self.probe_file).with_name("connector-chart-probe.commands.tsv")
         )
-        self.resync_symbol = os.environ["MT5_CERT_RESYNC_SYMBOL"]
+        self.history_symbol = COLD_READ_SYMBOL
         self.runtime = (
             os.environ.get("MT5_CERT_RUNTIME") or shutil.which("docker") or shutil.which("podman")
         )
@@ -536,24 +536,6 @@ class Throwaway:
             lambda log: f"chart probe: log boundary {boundary.token}" in log,
             SAFETY_TIMEOUT_S,
             "delivery of the terminal journal boundary",
-        )
-
-    async def history_snapshot(self, symbol):
-        return json.loads(
-            await self.run(
-                "exec",
-                self.container,
-                "python3",
-                "-c",
-                "import json,os,sys; "
-                "from mt5connector.server.settings import read_hub_settings; "
-                "root=read_hub_settings(os.environ).history_store; "
-                "record=root/'.mt5-connector/resync.json'; "
-                "print(json.dumps({'symbol':sys.argv[1],"
-                "'files':sorted(map(str,root.glob('*/ticks/'+sys.argv[1]+'/*.tkc'))),"
-                "'resync':json.loads(record.read_text()) if record.exists() else None}))",
-                symbol,
-            )
         )
 
     async def cut_network(self):

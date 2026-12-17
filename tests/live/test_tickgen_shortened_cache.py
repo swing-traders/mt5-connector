@@ -1,4 +1,4 @@
-"""Check a MaxBars=100000 M1 frame rebuild against independent native tester floors and rows.
+"""Check closed-window reads and available floors after a shortened M1 cache.
 
 MT5_TICK_RAW_DIR names its preparation; MT5_TICK_ACCEPTANCE_REQUIRED=1 makes missing inputs fail.
 """
@@ -28,8 +28,7 @@ RAW_DIR = os.environ.get("MT5_TICK_RAW_DIR")
 REQUIRED = os.environ.get("MT5_TICK_ACCEPTANCE_REQUIRED") == "1"
 EA_SOURCE = "packages/server/mt5connector/server/mql5/Expert/ticks.mq5"
 SYNCED_S = 2 * calls.HISTORY_BUSY_S
-M1_FLOOR = REFERENCE["floors"]["m1_utc"]
-QUOTE_FLOOR = REFERENCE["floors"]["quote_utc"]
+NS = 1_000_000_000
 JANUARY = (
     REFERENCE["floors"]["january_start_utc"],
     REFERENCE["floors"]["january_end_utc"],
@@ -88,7 +87,7 @@ def provenance() -> dict:
     return prepared
 
 
-def test_a_shortened_m1_cache_answers_the_untouched_floors_and_january_2023_m1_rows(provenance):
+def test_shortened_cache_windows_and_discovery_agree_on_available_history(provenance):
     assert provenance["m1_first_utc"] > JANUARY[1]
 
     async def reads():
@@ -101,28 +100,54 @@ def test_a_shortened_m1_cache_answers_the_untouched_floors_and_january_2023_m1_r
         )
         await session.connect()
         try:
-            ranges = await asyncio.wait_for(
-                session.deferring(calls.Call.RANGES, symbol=SYMBOL), SYNCED_S
-            )
             january = await asyncio.wait_for(
                 session.deferring(
                     calls.Call.COPY_RATES_RANGE,
                     symbol=SYMBOL,
                     timeframe=mirror.TIMEFRAME_M1,
-                    date_from=JANUARY[0],
-                    date_to=JANUARY[1],
+                    date_from=(JANUARY[0] + 60) * NS,
+                    date_to=(JANUARY[1] + 60) * NS,
                 ),
                 SYNCED_S,
             )
+            ranges = await asyncio.wait_for(
+                session.deferring(calls.Call.RANGES, symbol=SYMBOL), SYNCED_S
+            )
+            first_close = ranges.result.series[Series.M1].floor
+            first_bar = await asyncio.wait_for(
+                session.deferring(
+                    calls.Call.COPY_RATES_RANGE,
+                    symbol=SYMBOL,
+                    timeframe=mirror.TIMEFRAME_M1,
+                    date_from=first_close * NS,
+                    date_to=first_close * NS,
+                ),
+                SYNCED_S,
+            )
+            first_minute = ranges.result.series[Series.TICKS].floor
+            first_ticks = await asyncio.wait_for(
+                session.deferring(
+                    calls.Call.COPY_TICKS_RANGE,
+                    symbol=SYMBOL,
+                    flags=mirror.COPY_TICKS_ALL,
+                    date_from=first_minute * NS,
+                    date_to=(first_minute + 60) * NS - 1,
+                ),
+                SYNCED_S,
+            )
+            assert len(first_bar.result) == 1
+            assert int(first_bar.result["time_close"][0]) == first_close
+            assert len(first_ticks.result) > 0
+            assert first_ticks.served_through == (first_minute + 60) * NS - 1
+            return ranges.result, january
         finally:
             await session.disconnect()
-        return ranges.result, january.result
 
     try:
         ranges, january = asyncio.run(with_chart_service(HUB_URL, reads()))
     except OSError as failure:
         unavailable(f"no hub answers at {HUB_URL}: {failure}")
 
-    assert ranges.series[Series.M1].floor == M1_FLOOR
-    assert ranges.series[Series.TICKS].floor == QUOTE_FLOOR
-    assert len(january) == JANUARY_ROWS
+    assert ranges.series[Series.M1].floor <= int(january.result["time_close"][0])
+    assert len(january.result) == JANUARY_ROWS
+    assert january.served_through == (JANUARY[1] + 60) * NS

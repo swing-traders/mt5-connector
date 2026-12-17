@@ -1,11 +1,14 @@
 """The hub's call registry: the calls, who serves each and under which deadline, their arguments and
 answers on the wire, and the results a session hands back."""
 
+import struct
+
 import numpy as np
 import pytest
 
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import CodecError, Writer
+from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import BARS, TICK_TIMEFRAME, Series
 from mt5connector.wire.push_wire import (
     ChartRole,
@@ -154,16 +157,16 @@ def test_a_command_waits_under_the_command_deadline_the_history_under_its_own_th
             [
                 ("symbol", ArgType.STRING, True),
                 ("timeframe", ArgType.INTEGER, True),
-                ("date_from", ArgType.EPOCH, True),
-                ("date_to", ArgType.EPOCH, True),
+                ("date_from", ArgType.EPOCH_NS, True),
+                ("date_to", ArgType.EPOCH_NS, True),
             ],
         ),
         (
             Call.COPY_TICKS_RANGE,
             [
                 ("symbol", ArgType.STRING, True),
-                ("date_from", ArgType.EPOCH, True),
-                ("date_to", ArgType.EPOCH, True),
+                ("date_from", ArgType.EPOCH_NS, True),
+                ("date_to", ArgType.EPOCH_NS, True),
                 ("flags", ArgType.INTEGER, True),
             ],
         ),
@@ -256,22 +259,13 @@ def test_a_calls_arguments_travel_by_their_wire_types(call, arguments):
     ] == arguments
 
 
-@pytest.mark.parametrize("call", [Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE, Call.RANGES])
-def test_a_hub_argument_travels_after_the_eas_and_never_reaches_a_row_the_ea_reads(call):
-    row = calls.CALLS[call]
-    arguments = {"symbol": "EURUSD"}
-    if call is Call.COPY_RATES_RANGE:
-        arguments |= {"timeframe": 1, "date_from": 100, "date_to": 200}
-    elif call is Call.COPY_TICKS_RANGE:
-        arguments |= {"date_from": 100, "date_to": 200, "flags": 1}
-    ea_count, ea_body = calls.encode_arguments(row, arguments)
-    count, body = calls.encode_arguments(row, arguments | {"source": calls.Source.TERMINAL})
-    decoded = calls.decode_arguments(row, binary.Request(1, call, count, body))
-    assert decoded == arguments | {"source": calls.Source.TERMINAL}
-    assert row.hub_arguments == (calls.Argument("source", calls.ArgType.INTEGER, False),)
-    assert len(row.arguments) == ea_count
-    assert body[: len(ea_body)] == ea_body
-    assert body[len(ea_body)] == len(row.arguments)
+@pytest.mark.parametrize("flags", [0, 3, 4, -2])
+def test_an_integer_tick_selection_travels_unchanged(flags):
+    row = calls.CALLS[Call.COPY_TICKS_RANGE]
+    arguments = {"symbol": "X", "date_from": 1, "date_to": 2, "flags": flags}
+    count, body = calls.encode_arguments(row, arguments)
+
+    assert calls.decode_arguments(row, binary.Request(1, row.call, count, body)) == arguments
 
 
 @pytest.mark.parametrize(
@@ -540,6 +534,8 @@ def test_an_intent_naming_a_kind_no_member_has_is_refused_on_arrival():
 
 
 def _answer(call, value, *, part=0, last=True):
+    if call in (Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE):
+        value = HistoryRows(value, 0)
     count, body = calls.write_result(calls.CALLS[call], value)
     return binary.Answer(1, part, last, 0, count, body)
 
@@ -670,7 +666,7 @@ def test_tick_rows_in_parts_join_into_one_array():
         calls.read_hub_result(row, _answer(Call.COPY_TICKS_RANGE, ticks(3_000))),
     ]
 
-    joined = calls.joined(row, parts)
+    joined = calls.joined(row, parts).rows
 
     assert joined.dtype == _TICKS
     assert joined["time_msc"].tolist() == [1_000, 2_000, 3_000]
@@ -680,7 +676,7 @@ def test_bars_reach_a_consumer_with_their_close():
     row = calls.CALLS[Call.COPY_RATES_RANGE]
     bars = np.array([(60, 1.0, 1.1, 0.9, 1.05, 3, 1, 0, 120)], dtype=_BARS)
 
-    value = calls.read_hub_result(row, _answer(Call.COPY_RATES_RANGE, bars))
+    value = calls.read_hub_result(row, _answer(Call.COPY_RATES_RANGE, bars)).rows
 
     assert value.dtype == _BARS
     assert value[["time", "time_close"]].tolist() == [(60, 120)]
@@ -734,15 +730,18 @@ def test_a_struct_result_of_two_records_is_refused():
 
 
 @pytest.mark.parametrize("last", [True, False], ids=["last", "before-the-last"])
-def test_a_part_of_an_eas_history_read_is_its_rows_alone(last):
+def test_a_part_of_an_eas_history_read_preserves_rows_and_rejects_trailing_bytes(last):
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
     rows = ticks(5_000)
 
-    held = calls.read_ea_result(row, binary.Answer(1, 0, last, 0, 1, rows.tobytes()))
+    prefix = struct.pack("<qqI", 2_000_000_000, 5999, 0)
+    held = calls.read_ea_result(row, binary.Answer(1, 0, last, 0, 1, prefix + rows.tobytes())).rows
 
     assert held["time_msc"].tolist() == [5_000]
     with pytest.raises(CodecError, match="1 bytes past the end"):
-        calls.read_ea_result(row, binary.Answer(1, 0, last, 0, 1, rows.tobytes() + b"\x00"))
+        calls.read_ea_result(
+            row, binary.Answer(1, 0, last, 0, 1, prefix + rows.tobytes() + b"\x00")
+        )
 
 
 def _ea_ranges(
@@ -779,14 +778,12 @@ def test_an_eas_ranges_answer_carries_the_first_real_tick_after_maxbars():
     assert held.floors == {Series.TICKS: 1_500_000_000}
 
 
-def test_ranges_carry_the_download_bound_and_failure_beside_the_tick_era():
+def test_ranges_carry_the_first_real_tick_beside_available_floors():
     row = calls.CALLS[Call.RANGES]
     value = calls.Ranges(
         100_000,
         {Series.TICKS: calls.SeriesRange(1_500_000_000, 1_752_570_000, 1)},
         first_tick=1_600_000_000,
-        claimable_through=1_752_537_600,
-        resync_failure="202611: the month did not return",
     )
 
     assert calls.read_hub_result(row, _answer(Call.RANGES, value)) == value

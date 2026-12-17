@@ -1,7 +1,7 @@
 """The every-tick generator's historical acceptance against the candidate hub tests/live/
 prepare_tickgen.py starts: the tester's exported weeks, a doji read alone, the venue's real ticks,
-and a later tickless minute rejected inside the tick era. MT5_TICK_EXPORT_DIR and MT5_TICK_RAW_DIR
-name the tester lane's inputs; MT5_GAP_PREPARED_DIR names the reloaded custom-symbol input.
+and a later tickless minute generated inside the tick era. MT5_TICK_EXPORT_DIR and MT5_TICK_RAW_DIR
+name the tester lane's inputs; MT5_GAP_PREPARED_DIR names the installed custom-symbol input.
 MT5_TICK_ACCEPTANCE_REQUIRED=1 fails a case whose inputs or hub are missing instead of skipping it.
 """
 
@@ -26,7 +26,6 @@ from tickgen_reference import REFERENCE
 
 from functional.categories import Category
 from mt5connector.client.config import MT5Config
-from mt5connector.client.errors import EaError
 from mt5connector.client.hub import HubSession
 from mt5connector.wire import calls, mirror
 from mt5connector.wire.broker_clock import BrokerClock
@@ -39,6 +38,7 @@ RAW_DIR = os.environ.get("MT5_TICK_RAW_DIR")
 REQUIRED = os.environ.get("MT5_TICK_ACCEPTANCE_REQUIRED") == "1"
 CLOCK = BrokerClock(ZoneInfo("America/New_York"), timedelta(hours=7))
 EA_SOURCE = "packages/server/mt5connector/server/mql5/Expert/ticks.mq5"
+NS = 1_000_000_000
 MINUTE_S = 60
 WEEK_S = 7 * 86_400
 # How long one history read may stay deferred while the candidate's history EA reads.
@@ -198,21 +198,21 @@ async def m1(session: HubSession, start: int, end: int):
             calls.Call.COPY_RATES_RANGE,
             symbol=SYMBOL,
             timeframe=mirror.TIMEFRAME_M1,
-            date_from=start,
-            date_to=end,
+            date_from=(start + MINUTE_S) * NS,
+            date_to=(end + MINUTE_S) * NS,
         ),
         SYNCED_S,
     )
     return answered.result
 
 
-async def every_tick(session: HubSession, start: int, end: int):
+async def every_tick(session: HubSession, start_ns: int, end_ns: int):
     answered = await asyncio.wait_for(
         session.deferring(
             calls.Call.COPY_TICKS_RANGE,
             symbol=SYMBOL,
-            date_from=start,
-            date_to=end,
+            date_from=start_ns,
+            date_to=end_ns,
             flags=mirror.COPY_TICKS_ALL,
         ),
         SYNCED_S,
@@ -246,31 +246,11 @@ def gap_provenance(monkeypatch):
     )
     assert running.stdout.split() == [prepared["image_id"], "true"]
     module = sys.modules[__name__]
-    original_reads = session_reads
     monkeypatch.setattr(module, "SYMBOL", prepared["symbol"])
     monkeypatch.setattr(module, "HUB_URL", f"ws://127.0.0.1:{prepared['port']}")
     monkeypatch.setattr(module, "RAW_DIR", str(output))
 
-    def no_repeat_resync():
-        captured = subprocess.run(
-            ["podman", "logs", prepared["container"]], capture_output=True, text=True, check=True
-        )
-        tickgen_gap.no_repeat_resync(captured.stdout + captured.stderr, prepared["symbol"])
-
-    async def guarded_reads(reads):
-        answer = await tickgen_gap.subscribed_reads(
-            prepared["container"],
-            prepared["symbol"],
-            lambda: original_reads(reads),
-            timeout=2 * SYNCED_S + 120,
-        )
-        no_repeat_resync()
-        return answer
-
-    no_repeat_resync()
-    monkeypatch.setattr(module, "session_reads", guarded_reads)
     yield prepared
-    no_repeat_resync()
 
 
 @pytest.fixture(scope="module")
@@ -322,7 +302,7 @@ def weeks(provenance) -> list[tuple[Export, Read]]:
             ]
             direction = last_non_doji(before)
             assert direction is not None, f"no non-doji in the week before {export.week.job}"
-            ticks = await every_tick(session, start, end)
+            ticks = await every_tick(session, start * NS, (end + 1) * NS - 1)
             answered.append(Read(bars, direction, by_minute(ticks)))
         return answered
 
@@ -487,8 +467,10 @@ def test_a_doji_read_alone_goes_opposite_the_rising_bar_before_its_window(weeks)
     opened = CLOCK.to_utc(doji[0])
 
     async def reads(session: HubSession):
-        narrow = await every_tick(session, opened, opened + MINUTE_S - 1)
-        wide = await every_tick(session, CLOCK.to_utc(predecessor[0]), opened + MINUTE_S - 1)
+        narrow = await every_tick(session, opened * NS, (opened + MINUTE_S) * NS - 1)
+        wide = await every_tick(
+            session, CLOCK.to_utc(predecessor[0]) * NS, (opened + MINUTE_S) * NS - 1
+        )
         return by_minute(narrow).get(opened, []), by_minute(wide).get(opened, [])
 
     narrow, wide = asyncio.run(session_reads(reads))
@@ -498,26 +480,70 @@ def test_a_doji_read_alone_goes_opposite_the_rising_bar_before_its_window(weeks)
 
 
 @pytest.mark.category(Category.HISTORY_GAP)
-def test_a_tick_era_gap_fails_and_the_preceding_real_minutes_answer_the_venues_ticks(
-    gap_provenance,
-):
+def test_a_tick_era_gap_generates_wholly_and_fitting_real_minutes_stay_unchanged(gap_provenance):
     fixture = gap_provenance["fixture"]
     capture = tickgen_capture.load(Path(RAW_DIR) / fixture["directory"], fixture["label"])
     raw = capture.minutes()
     start, empty = fixture["start"], fixture["empty"]
-    last_real = max(minute for minute in raw if start <= minute < empty)
+    digits = tickgen_gap.load().provenance["digits"]
 
     async def reads(session: HubSession):
-        with pytest.raises(EaError, match=f"minute broker {empty} holds a bar and no tick"):
-            await every_tick(session, CLOCK.to_utc(start), CLOCK.to_utc(empty) + MINUTE_S - 1)
-        return await every_tick(
-            session, CLOCK.to_utc(start), CLOCK.to_utc(last_real) + MINUTE_S - 1
+        return await session.deferring(
+            calls.Call.COPY_TICKS_RANGE,
+            symbol=SYMBOL,
+            date_from=CLOCK.to_utc(start) * NS,
+            date_to=(CLOCK.to_utc(empty) + MINUTE_S) * NS - 1,
+            flags=mirror.COPY_TICKS_ALL,
         )
 
-    answered = by_minute(asyncio.run(session_reads(reads)))
-    real = {minute: rows for minute, rows in raw.items() if start <= minute <= last_real}
-    assert set(answered) == {CLOCK.to_utc(minute) for minute in real}
-    for minute, rows in real.items():
-        venue = [(CLOCK.to_utc(tick[0]), CLOCK.to_utc_msc(tick[1]), *tick[2:]) for tick in rows]
-
-        assert answered[CLOCK.to_utc(minute)] == venue, f"broker minute {minute}"
+    result = asyncio.run(session_reads(reads))
+    answered = by_minute(result.result)
+    marked = []
+    direction = None
+    for minute, opened, high, low, closed, volume, spread, _real_volume in capture.bars:
+        moved = oracle.sign(closed - opened)
+        if moved:
+            direction = moved
+        d = moved if moved else (-direction if direction is not None else 1)
+        if start <= minute <= empty:
+            rows = raw.get(minute, [])
+            fits = bool(rows) and all(low <= tick[2] <= high for tick in rows)
+            fits = fits and rows[0][2] == opened and rows[-1][2] == closed
+            fits = fits and sum(bool(tick[6] & mirror.TICK_FLAG_BID) for tick in rows) == volume
+            utc = CLOCK.to_utc(minute)
+            if fits:
+                expected = [
+                    (CLOCK.to_utc(tick[0]), CLOCK.to_utc_msc(tick[1]), *tick[2:]) for tick in rows
+                ]
+                assert answered.get(utc, []) == expected
+            else:
+                marked.append(utc)
+                bids = oracle.bids(
+                    *(
+                        tickgen_capture.points(price, digits)
+                        for price in (opened, high, low, closed)
+                    ),
+                    volume,
+                    d,
+                )
+                offsets = oracle.offsets_ms(minute, volume, len(bids))
+                expected = []
+                for bid, offset in zip(bids, offsets, strict=True):
+                    stamp = CLOCK.to_utc_msc(minute * 1000 + offset)
+                    price = round(bid / 10**digits, digits)
+                    expected.append(
+                        (
+                            stamp // 1000,
+                            stamp,
+                            price,
+                            oracle.ask(price, spread, 10.0**-digits, digits),
+                            0.0,
+                            0,
+                            6,
+                            0.0,
+                        )
+                    )
+                assert answered.get(utc, []) == expected
+    assert CLOCK.to_utc(empty) in marked
+    assert result.generated_minutes == tuple(marked)
+    assert result.served_through == (CLOCK.to_utc(empty) + 60) * NS - 1

@@ -25,9 +25,7 @@ async def test_publisher_open_precedes_queued_history_opens(scenario):
             await control.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
             for symbol in history:
                 with pytest.raises(NoPublisher):
-                    await session.request(
-                        calls.Call.RANGES, symbol=symbol, source=calls.Source.TERMINAL
-                    )
+                    await session.request(calls.Call.RANGES, symbol=symbol)
             queued = await control.logs(since)
             assert all(f"chart open sent: history {symbol}" in queued for symbol in history)
             await session.subscribe(Subscription(Stream.TICKS, publisher))

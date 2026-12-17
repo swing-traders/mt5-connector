@@ -171,8 +171,8 @@ async def never_charted(session, control):
         "python3",
         "-c",
         "import os,sys; "
-        "from mt5connector.server.settings import read_hub_settings; "
-        "root=read_hub_settings(os.environ).history_store; "
+        "from pathlib import Path; "
+        "root=Path(os.environ['WINEPREFIX'])/'drive_c/Program Files/MetaTrader 5/Bases'; "
         "print(next(s for s in sys.argv[1:] if not any(root.glob('*/history/'+s+'/*'))))",
         *candidates,
     )
