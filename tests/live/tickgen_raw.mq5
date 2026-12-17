@@ -245,8 +245,11 @@ void OnStart()
         Sleep(1000);
     if (outcome == "" && m1First <= 0)
         outcome = "failed: M1's first date is not known";
+    bool needsLatest = false;
+    for (int w = 0; w < ArraySize(labels); w++)
+        needsLatest = needsLatest || (froms[w] == 0 && tos[w] == 0);
     MqlTick latest;
-    if (outcome == "" && !SymbolInfoTick(symbol, latest))
+    if (outcome == "" && needsLatest && !SymbolInfoTick(symbol, latest))
         outcome = "failed: the latest native tick is not known";
     string summary = StringFormat("terminal_build %I64d\nm1_first %I64d\nmaxbars %I64d\n",
                                   TerminalInfoInteger(TERMINAL_BUILD), m1First,

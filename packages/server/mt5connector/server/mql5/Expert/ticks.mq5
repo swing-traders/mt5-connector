@@ -2741,7 +2741,7 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
         if (!SpanSeconds(r, run, period, span))
             break;
         const long cap = ClosedOpen(r.present, period);
-        // Build the frame before asking its floor; a capped frame cannot read the server's head.
+        // Build the frame before inspecting its capacity and first date.
         MqlRates latest[];
         if (!SettleBars(r, run, READ_BARS_POSITION, HUB_SERIES[s], 0, 1, latest))
             break;
@@ -2753,6 +2753,9 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
             run.Stop(RUN_UNPROVEN, "the frame's first date is unavailable", GetLastError());
             break;
         }
+        // A full frame cannot load an earlier head; its count may grow past the cap.
+        if (Bars(r.symbol, (ENUM_TIMEFRAMES)HUB_SERIES[s]) < r.maxbars)
+            from = first;
         bool found = false;
         bool quotes = HUB_SERIES[s] != (int)PERIOD_M1;
         while (from <= cap && run.Going() && (!found || !quotes))

@@ -1,7 +1,7 @@
 """Reject source drift before compiling the native busy-build probe."""
 
 import pytest
-from test_history_build_busy import instrument
+from test_history_build_busy import ROOT, instrument
 
 pytestmark = pytest.mark.unit
 
@@ -13,8 +13,13 @@ ArraySize(g_history)
 ArraySize(g_queued)
 ArraySize(g_outcomeRings)
 ArraySize(g_floorSeries)
-k < na + nb;
+bool ReadM1(
+bool SettleTicks(
 """
+
+
+def test_probe_instruments_its_current_native_input():
+    instrument((ROOT / "packages/server/mt5connector/server/mql5/Expert/ticks.mq5").read_text())
 
 
 @pytest.mark.parametrize(
@@ -27,7 +32,8 @@ k < na + nb;
         "ArraySize(g_history)",
         "ArraySize(g_queued)",
         "ArraySize(g_outcomeRings)",
-        "k < na + nb;",
+        "bool ReadM1(",
+        "bool SettleTicks(",
     ],
 )
 def test_a_missing_probe_edit_fails_at_instrumentation(anchor):
@@ -37,7 +43,8 @@ def test_a_missing_probe_edit_fails_at_instrumentation(anchor):
 
 
 @pytest.mark.parametrize(
-    "anchor", ["void SendBusy(", "#property script_show_inputs", "k < na + nb;"]
+    "anchor",
+    ["void SendBusy(", "#property script_show_inputs", "bool ReadM1(", "bool SettleTicks("],
 )
 def test_an_ambiguous_unique_probe_edit_fails_at_instrumentation(anchor):
     with pytest.raises(AssertionError, match="matched 2 times"):
@@ -53,5 +60,6 @@ ArraySize(g_history)
 ArraySize(g_queued)
 ArraySize(g_outcomeRings)
 BuildSize(g_floorSeries)
-k < na + nb && BuildStep();
+bool UnusedReadM1(
+bool UnusedSettleTicks(
 """

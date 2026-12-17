@@ -83,7 +83,9 @@ long StructToTime(const MqlDateTime& value) {
 
 Array<MqlRates> native_bars;
 Array<MqlTick> native_ticks;
+Array<std::pair<long, long>> range_reads;
 long maxbars = 100000, history_start = 60, error_through = 0;
+long local_first = 0;
 int rates_error = 0, ticks_error = 0, last_error = 0, digits = 2;
 unsigned long clock_ms = 1;
 unsigned long g_buildBusyAt = 0;
@@ -102,9 +104,19 @@ void ReadHub() {}
 bool IsStopped() { return false; }
 bool SymbolSelect(string, bool) { return true; }
 long TerminalInfoInteger(int) { return maxbars; }
+int Bars(string, int) {
+    if (!frame_built) return 0;
+    return std::count_if(native_bars.begin(), native_bars.end(),
+                         [](const MqlRates& row) { return row.time >= local_first; });
+}
 bool SeriesInfoInteger(string, int, int property, long& first) {
-    first = property == SERIES_FIRSTDATE
-        ? (frame_built && !native_bars.empty() ? native_bars.front().time : 0) : history_start;
+    first = history_start;
+    if (property == SERIES_FIRSTDATE) {
+        first = 0;
+        if (frame_built)
+            for (const auto& row : native_bars)
+                if (row.time >= local_first) { first = row.time; break; }
+    }
     return true;
 }
 bool SymbolInfoInteger(string, int, long& value) { value = digits; return true; }
@@ -112,15 +124,25 @@ void HubSeries(int, string& name, int& period) { name = "M1"; period = 60; }
 template <typename R> string SeriesName(const R*) { return "fixture"; }
 
 int CopyRates(string, int, datetime from, datetime through, Array<MqlRates>& out) {
+    range_reads.emplace_back(from, through);
     out.clear();
+    const bool capped = Bars("", PERIOD_M1) >= maxbars;
+    if (capped && through < local_first) {
+        last_error = ERR_HISTORY_NOT_FOUND;
+        return -1;
+    }
     for (const auto& row : native_bars)
-        if (from <= row.time && row.time <= through) out.push_back(row);
+        if (from <= row.time && row.time <= through && (!capped || row.time >= local_first))
+            out.push_back(row);
     if (rates_error == -1) { last_error = 0; return -1; }
     last_error = error_through == 0 || from <= error_through ? rates_error : 0;
-    if (!out.empty() && last_error == 0) frame_built = true;
+    if (!out.empty() && last_error == 0) {
+        frame_built = true;
+        if (!capped && from < local_first) local_first = out.front().time;
+    }
     return int(out.size());
 }
-int CopyRates(string symbol, int timeframe, int position, int count, Array<MqlRates>& out) {
+int CopyRates(string, int, int position, int count, Array<MqlRates>& out) {
     const int end = std::max(0, int(native_bars.size()) - position);
     const int start = std::max(0, end - count);
     if (start == end) {
@@ -128,7 +150,11 @@ int CopyRates(string symbol, int timeframe, int position, int count, Array<MqlRa
         last_error = rates_error;
         return 0;
     }
-    return CopyRates(symbol, timeframe, native_bars[start].time, native_bars[end - 1].time, out);
+    out.assign(native_bars.begin() + start, native_bars.begin() + end);
+    if (rates_error == -1) { last_error = 0; return -1; }
+    last_error = error_through == 0 || out.front().time <= error_through ? rates_error : 0;
+    if (last_error == 0) frame_built = true;
+    return int(out.size());
 }
 int CopyTicksRange(string, Array<MqlTick>& out, unsigned, unsigned long from,
                    unsigned long through) {

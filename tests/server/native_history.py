@@ -44,6 +44,7 @@ class HistoryCase(TypedDict, total=False):
     rates_error: int
     ticks_error: int
     error_through: int
+    local_first: int
     bars: list[NativeBar]
     ticks: list[NativeTick]
 
@@ -56,6 +57,7 @@ class HistoryResult(TypedDict):
     ticks: list[NativeTick]
     generated: list[int]
     floors: list[tuple[int, int]]
+    range_reads: list[tuple[int, int]]
 
 
 def bar(opened: int = 60, *, volume: int = 3) -> NativeBar:
@@ -75,7 +77,7 @@ int main() {
     HistoryRequest request(1, HUB_CALL_COPY_RATES_RANGE);
     std::cin >> kind >> request.from >> request.to >> request.present >> request.period
              >> request.flags >> maxbars >> rates_error >> ticks_error >> error_through
-             >> bar_count >> tick_count;
+             >> local_first >> bar_count >> tick_count;
     request.timeframe = PERIOD_M1;
     request.symbol = "fixture";
     for (int i = 0; i < bar_count; ++i) {
@@ -116,6 +118,9 @@ int main() {
     std::cout << \"\\nFLOORS\\n\";
     for (int i = 0; i < ArraySize(request.rangeFloors); ++i)
         std::cout << request.rangeTimeframes[i] << ' ' << request.rangeFloors[i] << '\\n';
+    std::cout << "READS\\n";
+    for (const auto& bounds : range_reads)
+        std::cout << bounds.first << ' ' << bounds.second << '\\n';
 }
 """
 
@@ -186,6 +191,7 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
         request.get("rates_error", 0),
         request.get("ticks_error", 0),
         request.get("error_through", 0),
+        request.get("local_first", 0),
         len(bars),
         len(ticks),
     ]
@@ -195,6 +201,7 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
     )
     rows, flags = result.stdout.split("FLAGS\n")
     minutes, floors = flags.split("FLOORS\n")
+    floors, reads = floors.split("READS\n")
     state, opens, *ticks = rows.splitlines()
     status, error, boundary = state.split()
     decoded_ticks = []
@@ -224,4 +231,5 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
         "ticks": decoded_ticks,
         "generated": list(map(int, minutes.split())),
         "floors": decoded_floors,
+        "range_reads": [tuple(map(int, row.split())) for row in reads.splitlines()],
     }

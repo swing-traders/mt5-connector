@@ -139,23 +139,62 @@ def test_discovery_uses_the_same_capped_window_reads_that_serve_history(native_h
     assert result["floors"] == [(1, 60), (0, 60)]
 
 
+@pytest.mark.parametrize("local_first", [1020, 960])
 def test_discovery_starts_at_the_available_frame_when_the_server_head_is_inaccessible(
-    native_history,
+    native_history, local_first
 ):
     result = run_history(
         native_history,
         {
             "kind": ReadKind.RANGES,
             "maxbars": 14,
-            "present": 1260,
-            "bars": [bar(minute) for minute in range(600, 1261, 60)],
-            "rates_error": 4401,
-            "error_through": 540,
+            "present": 1860,
+            "bars": [bar(minute) for minute in range(60, 1801, 60)],
+            "local_first": local_first,
         },
     )
 
     assert result["state"] is Outcome.OK
-    assert result["floors"] == [(1, 600), (0, 600)]
+    assert result["floors"] == [(1, local_first), (0, local_first)]
+    assert result["range_reads"] == [(local_first, local_first + 179)]
+
+
+def test_discovery_loads_the_server_head_before_reporting_an_uncapped_floor(native_history):
+    request = {
+        "kind": ReadKind.RANGES,
+        "present": 1860,
+        "bars": [bar(60), *[bar(minute) for minute in range(1020, 1801, 60)]],
+        "local_first": 1020,
+    }
+
+    result = run_history(native_history, request)
+    earlier = run_history(
+        native_history, {**request, "kind": ReadKind.BARS, "start": 120 * NS, "end": 120 * NS}
+    )
+
+    assert earlier["bars"] == [60]
+    assert result["state"] is Outcome.OK
+    assert result["floors"] == [(1, 60), (0, 60)]
+    assert result["range_reads"] == [(60, 1800)]
+
+
+def test_discovery_defers_while_the_uncapped_server_head_downloads(native_history):
+    result = run_history(
+        native_history,
+        {
+            "kind": ReadKind.RANGES,
+            "present": 1860,
+            "bars": [bar(60), *[bar(minute) for minute in range(1020, 1801, 60)]],
+            "local_first": 1020,
+            "rates_error": 4401,
+            "error_through": 960,
+        },
+    )
+
+    assert result["state"] is Outcome.SYNCING
+    assert result["floors"] == []
+    assert 1 < len(result["range_reads"]) <= 10
+    assert set(result["range_reads"]) == {(60, 1800)}
 
 
 def test_bar_closes_select_the_exact_nanosecond_window(native_history):

@@ -269,24 +269,6 @@ async def symbol_digits(session: HubSession) -> int:
     return (await ask(session, Call.SYMBOL_INFO, symbol=SYMBOL)).result.digits
 
 
-def minute_times(ticks: np.ndarray, bar) -> list[int]:
-    """The time_msc of each tick of the bar's minute."""
-    opened = int(bar["time"]) * 1000
-    return [int(stamp) for stamp in ticks["time_msc"] if opened <= stamp < opened + 60_000]
-
-
-def at_the_generators_offsets(stamps: list[int], opened: int, volumes: tuple[int, ...]) -> bool:
-    """Whether the stamps of the minute opened at `opened`, true-UTC seconds, are the generator's
-    schedule for one of `volumes` and their count: the synthesis's signature, which no venue tick
-    history carries."""
-    offsets = [stamp - opened * 1000 for stamp in stamps]
-    return len(offsets) > 0 and any(
-        offsets == oracle.offsets_ms(CLOCK.to_broker(opened), volume, len(offsets))
-        for volume in volumes
-        if volume >= 1
-    )
-
-
 def _iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="minutes")
 
@@ -507,8 +489,9 @@ def native_windows():
 async def test_each_history_minute_is_admitted_against_its_m1_bar(session, native_windows, window):
     _directory, recorded = native_windows
     symbol = recorded["symbol"]
-    began = recorded["windows"][window]["start_utc"]
-    ended = recorded["windows"][window]["end_utc_exclusive"]
+    # Admission checks need each edge minute's endpoints and full BID count.
+    began = recorded["windows"][window]["start_utc"] // MINUTE_S * MINUTE_S
+    ended = (recorded["windows"][window]["end_utc_exclusive"] + MINUTE_S - 1) // MINUTE_S * MINUTE_S
     hub_session, _ = session
     info = (await ask(hub_session, Call.SYMBOL_INFO, symbol=symbol)).result
     for day in range(began, ended, DAY_S):
@@ -707,7 +690,7 @@ async def test_a_week_of_ticks_answers_within_five_minutes_while_the_publishers_
     assert max(durations) <= TICK_READ_S
 
 
-async def test_a_tickless_minute_from_the_spread_floor_on_holds_its_bars_generated_ticks(session):
+async def test_a_generated_minute_from_the_spread_floor_matches_its_bar(session):
     hub_session, _ = session
     m1 = (await ranges(hub_session)).series[Series.M1].floor
     digits = await symbol_digits(hub_session)
@@ -715,26 +698,32 @@ async def test_a_tickless_minute_from_the_spread_floor_on_holds_its_bars_generat
     if day is None:
         pytest.skip(f"{SYMBOL}: no M1 bar from the M1 floor to today records a spread")
 
-    ticks = await info_ticks(hub_session, day * NS, (day + DAY_S) * NS - 1)
-    bars = await m1_bars(hub_session, day + MINUTE_S, day + DAY_S)
-    # The direction of a doji is resolved from the day's bars alone, so one before the day's first
-    # non-doji is passed over.
     synthesised = None
-    last = None
-    for bar in bars:
-        moved = int(np.sign(float(bar["close"]) - float(bar["open"])))
-        if moved != 0:
-            last = moved
-        direction = moved or (-last if last is not None else 0)
-        volume = int(bar["tick_volume"])
-        if (
-            synthesised is None
-            and direction != 0
-            and at_the_generators_offsets(minute_times(ticks, bar), int(bar["time"]), (volume,))
-        ):
-            synthesised = (bar, direction)
+    today = int(time.time()) // DAY_S * DAY_S
+    while synthesised is None and day <= today:
+        answer = await synced(
+            hub_session,
+            Call.COPY_TICKS_RANGE,
+            symbol=SYMBOL,
+            date_from=day * NS,
+            date_to=(day + DAY_S) * NS - 1,
+            flags=mirror.COPY_TICKS_INFO,
+        )
+        ticks = answer.result
+        generated = set(answer.generated_minutes)
+        bars = await m1_bars(hub_session, day + MINUTE_S, day + DAY_S)
+        # An initial doji needs direction from before this day's bars, so pass it over.
+        last = None
+        for bar in bars:
+            moved = int(np.sign(float(bar["close"]) - float(bar["open"])))
+            if moved != 0:
+                last = moved
+            direction = moved or (-last if last is not None else 0)
+            if synthesised is None and direction != 0 and int(bar["time"]) in generated:
+                synthesised = (bar, direction)
+        day += DAY_S
     if synthesised is None:
-        pytest.skip(f"{SYMBOL}: no minute of {_iso(day)} holds the generator's stamps")
+        pytest.skip(f"{SYMBOL}: no generated minute from the spread floor through {_iso(today)}")
     bar, direction = synthesised
 
     assert minute_quotes(ticks, int(bar["time"]), digits) == generated_quotes(

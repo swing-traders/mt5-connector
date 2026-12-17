@@ -36,7 +36,8 @@ def instrument(source):
         ("BuildSize(g_history)", "ArraySize(g_history)", False),
         ("BuildSize(g_queued)", "ArraySize(g_queued)", False),
         ("BuildSize(g_outcomeRings)", "ArraySize(g_outcomeRings)", False),
-        ("k < na + nb;", "k < na + nb && BuildStep();", True),
+        ("bool ReadM1(", "bool UnusedReadM1(", True),
+        ("bool SettleTicks(", "bool UnusedSettleTicks(", True),
     )
     for before, after, unique in edits:
         matches = source.count(before)
