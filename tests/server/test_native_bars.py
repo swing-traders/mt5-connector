@@ -102,6 +102,14 @@ def test_sparse_discovery_keeps_the_first_bar_without_a_period_pair(native_histo
     assert result["floors"] == [(1, first), (0, first)]
 
 
+def test_discovery_defers_when_a_frame_has_no_first_date_after_its_build(native_history):
+    result = run_history(native_history, {"kind": ReadKind.RANGES, "bars": []})
+
+    assert result["state"] is Outcome.SYNCING
+    assert result["error"] == 0
+    assert result["floors"] == []
+
+
 def test_discovery_covers_an_admitted_ask_only_zero_volume_minute(native_history):
     result = run_history(
         native_history,
@@ -129,6 +137,25 @@ def test_discovery_uses_the_same_capped_window_reads_that_serve_history(native_h
 
     assert result["state"] is Outcome.OK
     assert result["floors"] == [(1, 60), (0, 60)]
+
+
+def test_discovery_starts_at_the_available_frame_when_the_server_head_is_inaccessible(
+    native_history,
+):
+    result = run_history(
+        native_history,
+        {
+            "kind": ReadKind.RANGES,
+            "maxbars": 14,
+            "present": 1260,
+            "bars": [bar(minute) for minute in range(600, 1261, 60)],
+            "rates_error": 4401,
+            "error_through": 540,
+        },
+    )
+
+    assert result["state"] is Outcome.OK
+    assert result["floors"] == [(1, 600), (0, 600)]
 
 
 def test_bar_closes_select_the_exact_nanosecond_window(native_history):

@@ -1389,41 +1389,45 @@ async def test_a_synchronous_held_order_refusal_never_waits_for_a_verdict(monkey
     owner.first.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    ("bound", "accepted"),
-    [
-        (0, True),
-        (history_busy.WAIT_BUSY_S - 1, True),
-        (history_busy.WAIT_BUSY_S + calls.BUSY_MARGIN_S, True),
-        (history_busy.WAIT_BUSY_S + calls.BUSY_MARGIN_S + 1, False),
-        (history_busy.CALL_BUSY_S, False),
-    ],
-)
-def test_polling_busy_accepts_remaining_pacing_time_within_its_margin(bound, accepted):
-    records = [(0.0, 1, history_busy.CALL_BUSY_S), (1.0, 1, bound)]
-    if accepted:
-        history_busy.assert_polling_busy(records)
-    else:
-        with pytest.raises(AssertionError, match="no polling busy within"):
-            history_busy.assert_polling_busy(records)
-
-
-async def test_empty_custom_history_holds_the_poll_until_its_busy_is_observed(
-    monkeypatch, healthy_chart_service
+@pytest.mark.parametrize("kind", [binary.ErrorKind.SYNCING, binary.ErrorKind.NOT_READY])
+async def test_empty_custom_history_requires_its_own_fresh_syncing_answer(
+    monkeypatch, healthy_chart_service, kind
 ):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    delivered = asyncio.Event()
     cancelled = asyncio.Event()
-    frames = [binary.Busy(1, history_busy.CALL_BUSY_S)]
-    handed = [0.0]
+    frames = [
+        binary.Busy(1, history_busy.CALL_BUSY_S),
+        binary.Answer(
+            1, 0, True, 0, error=binary.AnswerError(binary.ErrorKind.SYNCING, "earlier", 1000)
+        ),
+    ]
+    handed = [0.0, 0.0]
 
     async def deferring(call, **arguments):
-        frames.extend(
-            (binary.Busy(2, history_busy.CALL_BUSY_S), binary.Busy(2, history_busy.WAIT_BUSY_S))
-        )
-        handed.extend((1.0, 2.0))
         try:
+            assert call is calls.Call.RANGES
+            assert arguments["symbol"].startswith("CP")
+            started.set()
+            await release.wait()
+            frames.append(
+                binary.Answer(2, 0, True, 0, error=binary.AnswerError(kind, "empty", 1000))
+            )
+            handed.append(1.0)
+            delivered.set()
             await asyncio.Event().wait()
         finally:
             cancelled.set()
+
+    async def observe(read, accepts, seconds, description):
+        await started.wait()
+        assert not accepts(await read()), "an earlier answer satisfied the empty-symbol check"
+        release.set()
+        await delivered.wait()
+        answers = await read()
+        assert accepts(answers), "a fresh SYNCING answer was not observed"
+        return answers
 
     session = SimpleNamespace(
         _config=SimpleNamespace(ws_url="ws://test"),
@@ -1445,6 +1449,11 @@ async def test_empty_custom_history_holds_the_poll_until_its_busy_is_observed(
         "synced",
         AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(first_tick=1))),
     )
-    await history_busy.a_cold_measurement_answers_with_bounded_busy(session, control)
+    monkeypatch.setattr(history_busy, "until", observe)
+    if kind is binary.ErrorKind.SYNCING:
+        await history_busy.a_cold_measurement_answers_with_bounded_busy(session, control)
+    else:
+        with pytest.raises(AssertionError, match="a fresh SYNCING answer was not observed"):
+            await history_busy.a_cold_measurement_answers_with_bounded_busy(session, control)
     assert control.command.call_args.args[0] is ProbeCommand.CREATE_EMPTY_HISTORY
     assert cancelled.is_set()

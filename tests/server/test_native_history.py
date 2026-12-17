@@ -4,12 +4,41 @@ import pytest
 from native_history import NS, Outcome, bar, run_history, tick
 from native_history import native_history as native_history
 
+from mt5connector.wire import binary, calls, mirror
 from tests.live import tickgen_oracle
 
 FITTING = [tick(60001, 10), tick(90000, 12), tick(119999, 11)]
 
 
-@pytest.mark.parametrize("selection", [0, 3, 4])
+@pytest.mark.parametrize(
+    "selection,expected",
+    [
+        (mirror.COPY_TICKS_ALL, FITTING),
+        (mirror.COPY_TICKS_INFO, FITTING),
+        (mirror.COPY_TICKS_TRADE, []),
+        (3, FITTING),
+    ],
+)
+def test_client_encoded_tick_selections_are_accepted_by_the_native_reader(
+    native_history, selection, expected
+):
+    row = calls.CALLS[calls.Call.COPY_TICKS_RANGE]
+    count, body = calls.encode_arguments(
+        row,
+        {"symbol": "fixture", "date_from": 60 * NS, "date_to": 120 * NS - 1, "flags": selection},
+    )
+    decoded = calls.decode_arguments(row, binary.Request(1, row.call, count, body))
+    result = run_history(
+        native_history,
+        {"bars": [bar()], "ticks": FITTING, "flags": decoded["flags"] & 0xFFFFFFFF},
+    )
+
+    assert result["state"] is Outcome.OK
+    assert result["ticks"] == expected
+    assert result["generated"] == []
+
+
+@pytest.mark.parametrize("selection", [0, 4])
 def test_an_unknown_tick_selection_fails_without_serving_the_window(native_history, selection):
     result = run_history(native_history, {"bars": [bar()], "ticks": FITTING, "flags": selection})
 
