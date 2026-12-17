@@ -1562,8 +1562,7 @@ enum ENUM_HISTORY_READ
 {
     READ_EVERY_TICK_RANGE,
     READ_FIRST_TICK,
-    READ_BARS_RANGE,
-    READ_BARS_POSITION
+    READ_BARS_RANGE
 };
 
 // How a run of a request ended, or that it goes on: not settled within its bound, which answers
@@ -1857,12 +1856,11 @@ long FloorMod(const long value, const long unit)
 
 bool IsBarRead(const ENUM_HISTORY_READ read)
 {
-    return read == READ_BARS_RANGE || read == READ_BARS_POSITION;
+    return read == READ_BARS_RANGE;
 }
 
 // Makes one call of the read, into `ticks` or `rates` by its kind, answering what it copied: a tick
-// read's bounds in broker milliseconds, a bar read's of the timeframe in broker seconds or as a
-// start position and a count.
+// read's bounds in broker milliseconds, a bar read's of the timeframe in broker seconds.
 int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int timeframe,
              const long from, const long toOrCount, MqlTick &ticks[], MqlRates &rates[])
 {
@@ -1882,10 +1880,6 @@ int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int ti
     case READ_BARS_RANGE:
         copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (datetime)from,
                            (datetime)toOrCount, rates);
-        break;
-    case READ_BARS_POSITION:
-        copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (int)from,
-                           (int)toOrCount, rates);
         break;
     }
     return copied;
@@ -2741,21 +2735,7 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
         if (!SpanSeconds(r, run, period, span))
             break;
         const long cap = ClosedOpen(r.present, period);
-        // Build the frame before inspecting its capacity and first date.
-        MqlRates latest[];
-        if (!SettleBars(r, run, READ_BARS_POSITION, HUB_SERIES[s], 0, 1, latest))
-            break;
-        long from = 0;
-        ResetLastError();
-        if (!SeriesInfoInteger(r.symbol, (ENUM_TIMEFRAMES)HUB_SERIES[s], SERIES_FIRSTDATE, from)
-            || from <= 0)
-        {
-            run.Stop(RUN_UNPROVEN, "the frame's first date is unavailable", GetLastError());
-            break;
-        }
-        // A full frame cannot load an earlier head; its count may grow past the cap.
-        if (Bars(r.symbol, (ENUM_TIMEFRAMES)HUB_SERIES[s]) < r.maxbars)
-            from = first;
+        long from = first;
         bool found = false;
         bool quotes = HUB_SERIES[s] != (int)PERIOD_M1;
         while (from <= cap && run.Going() && (!found || !quotes))
