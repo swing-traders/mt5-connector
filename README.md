@@ -409,7 +409,7 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 - Only closed history is served: bars closed at the terminal's sampled time and ticks from finished minutes. A window still loading answers `syncing`, never a partial or empty success.
 - Real ticks are admitted per minute, as the Strategy Tester does, only when they fit that minute's M1 bar; otherwise the whole minute comes from the generator, and the answer names the generated minutes whose ticks it returns. A tick selection outside MT5's three is refused.
 - A bar series' floor in `ranges` is its first bar's close. Discovery reads each timeframe from the server's first date and, on a terminal whose bar limit is smaller than the bars that could exist since then, also reads the bar at the limit's last position.
-- The history source selector is removed: no `source` argument and no `Source`. `ranges` no longer carries the re-sync fields `claimable_through` and `resync_failure`, nor a floor's `measured_at` and `generation`; no history-control state is persisted.
+- The history source selector is removed: no `source` argument and no `Source`. `ranges` no longer carries the re-sync fields `claimable_through` and `resync_failure`; no history-control state is persisted.
 - Answers travel one part at a time, each sent on the consumer's receipt of the one before, and a consumer can cancel a read.
 - `MT5DataDownloader` is removed. Read `history.bars`, `history.ticks` or `history.ranges` on the connection's session instead.
 
