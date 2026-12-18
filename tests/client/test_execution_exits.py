@@ -2,7 +2,6 @@
 closing deals, and the fills and reports those answer for."""
 
 import asyncio
-import time
 from decimal import Decimal
 
 import pytest
@@ -35,7 +34,8 @@ from session_double import verdict_of
 from venue_doubles import trade_result
 
 from mt5connector.client import execution
-from mt5connector.wire import mirror
+from mt5connector.wire import calls, mirror
+from mt5connector.wire.push_wire import CommandSlot
 
 POSITION = 8133477
 
@@ -49,6 +49,23 @@ async def connected(exec_venue, **settings):
     h = build_client(exec_venue, **settings)
     await h.connect()
     return h
+
+
+async def test_a_bracket_verdict_before_its_answer_is_claimed_by_its_position(exec_venue):
+    h = await connected(exec_venue)
+
+    def answered_after_verdict(request):
+        h.push.deliver(verdict_of(request, 41, mirror.TRADE_RETCODE_DONE))
+        return trade_result(request_id=41)
+
+    h.venue.order_send.side_effect = answered_after_verdict
+    await submit(h, stop(h))
+    await h.drained()
+    assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
+    assert h.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
+    settled = list(h.ledger)
+    await h.verdict(request_id=41)
+    assert h.ledger == settled
 
 
 async def connect_with_events(h):
@@ -463,7 +480,7 @@ async def test_a_restarted_client_derives_the_generation_from_what_nt_kept(exec_
     assert restarted.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-3")
 
 
-async def test_a_target_sent_behind_a_stop_in_flight_waits_for_its_verdict_and_carries_it(
+async def test_a_target_sent_behind_a_stop_in_flight_is_sent_at_once_and_carries_it(
     exec_venue,
 ):
     h = await connected(exec_venue)
@@ -472,9 +489,10 @@ async def test_a_target_sent_behind_a_stop_in_flight_waits_for_its_verdict_and_c
     target_order = target(h, price="1.10000")
     _, waiting = await in_flight(h, submit_command(h, stop_order), submit_command(h, target_order))
     assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0)
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
     ]
-    assert not waiting.done()
+    assert waiting.done()
 
     await h.verdict(request_id=1)
     await waiting
@@ -491,7 +509,7 @@ async def test_a_target_sent_behind_a_stop_in_flight_waits_for_its_verdict_and_c
     ]
 
 
-async def test_a_target_behind_a_stop_the_venue_refuses_carries_no_stop_and_is_accepted(
+async def test_a_target_behind_a_stop_the_venue_refuses_keeps_the_level_it_already_sent(
     exec_venue,
 ):
     h = await connected(exec_venue)
@@ -506,7 +524,7 @@ async def test_a_target_behind_a_stop_the_venue_refuses_carries_no_stop_and_is_a
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 0.0),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 1.1),
     ]
     assert [
         (type(event).__name__, event.client_order_id)
@@ -518,56 +536,41 @@ async def test_a_target_behind_a_stop_the_venue_refuses_carries_no_stop_and_is_a
     ]
 
 
-async def test_a_target_whose_read_outlasts_the_refusal_of_the_stop_before_it_carries_no_stop(
+async def test_a_target_carries_nts_stop_until_nt_applies_its_rejection(
     exec_venue,
 ):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     stop_order = stop(h, trigger="1.09000")
     await submit(h, stop_order)
     settle(h)
     (request_id,) = h.push.sent
-    refusal = verdict_of(
-        h.push.sent[request_id],
-        request_id,
-        mirror.TRADE_RETCODE_INVALID_STOPS,
-        comment="Invalid stops",
+    # The stop's verdict reaches the client before NT has applied the rejection.
+    h.push.deliver(
+        verdict_of(
+            h.push.sent[request_id],
+            request_id,
+            mirror.TRADE_RETCODE_INVALID_STOPS,
+            comment="Invalid stops",
+        )
     )
-
-    def refused_during_the_read(**query):
-        # The stop's verdict reaches the client while the target reads its position, before NT has
-        # applied the rejection.
-        h.push.deliver(refusal)
-        return holding(long_position(sl=0.0, tp=0.0))(**query)
-
-    h.venue.positions_get.side_effect = refused_during_the_read
     await submit(h, target(h, price="1.10000"))
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 0.0),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 1.1),
     ]
     assert stop_order.status == OrderStatus.SUBMITTED
 
 
-async def test_a_target_whose_read_outlasts_the_placed_stop_closing_carries_no_stop(exec_venue):
+async def test_a_target_after_nt_closes_the_placed_stop_carries_no_stop(exec_venue):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     stop_order = stop(h, trigger="1.08000")
     await submit(h, stop_order)
     settle(h)
     (request_id,) = h.push.sent
-    placed = verdict_of(h.push.sent[request_id], request_id, mirror.TRADE_RETCODE_DONE)
-
-    def placed_then_closed_during_the_read(**query):
-        # The stop's verdict places it while the target reads its position, and NT closes it before
-        # the target sends.
-        h.push.deliver(placed)
-        settle(h)
-        canceled(h, stop_order)
-        return holding(long_position(sl=0.0, tp=0.0))(**query)
-
-    h.venue.positions_get.side_effect = placed_then_closed_during_the_read
+    await h.delivered(verdict_of(h.push.sent[request_id], request_id, mirror.TRADE_RETCODE_DONE))
+    settle(h)
+    canceled(h, stop_order)
     await submit(h, target(h, price="1.10000"))
 
     assert stop_order.status == OrderStatus.CANCELED
@@ -577,7 +580,7 @@ async def test_a_target_whose_read_outlasts_the_placed_stop_closing_carries_no_s
     ]
 
 
-async def test_a_stop_refused_at_its_answer_lends_no_level_to_the_target_behind_it(exec_venue):
+async def test_a_stop_answer_refusal_keeps_the_targets_already_sent_level(exec_venue):
     h = await connected(exec_venue)
     h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     h.venue.order_send.side_effect = [
@@ -591,20 +594,20 @@ async def test_a_stop_refused_at_its_answer_lends_no_level_to_the_target_behind_
     await asyncio.gather(*tasks)
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
     ]
 
 
 @pytest.mark.parametrize(
-    ("retcode", "stop_level", "stop_event"),
+    ("retcode", "stop_event"),
     [
-        (mirror.TRADE_RETCODE_DONE, 1.083, "OrderUpdated"),
-        (mirror.TRADE_RETCODE_INVALID_STOPS, 1.08, "OrderModifyRejected"),
+        (mirror.TRADE_RETCODE_DONE, "OrderUpdated"),
+        (mirror.TRADE_RETCODE_INVALID_STOPS, "OrderModifyRejected"),
     ],
     ids=["amended", "refused"],
 )
-async def test_a_target_amended_behind_a_stops_amend_waits_and_carries_the_stop_its_verdict_leaves(
-    exec_venue, retcode, stop_level, stop_event
+async def test_a_target_amended_during_a_stops_amend_carries_the_amends_level_without_waiting(
+    exec_venue, retcode, stop_event
 ):
     h, stop_order, target_order = await occupied(exec_venue)
     _, waiting = await in_flight(
@@ -613,9 +616,10 @@ async def test_a_target_amended_behind_a_stops_amend_waits_and_carries_the_stop_
         modify_command(target_order, price=Price.from_str("1.10500")),
     )
     assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1)
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.105),
     ]
-    assert not waiting.done()
+    assert waiting.done()
 
     await h.verdict(retcode, request_id=1)
     await waiting
@@ -623,7 +627,7 @@ async def test_a_target_amended_behind_a_stops_amend_waits_and_carries_the_stop_
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, stop_level, 1.105),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.105),
     ]
     assert h.names() == [stop_event, "AccountState", "OrderUpdated", "AccountState"]
     assert (h.events[1].client_order_id, h.events[1].price) == (
@@ -633,20 +637,21 @@ async def test_a_target_amended_behind_a_stops_amend_waits_and_carries_the_stop_
 
 
 @pytest.mark.parametrize(
-    ("retcode", "stop_level"),
-    [(mirror.TRADE_RETCODE_DONE, 0.0), (mirror.TRADE_RETCODE_INVALID_STOPS, 1.08)],
+    "retcode",
+    [mirror.TRADE_RETCODE_DONE, mirror.TRADE_RETCODE_INVALID_STOPS],
     ids=["cleared", "refused"],
 )
-async def test_a_target_placed_behind_a_clear_of_the_stop_waits_and_carries_what_its_verdict_leaves(
-    exec_venue, retcode, stop_level
+async def test_a_target_placed_during_a_stop_clear_carries_no_stop_without_waiting(
+    exec_venue, retcode
 ):
     h, stop_order, _ = await occupied(exec_venue)
     moved = target(h, price="1.10500")
     _, waiting = await in_flight(h, cancel_command(stop_order), submit_command(h, moved))
     assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1)
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.105),
     ]
-    assert not waiting.done()
+    assert waiting.done()
 
     await h.verdict(retcode, request_id=1)
     await waiting
@@ -654,7 +659,7 @@ async def test_a_target_placed_behind_a_clear_of_the_stop_waits_and_carries_what
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, stop_level, 1.105),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.105),
     ]
     accepted = [event for event in h.events if type(event).__name__ == "OrderAccepted"]
     assert [(event.client_order_id, event.venue_order_id) for event in accepted] == [
@@ -662,51 +667,29 @@ async def test_a_target_placed_behind_a_clear_of_the_stop_waits_and_carries_what
     ]
 
 
-async def test_a_target_behind_a_stop_whose_verdict_never_comes_is_sent_past_the_bound_with_it(
-    exec_venue, monkeypatch
-):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.05)
+async def test_a_target_is_sent_at_once_with_nts_stop_while_its_verdict_is_unanswered(exec_venue):
     h = await connected(exec_venue)
     h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     stop_order = stop(h, trigger="1.08000")
-    started = asyncio.get_running_loop().time()
     _, waiting = await in_flight(
         h, submit_command(h, stop_order), submit_command(h, target(h, price="1.10000"))
     )
     assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0)
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
     ]
+    assert waiting.done()
 
     await asyncio.wait_for(waiting, timeout=1.0)
 
-    assert asyncio.get_running_loop().time() - started >= 0.05
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
     ]
-    (warning,) = h.logged(LogLevel.WARNING)
-    assert f"{stop_order.client_order_id!r} {execution.Command.BRACKET}" in warning
+    assert h.logged(LogLevel.WARNING) == []
 
 
-def refused_once_the_loop_stalls_past_the_bound(h, request_id):
-    """Stalls the loop past the bound of the command waiting now, then delivers the venue's refusal
-    of the command sent under `request_id`: after the bound's timeout, before the waiting command
-    runs again."""
-    refusal = verdict_of(
-        h.push.sent[request_id],
-        request_id,
-        mirror.TRADE_RETCODE_INVALID_STOPS,
-        comment="Invalid stops",
-    )
-    loop = asyncio.get_running_loop()
-    loop.call_soon(time.sleep, 0.4)
-    loop.call_at(loop.time() + 0.25, h.push.deliver, refusal)
-
-
-async def test_a_stop_refused_as_the_bound_passes_lends_no_level_to_the_target_waiting_on_it(
-    exec_venue, monkeypatch
-):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.2)
+async def test_a_later_stop_refusal_does_not_change_the_targets_sent_levels(exec_venue):
     h = await connected(exec_venue)
     h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     _, waiting = await in_flight(
@@ -714,63 +697,38 @@ async def test_a_stop_refused_as_the_bound_passes_lends_no_level_to_the_target_w
         submit_command(h, stop(h, trigger="1.09000")),
         submit_command(h, target(h, price="1.10000")),
     )
-    refused_once_the_loop_stalls_past_the_bound(h, request_id=1)
+    assert waiting.done()
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1, comment="Invalid stops")
 
     await asyncio.wait_for(waiting, timeout=2.0)
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 0.0),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 1.1),
     ]
     assert h.logged(LogLevel.WARNING) == []
 
 
-async def test_a_clear_refused_as_the_bound_passes_leaves_the_stop_on_the_target_waiting_on_it(
-    exec_venue, monkeypatch
-):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.2)
+async def test_a_later_clear_refusal_does_not_change_the_targets_sent_levels(exec_venue):
     h, stop_order, _ = await occupied(exec_venue)
     _, waiting = await in_flight(
         h, cancel_command(stop_order), submit_command(h, target(h, price="1.10500"))
     )
-    refused_once_the_loop_stalls_past_the_bound(h, request_id=1)
+    assert waiting.done()
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1, comment="Invalid stops")
 
     await asyncio.wait_for(waiting, timeout=2.0)
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.105),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.105),
     ]
     assert h.logged(LogLevel.WARNING) == []
 
 
-def refused_once_the_waiting_command_resumes(h, *request_ids):
-    """Stalls the loop past the bound of the command waiting now, then delivers the venue's refusal
-    of each command sent under `request_ids` right after the waiting command next runs."""
-    refusals = [
-        verdict_of(
-            h.push.sent[request_id],
-            request_id,
-            mirror.TRADE_RETCODE_INVALID_STOPS,
-            comment="Invalid stops",
-        )
-        for request_id in request_ids
-    ]
-
-    def deliver():
-        for refusal in refusals:
-            h.push.deliver(refusal)
-
-    loop = asyncio.get_running_loop()
-    loop.call_soon(time.sleep, 0.4)
-    # Due with the bound's timer, it queues the refusals behind the waiting command's resumption.
-    loop.call_at(loop.time() + 0.25, loop.call_soon, deliver)
-
-
-async def test_a_target_behind_two_amends_of_the_stop_judges_both_at_once_past_the_bound(
-    exec_venue, monkeypatch
+async def test_a_target_during_two_stop_amends_carries_the_latest_started_level_without_waiting(
+    exec_venue,
 ):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.2)
     h, stop_order, target_order = await occupied(exec_venue)
     *_, waiting = await in_flight(
         h,
@@ -778,7 +736,9 @@ async def test_a_target_behind_two_amends_of_the_stop_judges_both_at_once_past_t
         modify_command(stop_order, trigger_price=Price.from_str("1.08600")),
         modify_command(target_order, price=Price.from_str("1.10500")),
     )
-    refused_once_the_waiting_command_resumes(h, 1, 2)
+    assert waiting.done()
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=2)
 
     await asyncio.wait_for(waiting, timeout=2.0)
 
@@ -787,20 +747,21 @@ async def test_a_target_behind_two_amends_of_the_stop_judges_both_at_once_past_t
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.086, 1.1),
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.086, 1.105),
     ]
-    assert len(h.logged(LogLevel.WARNING)) == 2
+    assert h.logged(LogLevel.WARNING) == []
 
 
-async def test_a_target_judges_the_amends_of_a_closed_and_a_standing_stop_at_once_past_the_bound(
-    exec_venue, monkeypatch
+async def test_a_target_uses_the_standing_stops_amend_and_ignores_a_closed_stops_amend(
+    exec_venue,
 ):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.2)
     h, older_stop, target_order = await occupied(exec_venue)
     await modify(h, older_stop, trigger_price=Price.from_str("1.08300"))
     newer_stop = h.place(stop(h, trigger="1.09000"), ticket=f"{POSITION}-SL-2", position=POSITION)
     await modify(h, newer_stop, trigger_price=Price.from_str("1.09300"))
     canceled(h, newer_stop)
     (waiting,) = await in_flight(h, modify_command(target_order, price=Price.from_str("1.10500")))
-    refused_once_the_waiting_command_resumes(h, 1, 2)
+    assert waiting.done()
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=2)
 
     await asyncio.wait_for(waiting, timeout=2.0)
 
@@ -809,78 +770,75 @@ async def test_a_target_judges_the_amends_of_a_closed_and_a_standing_stop_at_onc
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.093, 1.1),
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.105),
     ]
-    warnings = h.logged(LogLevel.WARNING)
-    for stop_order in (older_stop, newer_stop):
-        named = f"{stop_order.client_order_id!r} {execution.Command.AMEND} within"
-        assert len([warning for warning in warnings if named in warning]) == 1
+    assert h.logged(LogLevel.WARNING) == []
 
 
 @pytest.mark.parametrize(
-    ("retcode", "outcome"),
+    ("retcode", "stop_event"),
     [
-        (mirror.TRADE_RETCODE_DONE, execution.SendOutcome.DONE),
-        (mirror.TRADE_RETCODE_INVALID_STOPS, execution.SendOutcome.REFUSED),
+        (mirror.TRADE_RETCODE_DONE, "OrderAccepted"),
+        (mirror.TRADE_RETCODE_INVALID_STOPS, "OrderRejected"),
     ],
     ids=["done", "refused"],
 )
-async def test_a_stop_a_target_stopped_waiting_for_settles_on_its_late_verdict(
-    exec_venue, monkeypatch, retcode, outcome
+async def test_a_stop_and_its_already_sent_target_settle_on_their_own_verdicts(
+    exec_venue, retcode, stop_event
 ):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.05)
     h = await connected(exec_venue)
     h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     _, waiting = await in_flight(h, submit_command(h, stop(h)), submit_command(h, target(h)))
-    awaited = h.client._pending[1]
 
     await asyncio.wait_for(waiting, timeout=1.0)
 
-    assert not awaited.outcome.done()
+    assert h.events == []
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
     ]
-    (warning,) = h.logged(LogLevel.WARNING)
+    assert h.logged(LogLevel.WARNING) == []
 
     await h.verdict(retcode, request_id=1)
     await h.verdict(request_id=2)
 
-    assert awaited.outcome.result() == outcome
-    assert (h.client._pending, h.client._unanswered) == ({}, [])
-    assert h.logged(LogLevel.WARNING) == [warning]
+    assert [type(event).__name__ for event in h.events] == [stop_event, "OrderAccepted"]
+    settled = list(h.ledger)
+    await h.verdict(retcode, request_id=1)
+    await h.verdict(request_id=2)
+    assert h.ledger == settled
+    assert h.logged(LogLevel.WARNING) == []
 
 
-@pytest.mark.parametrize("past_the_bound", [False, True], ids=["while-waiting", "past-the-bound"])
-async def test_a_target_cancelled_while_it_waits_ends_alone_leaving_the_stop_to_its_verdict(
-    exec_venue, monkeypatch, past_the_bound
+@pytest.mark.parametrize(
+    "after_stop_verdict", [False, True], ids=["before-verdict", "after-verdict"]
+)
+async def test_cancelling_a_finished_task_withdraws_neither_bracket_command(
+    exec_venue, after_stop_verdict
 ):
-    monkeypatch.setattr(execution, "_VERDICT_BOUND_S", 0.2)
     h = await connected(exec_venue)
     h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     _, waiting = await in_flight(h, submit_command(h, stop(h)), submit_command(h, target(h)))
-    awaited = h.client._pending[1]
-    (cancelled,) = h.client._unanswered
+    assert waiting.done()
+    if after_stop_verdict:
+        await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    assert waiting.cancel() is False
+    await waiting
 
-    if past_the_bound:
-        loop = asyncio.get_running_loop()
-        # The bound's timer and the cancel both run before the waiting command resumes.
-        loop.call_soon(time.sleep, 0.4)
-        loop.call_at(loop.time() + 0.25, waiting.cancel)
-    else:
-        waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
-
-    assert cancelled.outcome.result() == execution.SendOutcome.NOT_SENT
-    assert h.client._unanswered == []
-    assert not awaited.outcome.done()
-    assert len(sent_requests(h)) == 1
+    assert [type(event).__name__ for event in h.events] == (
+        ["OrderRejected"] if after_stop_verdict else []
+    )
+    assert len(sent_requests(h)) == 2
     assert h.logged(LogLevel.WARNING) == []
 
-    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    if not after_stop_verdict:
+        await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    assert [type(event).__name__ for event in h.events] == ["OrderRejected"]
+    await h.verdict(request_id=2)
 
-    assert awaited.outcome.result() == execution.SendOutcome.REFUSED
-    assert h.client._pending == {}
-    assert h.names() == ["OrderRejected", "AccountState"]
+    assert h.names() == ["OrderRejected", "AccountState", "OrderAccepted", "AccountState"]
+    settled = list(h.ledger)
+    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
+    await h.verdict(request_id=2)
+    assert h.ledger == settled
 
 
 async def test_a_stop_the_venue_refuses_as_invalid_is_rejected_with_its_retcode_and_comment(
@@ -905,13 +863,30 @@ async def test_a_buy_stop_entry_the_venue_refuses_as_invalid_is_rejected_with_it
     assert h.events[1].reason == "TRADE_RETCODE_INVALID_PRICE: Invalid price"
 
 
-async def test_a_stop_on_a_position_the_venue_does_not_hold_is_rejected_unsent(exec_venue):
+POSITION_CLOSED = trade_result(
+    retcode=mirror.TRADE_RETCODE_POSITION_CLOSED,
+    comment="Position with the specified POSITION_IDENTIFIER has already been closed",
+)
+POSITION_CLOSED_REASON = (
+    "TRADE_RETCODE_POSITION_CLOSED: "
+    "Position with the specified POSITION_IDENTIFIER has already been closed"
+)
+
+
+@pytest.mark.parametrize(
+    ("make", "call"),
+    [(stop, calls.Call.BRACKET), (close, calls.Call.CLOSE)],
+    ids=["bracket", "close"],
+)
+async def test_an_exit_of_a_position_the_venue_no_longer_holds_is_rejected_by_mts_code(
+    exec_venue, make, call
+):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding()
-    await submit(h, stop(h))
+    h.venue.order_send.return_value = POSITION_CLOSED
+    await submit(h, make(h))
     assert h.names() == ["OrderSubmitted", "OrderRejected"]
-    assert str(POSITION) in h.events[1].reason
-    h.venue.order_send.assert_not_called()
+    assert h.events[1].reason == POSITION_CLOSED_REASON
+    assert [asked for asked, _ in h.push.requests] == [call]
 
 
 # ── Cancel and amend ─────────────────────────────────────────────────────────
@@ -923,7 +898,6 @@ async def occupied(exec_venue, *, sl=1.08, tp=1.1):
     stop_order = h.place(stop(h), ticket=f"{POSITION}-SL-1", position=POSITION)
     target_order = h.place(target(h), ticket=f"{POSITION}-TP-1", position=POSITION)
     await h.connect()
-    h.venue.positions_get.side_effect = holding(long_position(sl=sl, tp=tp))
     return h, stop_order, target_order
 
 
@@ -959,6 +933,142 @@ async def test_a_cancel_the_venue_refuses_is_rejected_with_the_retcode(exec_venu
     assert h.events[0].reason == "TRADE_RETCODE_INVALID_STOPS: Invalid stops"
 
 
+def pending(h, order, event):
+    """Applies the pending update or cancel NT's strategy applies to an order before it hands the
+    command over."""
+    order.apply(event(order))
+    h.cache.update_order(order)
+
+
+async def test_a_cancel_of_a_stop_after_a_newer_one_was_submitted_is_refused_by_the_newer_id(
+    exec_venue,
+):
+    h, older, _ = await occupied(exec_venue)
+    h.place(stop(h, trigger="1.08200"), status=OrderStatus.SUBMITTED, position=POSITION)
+    pending(h, older, TestEventStubs.order_pending_cancel)
+    await cancel(h, older)
+    assert h.names() == ["OrderCancelRejected"]
+    assert h.events[0].reason == f"{POSITION}-SL-2 took its place"
+    assert h.push.requests == []
+
+
+@pytest.mark.parametrize("command", ["cancel", "modify"])
+async def test_a_command_naming_the_newest_stop_pending_its_command_proceeds(exec_venue, command):
+    h, stop_order, _ = await occupied(exec_venue)
+    if command == "cancel":
+        pending(h, stop_order, TestEventStubs.order_pending_cancel)
+        await cancel(h, stop_order)
+        level = 0.0
+    else:
+        pending(h, stop_order, TestEventStubs.order_pending_update)
+        await modify(h, stop_order, trigger_price=Price.from_str("1.08300"))
+        level = 1.083
+    ((call, intent),) = h.push.requests
+    assert call is calls.Call.BRACKET
+    assert (intent["position"], intent["slot"], intent["generation"]) == (
+        POSITION,
+        CommandSlot.SL,
+        1,
+    )
+    assert (intent["sl"], intent["tp"]) == (level, 1.1)
+
+
+async def test_a_bracket_deal_fills_the_stop_pending_its_modify(exec_venue):
+    h, stop_order, _ = await occupied(exec_venue)
+    pending(h, stop_order, TestEventStubs.order_pending_update)
+    await turn(h, [bracket_deal()])
+    assert [fill.client_order_id for fill in fills(h)] == [stop_order.client_order_id]
+
+
+def cached(h, order):
+    """Caches `order` against the position as NT's engine does before it hands the submit over."""
+    h.cache.add_order(order, PositionId(str(POSITION)))
+    return order
+
+
+async def test_an_unsent_cached_stop_takes_no_fill_of_the_accepted_one(exec_venue):
+    h, stop_order, _ = await occupied(exec_venue)
+    cached(h, stop(h, trigger="1.08200"))
+    await turn(h, [bracket_deal()])
+    assert [fill.client_order_id for fill in fills(h)] == [stop_order.client_order_id]
+
+
+async def test_an_unsent_cached_stop_does_not_refuse_a_cancel_of_the_accepted_one(exec_venue):
+    h, stop_order, _ = await occupied(exec_venue)
+    cached(h, stop(h, trigger="1.08200"))
+    pending(h, stop_order, TestEventStubs.order_pending_cancel)
+    await cancel(h, stop_order)
+    assert h.names() == []
+    ((call, intent),) = h.push.requests
+    assert (call, intent["generation"], intent["sl"]) == (calls.Call.BRACKET, 1, 0.0)
+
+
+async def test_an_early_bracket_verdict_settles_a_reopened_positions_stop(exec_venue):
+    h = await connected(exec_venue)
+    h.push.tickets[POSITION] = 8200001
+
+    def answered_after_verdict(request):
+        h.push.deliver(verdict_of(request, 41, mirror.TRADE_RETCODE_DONE))
+        return trade_result(request_id=41)
+
+    h.venue.order_send.side_effect = answered_after_verdict
+    await submit(h, stop(h))
+    await h.drained()
+    assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
+    assert h.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
+
+
+async def test_two_reopened_positions_early_verdicts_each_accept_their_own_stop(exec_venue):
+    h = await connected(exec_venue)
+    other = POSITION + 1
+    h.push.tickets.update({POSITION: 8200001, other: 8200002})
+    request_ids = {8200001: 41, 8200002: 42}
+    h.venue.order_send.side_effect = lambda request: trade_result(
+        request_id=request_ids[request["position"]]
+    )
+    answered = {POSITION: asyncio.Event(), other: asyncio.Event()}
+    released = {POSITION: asyncio.Event(), other: asyncio.Event()}
+    request = h.push.request
+
+    async def held_answer(call, **arguments):
+        answer = await request(call, **arguments)
+        answered[arguments["position"]].set()
+        await released[arguments["position"]].wait()
+        return answer
+
+    h.push.request = held_answer
+    first, second = stop(h), stop(h)
+    sending = [
+        asyncio.create_task(submit(h, first, POSITION)),
+        asyncio.create_task(submit(h, second, other)),
+    ]
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in answered.values())), 1)
+        for request_id in (41, 42):
+            h.push.deliver(
+                verdict_of(h.push.sent[request_id], request_id, mirror.TRADE_RETCODE_DONE)
+            )
+        released[other].set()
+        await asyncio.wait_for(sending[1], 1)
+        released[POSITION].set()
+        await asyncio.wait_for(sending[0], 1)
+    finally:
+        for event in released.values():
+            event.set()
+        await asyncio.gather(*sending, return_exceptions=True)
+    await h.drained()
+
+    accepted = [event for event in h.events if type(event).__name__ == "OrderAccepted"]
+    assert sorted(
+        (event.client_order_id.value, event.venue_order_id.value) for event in accepted
+    ) == sorted(
+        [
+            (first.client_order_id.value, f"{POSITION}-SL-1"),
+            (second.client_order_id.value, f"{other}-SL-1"),
+        ]
+    )
+
+
 async def test_a_cancel_of_an_exit_already_closed_is_rejected_naming_its_state(exec_venue):
     h, stop_order, _ = await occupied(exec_venue)
     stop_order.apply(TestEventStubs.order_canceled(stop_order))
@@ -978,72 +1088,27 @@ async def test_a_cancel_of_a_displaced_stop_is_rejected_and_leaves_the_bracket(e
     h.venue.order_send.assert_not_called()
 
 
-async def test_a_cancel_of_an_exit_whose_position_another_bracket_closed_cancels_it(exec_venue):
-    h, _, target_order = await occupied(exec_venue)
-    h.venue.positions_get.side_effect = holding()
-    h.venue.history_deals_get.side_effect = history(
-        [],
-        position_deals=[opening_deal(), bracket_deal(time_msc=1_760_000_009_000)],
-    )
-    await cancel(h, target_order)
-    assert h.names() == ["OrderCanceled", "AccountState"]
-    assert h.events[0].ts_event == 1_760_000_009_000_000_000
-    h.venue.order_send.assert_not_called()
-
-
-async def test_a_cancel_of_a_stop_whose_own_bracket_closed_the_position_is_rejected(exec_venue):
-    h, stop_order, _ = await occupied(exec_venue)
-    h.venue.positions_get.side_effect = holding()
-    h.venue.history_deals_get.side_effect = history(
-        [], position_deals=[opening_deal(), bracket_deal()]
-    )
-    await cancel(h, stop_order)
-    assert h.names() == ["OrderCancelRejected", "AccountState"]
-    assert str(POSITION) in h.events[0].reason
-    h.venue.order_send.assert_not_called()
-
-
-async def test_a_cancel_of_a_stop_its_bracket_filled_in_part_cancels_the_rest(exec_venue):
-    h, stop_order, _ = await occupied(exec_venue)
-    stop_order.apply(
-        TestEventStubs.order_filled(
-            stop_order,
-            h.instruments["EURUSD"],
-            trade_id=TradeId("7101"),
-            last_qty=Quantity.from_str("0.005"),
-        )
-    )
-    h.cache.update_order(stop_order)
-    h.venue.positions_get.side_effect = holding()
-    h.venue.history_deals_get.side_effect = history(
-        [], position_deals=[opening_deal(), bracket_deal(volume=0.005)]
-    )
-    await cancel(h, stop_order)
-    assert h.names() == ["OrderCanceled", "AccountState"]
-    h.venue.order_send.assert_not_called()
-
-
-async def test_a_cancel_after_its_bracket_closed_the_position_cancels_once_every_deal_is_booked(
+async def test_a_cancel_of_an_exit_whose_position_is_gone_is_sent_blind_and_rejected_by_mts_code(
     exec_venue,
 ):
-    h = build_client(exec_venue)
-    first = h.place(stop(h, trigger="1.07900"), ticket=f"{POSITION}-SL-1", position=POSITION)
-    fill_on(h, first, "7101", "0.005")
-    canceled(h, first)
-    second = h.place(stop(h, trigger="1.08000"), ticket=f"{POSITION}-SL-2", position=POSITION)
-    fill_on(h, second, "7102", "0.005")
-    await h.connect()
-    h.venue.positions_get.side_effect = holding()
-    h.venue.history_deals_get.side_effect = history(
-        [],
-        position_deals=[
-            opening_deal(),
-            bracket_deal(ticket=7101, volume=0.005),
-            bracket_deal(ticket=7102, volume=0.005, time_msc=1_760_000_005_100),
-        ],
-    )
-    await cancel(h, second)
-    assert h.names() == ["OrderCanceled", "AccountState"]
+    h, stop_order, _ = await occupied(exec_venue)
+    h.venue.order_send.return_value = POSITION_CLOSED
+    await cancel(h, stop_order)
+    assert h.names() == ["OrderCancelRejected"]
+    assert h.events[0].reason == POSITION_CLOSED_REASON
+    assert h.events[0].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
+    assert [call for call, _ in h.push.requests] == [calls.Call.BRACKET]
+
+
+async def test_a_cancel_refused_as_closed_then_its_brackets_deal_fills_the_stop(exec_venue):
+    h, stop_order, _ = await occupied(exec_venue)
+    h.venue.order_send.return_value = POSITION_CLOSED
+    await cancel(h, stop_order)
+    h.ledger.clear()
+    await turn(h, [bracket_deal()])
+    assert [(fill.client_order_id, fill.trade_id) for fill in fills(h)] == [
+        (stop_order.client_order_id, TradeId("7101"))
+    ]
 
 
 async def test_a_price_amend_of_the_target_moves_the_take_profit_and_updates_it(exec_venue):
@@ -1095,17 +1160,39 @@ async def test_an_amend_clears_the_other_bracket_while_nt_holds_no_order_in_it(e
     ]
 
 
-async def test_an_amend_to_a_quantity_above_the_positions_volume_updates_it_without_a_request(
-    exec_venue,
+@pytest.mark.parametrize("where", ["answer", "verdict"])
+async def test_a_quantity_only_amend_sends_one_bracket_at_both_levels_and_no_changes_updates_it(
+    exec_venue, where
 ):
     h, stop_order, _ = await occupied(exec_venue)
+    if where == "answer":
+        h.venue.order_send.return_value = trade_result(
+            retcode=mirror.TRADE_RETCODE_NO_CHANGES, comment="No changes"
+        )
     await modify(h, stop_order, quantity=Quantity.from_str("0.02"))
+    await h.drained()
+    if where == "verdict":
+        assert h.names() == []
+        await h.verdict(mirror.TRADE_RETCODE_NO_CHANGES, comment="No changes")
+    assert h.push.commands() == [
+        (
+            calls.Call.BRACKET,
+            {
+                "symbol": "EURUSD",
+                "magic": MAGIC,
+                "position": POSITION,
+                "generation": 1,
+                "slot": CommandSlot.SL,
+                "sl": 1.08,
+                "tp": 1.1,
+            },
+        )
+    ]
     assert h.names() == ["OrderUpdated", "AccountState"]
     assert (h.events[0].quantity, h.events[0].trigger_price) == (
         Quantity.from_str("0.02"),
         Price.from_str("1.08000"),
     )
-    h.venue.order_send.assert_not_called()
 
 
 async def test_a_level_amend_above_the_positions_volume_moves_the_bracket_and_updates_it(
@@ -1116,15 +1203,19 @@ async def test_a_level_amend_above_the_positions_volume_moves_the_bracket_and_up
         h, stop_order, quantity=Quantity.from_str("0.02"), trigger_price=Price.from_str("1.08300")
     )
     await h.verdict()
-    assert sent_requests(h) == [
-        {
-            "action": mirror.TRADE_ACTION_SLTP,
-            "symbol": "EURUSD",
-            "position": POSITION,
-            "magic": MAGIC,
-            "sl": 1.083,
-            "tp": 1.1,
-        }
+    assert h.push.commands() == [
+        (
+            calls.Call.BRACKET,
+            {
+                "symbol": "EURUSD",
+                "magic": MAGIC,
+                "position": POSITION,
+                "generation": 1,
+                "slot": CommandSlot.SL,
+                "sl": 1.083,
+                "tp": 1.1,
+            },
+        )
     ]
     assert h.names() == ["OrderUpdated", "AccountState"]
     assert (h.events[0].quantity, h.events[0].trigger_price) == (
@@ -1146,30 +1237,24 @@ async def test_a_level_amend_above_the_positions_volume_the_venue_refuses_is_rej
     assert len(h.venue.order_send.call_args_list) == 1
 
 
-async def test_an_amend_to_the_whole_positions_quantity_updates_it_without_a_request(exec_venue):
-    h, stop_order, _ = await occupied(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, volume=0.005))
-    await modify(h, stop_order, quantity=Quantity.from_str("0.005"))
-    assert h.names() == ["OrderUpdated", "AccountState"]
-    assert (h.events[0].quantity, h.events[0].trigger_price) == (
-        Quantity.from_str("0.005"),
-        Price.from_str("1.08000"),
-    )
-    h.venue.order_send.assert_not_called()
-
-
 async def test_an_amend_of_a_partly_filled_stop_updates_it_to_each_quantity_commanded(exec_venue):
     h, stop_order, _ = await occupied(exec_venue)
     fill_on(h, stop_order, "7101", "0.006")
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, volume=0.004))
+    h.venue.order_send.return_value = trade_result(
+        retcode=mirror.TRADE_RETCODE_NO_CHANGES, comment="No changes"
+    )
     await modify(h, stop_order, quantity=Quantity.from_str("0.004"))
+    await h.drained()
     assert h.names() == ["OrderUpdated", "AccountState"]
     assert h.events[0].quantity == Quantity.from_str("0.004")
     h.ledger.clear()
     await modify(h, stop_order, quantity=Quantity.from_str("0.010"))
+    await h.drained()
     assert h.names() == ["OrderUpdated", "AccountState"]
     assert h.events[0].quantity == Quantity.from_str("0.010")
-    h.venue.order_send.assert_not_called()
+    assert [sltp(request) for request in sent_requests(h)] == [
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1)
+    ] * 2
 
 
 # ── Closes ───────────────────────────────────────────────────────────────────
@@ -1251,11 +1336,12 @@ async def test_a_closes_deal_fills_it_on_the_position_it_closed(exec_venue):
 # ── The current ticket ───────────────────────────────────────────────────────
 
 
-async def test_a_position_moved_to_a_new_ticket_is_addressed_by_it(exec_venue):
+async def test_a_position_moved_to_a_new_ticket_is_named_by_its_identifier(exec_venue):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position(ticket=8200001, tp=0.0))
+    h.push.tickets[POSITION] = 8200001
     await submit(h, stop(h))
     await submit(h, close(h))
+    assert [intent["position"] for _, intent in h.push.commands()] == [POSITION, POSITION]
     assert [(request["action"], request["position"]) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, 8200001),
         (mirror.TRADE_ACTION_DEAL, 8200001),
@@ -1610,18 +1696,6 @@ async def test_a_stop_out_that_leaves_part_of_the_position_leaves_its_brackets_s
         (OrderStatus.ACCEPTED, Price.from_str("1.08000"), None),
         (OrderStatus.ACCEPTED, None, Price.from_str("1.10000")),
     ]
-
-
-async def test_a_cancel_of_the_stop_once_a_stop_out_closed_its_position_cancels_it(exec_venue):
-    h, stop_order, _ = await occupied(exec_venue)
-    h.venue.positions_get.side_effect = holding()
-    h.venue.history_deals_get.side_effect = history(
-        [], position_deals=[opening_deal(), stop_out_deal(time_msc=1_760_000_009_000)]
-    )
-    await cancel(h, stop_order)
-    assert h.names() == ["OrderCanceled", "AccountState"]
-    assert h.events[0].ts_event == 1_760_000_009_000_000_000
-    h.venue.order_send.assert_not_called()
 
 
 async def test_a_position_a_stop_out_closed_while_down_emits_nothing_and_cancels_its_stops(

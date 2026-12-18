@@ -8,4 +8,4 @@ Input verification additionally compares the native custom-symbol ticks to the o
 
 The compressed files preserve the captured CSV bytes. `provenance.json` records their uncompressed SHA-256 hashes, the source capture hashes, terminal build, native reader hash, UTC recording date, range and removed minute.
 
-Acceptance setup installs the fixture and awaits the hub's normal history and re-sync completion. It then reloads the original tick input with the same native installer, removes the named minute again, restores the original M1 bars, and verifies the installed data against these references before the gap request. The completed re-sync record is retained across the native reload. A subsequent re-sync before the gap answer fails acceptance.
+Acceptance installs the fixture and verifies the retained ticks and M1 bars against the independent captured references. The gap minute must be generated wholly, with its minute flagged in the answer; fitting real minutes remain unchanged.

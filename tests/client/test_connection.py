@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from hub_double import eventually, zeroed
+from hub_double import ControlledClock, eventually, zeroed
 from session_double import SessionDouble
 from venue_doubles import account_info
 from websockets.asyncio.server import serve
@@ -188,6 +188,53 @@ class TestSuccessfulConnect:
 
 class TestReadiness:
 
+    @pytest.mark.parametrize("delay", [35, 59, 61])
+    async def test_the_default_first_account_read_can_wait_up_to_sixty_seconds(
+        self, hub, ready, monkeypatch, delay
+    ):
+        config = MT5Config(account=12345678, server="Broker-Demo", ws_url=ready.ws_url)
+        conn = MT5Connection(config)
+        del hub.answers[Call.ACCOUNT_INFO]
+        clock = ControlledClock(monkeypatch)
+        connecting = asyncio.create_task(conn.connect())
+        try:
+            await hub.request_received.wait()
+            (request,) = hub.asked(Call.ACCOUNT_INFO)
+            await hub.fail(
+                request,
+                binary.AnswerError(
+                    ErrorKind.NOT_READY, "the broker clock is not verified", delay * 1000
+                ),
+            )
+            await (await hub.connections[0].ping())
+            await clock.settle()
+
+            await clock.advance(min(delay, 60) - 0.01)
+            assert not connecting.done()
+            await (await hub.connections[0].ping())
+            assert hub.asked(Call.ACCOUNT_INFO) == [request]
+
+            if delay < 60:
+                await clock.advance(0.01)
+                await (await hub.connections[0].ping())
+                assert len(hub.asked(Call.ACCOUNT_INFO)) == 2
+                await hub.answer(hub.asked(Call.ACCOUNT_INFO)[1], account_info()._asdict())
+                await asyncio.wait_for(connecting, timeout=10)
+                conn.ensure_connected()
+                assert conn.account == AccountSnapshot.from_mt5(account_info())
+            else:
+                await clock.advance(0.02)
+                with pytest.raises(MT5ConnectionError, match="not ready within 60.0s"):
+                    await asyncio.wait_for(connecting, timeout=10)
+                assert_not_connected(conn, "DISCONNECTED")
+                assert hub.asked(Call.ACCOUNT_INFO) == [request]
+        finally:
+            if not connecting.done():
+                connecting.cancel()
+                await asyncio.gather(connecting, return_exceptions=True)
+            if delay < 60 and not connecting.cancelled() and connecting.exception() is None:
+                await conn.disconnect()
+
     async def test_a_hub_that_defers_the_account_within_the_timeout_connects(
         self, hub, ready, connect
     ):
@@ -325,10 +372,13 @@ class TestSession:
         hub.answers[Call.COPY_RATES_RANGE] = [bars]
         conn = await connect()
 
-        read = await history.bars(conn.session, "X", Series.M1, NINE, NINE + 179)
+        read = await history.bars(
+            conn.session, "X", Series.M1, NINE * 1_000_000_000, (NINE + 180) * 1_000_000_000
+        )
 
-        assert read.dtype == np.dtype(list(BARS.dtype))
-        assert read.tolist() == bars.tolist()
+        assert read.result.dtype == np.dtype(list(BARS.dtype))
+        assert read.result.tolist() == bars.tolist()
+        assert read.served_through == (NINE + 180) * 1_000_000_000
 
     async def test_a_read_raises_what_the_hub_answered(self, hub, connect):
         hub.answers[Call.COPY_RATES_RANGE] = [
@@ -337,7 +387,9 @@ class TestSession:
         conn = await connect()
 
         with pytest.raises(InvalidWindow):
-            await history.bars(conn.session, "X", Series.M1, NINE, NINE)
+            await history.bars(
+                conn.session, "X", Series.M1, NINE * 1_000_000_000, NINE * 1_000_000_000
+            )
 
     def test_the_session_of_a_connection_not_connected_is_refused(self, config):
         conn = MT5Connection(config)
@@ -568,7 +620,7 @@ class TestLifecycleTransitions:
     ):
         saying_hello = asyncio.Event()
 
-        async def held(session) -> None:
+        async def held(session, epoch) -> None:
             saying_hello.set()
             await asyncio.Event().wait()
 

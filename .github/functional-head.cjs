@@ -29,3 +29,46 @@ module.exports = async function approvedHead(github, context, expected) {
   if (expected && sha !== expected) throw new Error("The approved commit is no longer current");
   return sha;
 };
+
+module.exports.result = function categoryResult(selected, all, jobs, certification) {
+  const latest = new Map();
+  for (const job of jobs) {
+    if (!latest.has(job.name) || latest.get(job.name).id < job.id) latest.set(job.name, job);
+  }
+  const failed = selected.filter(
+    category => latest.get(`functional (${category})`)?.conclusion !== "success",
+  );
+  const missing = all.filter(category => !selected.includes(category));
+  return {
+    passed: certification === "success" && failed.length === 0 && missing.length === 0,
+    failed,
+    missing,
+  };
+};
+
+module.exports.postResult = async function postResult(github, context, core) {
+  const { owner, repo } = context.repo;
+  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+    owner, repo, run_id: context.runId, filter: "all", per_page: 100,
+  });
+  const verdict = module.exports.result(
+    JSON.parse(process.env.CATEGORIES || "[]"),
+    JSON.parse(process.env.ALL_CATEGORIES || "[]"),
+    jobs, process.env.RESULT,
+  );
+  core.setOutput("passed", String(verdict.passed));
+  const detail = [
+    verdict.failed.length ? `Failed: ${verdict.failed.join(", ")}` : "",
+    verdict.missing.length ? `Not run: ${verdict.missing.join(", ")}` : "",
+  ].filter(Boolean).join(". ");
+  await core.summary.addHeading("Functional categories")
+    .addRaw(verdict.passed ? "Every category passed." : detail || "Certification failed.")
+    .write();
+  await github.rest.repos.createCommitStatus({
+    owner, repo, sha: process.env.SHA,
+    state: verdict.passed ? "success" : "failure", context: "functional",
+    description: verdict.passed ? "every category passed" : (detail || "certification failed or cancelled").slice(0, 140),
+    target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+  });
+  if (!verdict.passed) core.setFailed(detail || "certification failed or cancelled");
+};

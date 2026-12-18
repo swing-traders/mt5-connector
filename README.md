@@ -43,7 +43,7 @@ The repository ships two distributions, versioned together: one release builds b
 
 | Distribution | Import packages | Installs into | Carries |
 |---|---|---|---|
-| `mt5-connector-client` | `mt5connector.client`, `mt5connector.wire` | the Python that runs NautilusTrader | the data and execution clients, the instrument provider, the factories, the history client and the downloader, and the wire vocabulary |
+| `mt5-connector-client` | `mt5connector.client`, `mt5connector.wire` | the Python that runs NautilusTrader | the data and execution clients, the instrument provider, the factories, the history client, and the wire vocabulary |
 | `mt5-connector-server` | `mt5connector.server` | the Linux Python that runs the hub beside the terminal | the hub, the EA's source, and a copy of the wire vocabulary made when its wheel is built |
 
 `mt5connector` is a namespace package, so the two install side by side in one environment. The wire vocabulary — the inventory of the `MetaTrader5` package, the broker clock and the history protocol's names — lives once, in the client's tree.
@@ -61,7 +61,6 @@ The repository ships two distributions, versioned together: one release builds b
   - [Quick start](#quick-start)
   - [Configuration](#configuration)
     - [Symbol naming](#symbol-naming)
-  - [Downloading history](#downloading-history)
   - [Running in a node](#running-in-a-node)
     - [Bar types](#bar-types)
   - [The MT5 server](#the-mt5-server)
@@ -111,6 +110,8 @@ mamba env update -f environment.dev.yml
 just lint
 just test
 ```
+
+The unit suite needs a C++17 compiler on a host with 64-bit `long`. It compiles and executes the EA's history and spawner functions with deterministic terminal and socket doubles; the image build checks MQL5 syntax.
 
 ---
 
@@ -188,7 +189,7 @@ config = MT5Config(
     reconnect_max_delay_s     = 60.0,  # at least 0.001
 
     # How long connect() waits for the hub to answer the account, its deferrals included
-    timeout_s = 10.0,
+    timeout_s = 60.0,
 )
 ```
 
@@ -282,77 +283,11 @@ Its loads — NautilusTrader's `load_all_async` and `load_ids_async`, and `load_
 
 ---
 
-## Downloading history
-
-`MT5DataDownloader` writes a symbol's bars and quote ticks into a NautilusTrader Parquet catalog, read through the hub's [history calls](packages/server/mt5connector/server/README.md#history) on its connection's hub session; `download_ticks`, `download_bars` and `download_all` are coroutines.
-
-The downloader walks back from `end`, one request per window, until `start` or the floor the hub's `ranges` holds for the series — read before the walk, again after a window answers no rows, and once the walk ends — and records that floor in its result when it lies inside the range:
-
-- bars by the windows the terminal answers in one read, `maxbars − 11` periods, each bar stamped at the close the hub answers for it — the range names the closes — and typed by the price its symbol's chart mode names: BID or LAST, LAST where the definition states none;
-- ticks one UTC day at a time, both sizes of each the instrument's largest order.
-
-A window the hub answers with an error, or whose answer is lost, is recorded among the result's errors and the walk goes on, and so is a `ranges` read the hub answers with an error; any other error reading it raises.
-
-```python
-import asyncio
-from datetime import datetime, timezone
-
-from mt5connector.client.config import MT5Config
-from mt5connector.client.connection import MT5Connection
-from mt5connector.client.providers import MT5InstrumentProvider
-from mt5connector.client.downloader import MT5DataDownloader
-from nautilus_trader.common.component import LiveClock
-from nautilus_trader.persistence.catalog import ParquetDataCatalog
-
-
-async def main() -> None:
-    config = MT5Config(account=12345678, server="Exness-MT5Trial9", ws_url="ws://127.0.0.1:9000")
-
-    conn     = MT5Connection(config)
-    await conn.connect()
-
-    provider = MT5InstrumentProvider(conn, venue=config.venue, clock=LiveClock())
-    catalog  = ParquetDataCatalog("./catalog")
-
-    # Write the instrument definition first (required by the backtest engine)
-    instrument = await provider.load_symbol("EURUSDm")
-    catalog.write_data([instrument])
-
-    # Download bars
-    downloader = MT5DataDownloader(conn, provider, catalog)
-    result = await downloader.download_bars(
-        symbol    = "EURUSDm",
-        start     = datetime(2024, 1,  1, tzinfo=timezone.utc),
-        end       = datetime(2024, 12, 31, tzinfo=timezone.utc),
-        timeframe = 16385,  # MT5 timeframe constant: 16385 = H1
-    )
-    print(result)
-    await conn.disconnect()
-
-
-asyncio.run(main())
-```
-
-**MT5 timeframe constants:**
-
-| Timeframe | Constant |
-|-----------|----------|
-| M1  | 1 |
-| M5  | 5 |
-| M15 | 15 |
-| M30 | 30 |
-| H1  | 16385 |
-| H4  | 16388 |
-| D1  | 16408 |
-| W1  | 32769 |
-
----
-
 ## Running in a node
 
 The data and execution clients run in NautilusTrader's `TradingNode`, and the node's instrument set is NT's own: each client loads what its `instrument_provider` config names, as NT's adapters do.
 
-The data client's history requests accept anything the terminal holds, including its live recording. They wait only while their symbol's months are deleted for re-sync, until its fresh measurement restores them. Catalog downloads retain the server-synced default and claim certified whole days.
+Warmup and ingest use the same closed-history admission. Each successful answer states its served boundary; loading defers without publishing an incomplete window. Live ticks remain unfiltered.
 
 - `build_mt5_node_config` makes both clients the node's default route and gives each its `InstrumentProviderConfig(load_ids=...)`: the data client the instruments the node reads, those it trades and those it follows; the execution client those it trades.
 - A client loads what its config names when it connects — its `load_ids`, or with `load_all=True` every symbol the terminal serves — with the symbols quoting the currency pairs their conversions need (`quoted_pairs()`); reading each opens its chart, of which the terminal holds at most `CHARTS_MAX` (100) at once. A config that names neither is refused at connect with `MT5ConfigError`.
@@ -424,37 +359,69 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
   - `account` is the account as the login reported it at connect; `account_info()` reads it now. `account_info()` and `terminal_info()` read through the session and raise the hub's error for a read it fails. `disconnect()` disconnects the session: a read in flight raises `ResponseLost`, and one waiting out a deferral's delay raises `RuntimeError` when it next asks.
   - `session` is the session a caller's own reads ride on that loop, the history reads below among them; it raises `RuntimeError` on a connection not connected.
   - A connect on a connection not disconnected — connected, connecting or disconnecting — and a disconnect on one not connected raise `RuntimeError` naming its state; used as an async context manager, a connection connects on entry and disconnects on exit. A lost hub leaves the connection connected: NautilusTrader's client reconnects its session, as it does a client's.
-- Each client holds a hub session, `mt5connector.client.hub.HubSession`, on NautilusTrader's own `WebSocketClient`, which reconnects with backoff; on each reconnect the session says hello and subscribes everything it wants again, and a subscription it changes before that hello waits to ride it. NautilusTrader's client can still send a frame it held through the outage ahead of the hello: the hub refuses it and closes the connection, and the next reconnect's resend is clean — nothing is lost, at the cost of one more reconnect.
+- Each client holds a hub session, `mt5connector.client.hub.HubSession`, on NautilusTrader's own `WebSocketClient`, which reconnects with backoff; on each reconnect the session says hello and subscribes everything it wants again, and a subscription it changes before that hello waits to ride it. Each frame is sent once on its intended connection; an outage never queues it for a later connection.
+- A session's `on_frame` callback receives `binary.Ticks.ticks` as a NumPy structured array of `mirror.TICKS` records. Read fields as `frame.ticks[index]["bid"]`; tick rows have no dict methods. Producers construct the same array representation; the wire bytes are unchanged.
 - A session also asks the hub's calls: `request(call, **arguments)`, or the method named after each call with its arguments, answers `Answered(result, last_error)` once every part of the answer arrived — a struct as its record type, rows as numpy arrays, transactions as `TradeTransaction` frames.
-  - It raises the `HubAnswerError` of the answer's error kind. `Syncing`, `NotReady` and `NoPublisher` carry `retry_after_s`, and `deferring(call, **arguments)` asks again after each such delay until it is answered otherwise or its caller cancels. With `on_syncing=OnSyncing.RAISE` it raises `Syncing` at once, retaining the delay; other deferrals are still retried.
-  - A request unanswered past the hub's deadline and a margin, or in flight when the connection drops, raises `ResponseLost`.
+  - A request is sent immediately or raises `NotSent`, a `ServerUnreachable`: its connection is reconnecting, its hello has not gone out, or its write was refused. The hub never saw that request. Requests do not wait for subscription replay; replay is the session's own desired-state reconciliation, with hello first and subscriptions in first-wanted order.
+  - It raises the `HubAnswerError` of the answer's error kind. `Syncing`, `NotReady` and `NoPublisher` carry `retry_after_s`, and `deferring(call, **arguments)` asks again after each such delay until it is answered otherwise or its caller cancels.
+  - An order intent — `submit`, `close`, `bracket`, `modify` or `cancel` — the hub cannot execute now is refused with `NotServed`, without a retry delay, and rejected unsent: the clock is unverified, or no execution EA serves or it is busy. A refused command is never held or retried, even though the hub still requests the missing chart. An intent's answer is a `CommandResult` per venue action: the request the execution EA sent, MT5's result and its runtime error.
+  - A request unanswered past the hub's deadline and a margin, or in flight when the connection drops, raises `ResponseLost`. The session checks the socket each heartbeat interval, so a lost request fails while the hub stays down rather than waiting for reconnection.
   - A frame of the hub's the session cannot decode is logged as an error: an answer fails the request it answers with `ProtocolError`, a frame whose header breaks fails every request in flight with it, and a stream frame fails nothing.
-  - An `order_send` answered sent stays outstanding, across a disconnect too, until its `REQUEST` transaction reaches the session. A reconnect, and a connect after a disconnect, ask each symbol's publisher for the outstanding ones' `REQUEST` transactions, hand each to the owner as the `TradeTransaction` a live one arrives as, and drop with one warning those the publisher no longer holds.
+  - Each row of an order intent answered sent stays outstanding, across a disconnect too, until its `REQUEST` transaction reaches the session. A reconnect, and a connect after a disconnect, ask the execution EA for each symbol's outstanding `REQUEST` transactions, hand each to the owner as the `TradeTransaction` a live one arrives as, and drop with one warning those the execution EA no longer holds.
   - The data client subscribes a symbol's ticks while NautilusTrader subscribes its quotes or its mark prices: each tick is a `QuoteTick`, both sizes the instrument's largest order since the venue publishes no depth, and a `MarkPriceUpdate` at its mid. It subscribes an `EXTERNAL` bar type's series and hands NautilusTrader each closed venue bar. Its history requests answer quote ticks sized the same way, and the venue's bars as the bar type requested. Each reconnect publishes one NautilusTrader `SocketStateChanged` with state `CONNECTED` and the hub's WebSocket endpoint before restoring subscriptions and delivering live data; the initial connect publishes none. The data client resumes with the next live bar and never reads back missed bars as live data.
   - The execution client subscribes the account's trade transactions: a `DEAL_ADD` is a fill, read from the venue's history by its ticket; an `ORDER_DELETE` or `HISTORY_ADD` ends the order the venue cancelled, expired or rejected; a `TRADE_TRANSACTION_REQUEST` is the venue's verdict on the command whose request id it carries, and links the ticket of an order whose submit got no answer through its comment's digest, accepting it. A transaction naming a ticket the client cannot resolve is left to NautilusTrader's reconciliation, never booked as an external order.
-  - Each symbol's publisher publishes that symbol's transactions, so they are pushed while its chart is open: while a consumer subscribes to the symbol or the account holds open positions or pending orders on it, and for `MT5_CHART_IDLE_SECONDS` after the server last read it. The client names the symbol on every request it sends, cancels and modifies included, so a request's transaction travels through its symbol's EA.
+  - The execution EA publishes the account's transactions of every symbol, whatever the state of a symbol's publisher; its chart never closes idle. Every request goes to the EA its call's role names in the registry, `wire/calls.py`. The client names the symbol in every order intent, cancels and modifies included, which keys the request's outcome in the execution EA's outcome ring.
 - The execution client polls nothing for events: what the hub session misses — a disconnection, a ticket it could not resolve, a symbol whose chart is closed — NautilusTrader's own reconciliation heals, through its in-flight check and, once a node sets `open_check_interval_secs` and `position_check_interval_secs`, its open-order and position checks. Its one loop reports the account, and a NautilusTrader account query is answered with the account as the venue reports it then.
 - The account state carries the login's margin as one account-level margin balance in the account currency: the margin the venue states as used as initial, and the maintenance floor as maintenance.
 - There is no authentication: the server trusts its network. Its image declares no host port, loopback included; a runtime may publish the hub's port on its own host.
 
 `mt5connector.client.instrument_type_for_symbol(entry)` takes one entry from the account EA's `SYMBOLS_GET` registry and returns the NautilusTrader instrument class its definition would build. It needs only `trade_calc_mode` and opens no chart. A mode the connector cannot type, or an entry missing that field, returns `None`, so a caller can omit that entry and continue listing the rest. Resolving an exact symbol through the definition builder retains its existing refusals.
 
-`mt5connector.client.history` reads history as coroutines on the hub session each is handed as its first argument, every epoch true-UTC seconds:
+`mt5connector.client.history` reads history as coroutines on the hub session each is handed as its first argument. Request bounds and completion boundaries are true-UTC nanoseconds:
 
-- `bars(session, symbol, series, first_open_s, last_open_s)` answers the bars of a `Series` opened in that window as a numpy array of `MqlRates`' fields and each bar's `time_close`; `ticks(session, symbol, start_s, end_s, flags=TickFlags.INFO)` the ticks of those seconds as the package's array; and `ranges(session, symbol)` the hub's `Ranges`: the terminal's `maxbars`, each series' `SeriesRange` floor, the first real tick's `first_tick`, the exclusive UTC-day edge `claimable_through` certified by the hub's re-sync record, and its latest `resync_failure`, empty after success.
-- Each takes keyword-only `on_syncing=OnSyncing.WAIT` and `source=Source.SERVER_SYNCED`, with `OnSyncing` in `client.history` and `Source` in `wire.calls`. `on_syncing=OnSyncing.RAISE` raises the first `Syncing` with its `retry_after_s`; `WAIT` re-asks after its delay. `not_ready` and `no_publisher` are retried in either mode, with no deadline of their own. Any other error is the hub's `HubAnswerError` raised — `InvalidWindow` for a window starting after the terminal's time — and an answer lost to the session's deadline or a reconnect raises `ResponseLost`.
-- The server-synced default sends no extra wire argument and waits for any due re-sync. `source=Source.TERMINAL` accepts the terminal's live recording and waits only from a re-sync's deletion until measurement restores the months. This changes the gate, not the returned rows or ranges fields. The data client uses `TERMINAL` in its three history paths; the downloader and catalog providers use the default.
-- `opens_closing(series, first_close, last_close)` gives the opens a window of closes is read by, and `closing(rows, first_close, last_close)` keeps the bars closing in it.
-- A caller awaits one on its connection's session, on the loop the connection was connected on: `await history.bars(conn.session, "EURUSDm", Series.H1, first_open_s, last_open_s)`.
+- `bars(session, symbol, series, start_ns, end_ns)` and `ticks(session, symbol, start_ns, end_ns, flags=TickFlags.INFO)` take exact inclusive UTC nanosecond bounds and return `Answered`: typed arrays in `result`, the inclusive `served_through` boundary in nanoseconds, and `generated_minutes` as UTC minute opens in seconds. Bars are selected by their close; ticks by their own timestamp. Empty answers also state the boundary.
+- Bars are closed at the terminal's sampled time; ticks come from finished minutes. Real ticks must fit their M1 bar's bid range, endpoints and BID count, otherwise the entire minute uses the existing generator. Selection and caller bounds are applied afterward. The generated-minute list names only minutes whose generated ticks the answer actually returns.
+- `ranges(session, symbol)` returns the terminal's `maxbars`, each available `SeriesRange` floor and the first real tick's `first_tick`. Discovery starts each timeframe at `SERIES_SERVER_FIRSTDATE`. When `maxbars` is smaller than the possible bar count through the sampled present, discovery also tries position `maxbars - 1`, count 1. The count rounds partial periods up and adds one period; W1 counts calendar weeks. A positive error-0 positional read proves capacity; discovery then reads from the built frame's `SERIES_FIRSTDATE` by date to include any older bars retained beyond the positional limit. The first row of an error-0 dated read establishes the floor. Loading, unavailable frame metadata, or an empty dated refinement answers `syncing` under the bounded busy and deferral contract. A bar series' floor is its first bar's close, in true-UTC seconds; tick floors name the first available minute. Window reads do not require discovery first.
+- `syncing`, `not_ready` and `no_publisher` are retried after their delays until the caller cancels. Other errors are explicit. A catalog claim must lie within the boundary of a complete successful read. Generated-minute flags are answer metadata and are not catalog records.
+- A caller awaits one on its connection's session, on the loop the connection was connected on: `await history.bars(conn.session, "EURUSDm", Series.H1, start_ns, end_ns)`.
 
 ---
 
 ## Releases
 
+### 0.30.0+st
+
+- Carried from 0.20.3+st: malformed account figures and unknown account modes raise `MalformedAnswer`, a subclass of `MT5ConnectionError`.
+- The client requires `nautilus_trader==1.231.0+st.47`.
+- Carried from 0.20.10+st: an instrument's `info` states `trading.tradeable`, true only while the symbol's trade mode allows full trading. A trade mode the client does not know loads with the terminal's raw value and is not tradeable.
+- A request that cannot be written immediately raises `NotSent`. A command the hub cannot serve immediately raises `NotServed`; it is rejected unsent without waiting or retrying. An unknown command outcome stays with NT's reconciliation.
+- A bracket command no longer waits for a sibling's verdict.
+- Reads on command paths and in reports are asked once.
+- Every order is one intent, `submit`, `close`, `bracket`, `modify` or `cancel`, naming its target by exact id and answered with a `CommandResult` per venue action. The `order_send` call is removed from the hub protocol. One execution EA per login, opened at startup, sends every intent, publishes the account's trade transactions and holds each symbol's outcome record; publishers no longer carry commands or transactions.
+- The server runs a dedicated account EA. Symbol-named position, order and margin-rate reads use that symbol's publisher; account-wide reads use the account EA. Health requires the spawner, account and execution EAs and a fresh verified clock, which any serving EA can relay.
+- The hub protocol is wire version 4 and refuses every other version, so a peer of an earlier release is refused at its hello. It adds `receipt` and `cancel` frames, and a busy under correlation 0 covers the whole EA.
+- `MT5Config.timeout_s` defaults to 60 s, and deferred work is asked again after 1 s.
+- The EA-to-hub binary protocol adds `chart_status` (kind 22), carrying the spawner's listed-chart count and terminal capacity as two uint32 values. Health exposes `chart_count` and `chart_limit`; the count is cleared when the spawner disconnects and remains unknown until its replacement reports.
+- Symbol-named account reads defer until the symbol's publisher opens.
+- Chart opens progress ahead of unrelated closes. Each spawner pass permits one chart close and one Market Watch deselection, preserving hidden conversion symbols.
+- Instrument loads, cancel batches and report reads fan out by key. Historical quote and bar construction yields between batches; pushed tick frames carry a structured NumPy array in `Ticks.ticks`.
+- The history API no longer accepts `on_syncing`, and `OnSyncing` is removed. Remove that argument and its import; history reads continue waiting out the hub's deferrals.
+- `history.bars` and `history.ticks` take exact inclusive request windows in UTC nanoseconds, on NT's timestamp: a bar is selected by its close and a tick by its own time. They return `Answered`, whose `served_through` states the inclusive served boundary on every answer, empty ones included.
+- Only closed history is served: bars closed at the terminal's sampled time and ticks from finished minutes. A window still loading answers `syncing`, never a partial or empty success.
+- Real ticks are admitted per minute, as the Strategy Tester does, only when they fit that minute's M1 bar; otherwise the whole minute comes from the generator, and the answer names the generated minutes whose ticks it returns. A tick selection outside MT5's three is refused.
+- A bar series' floor in `ranges` is its first bar's close. Discovery starts at the server's first date. When the bar limit can cut the history, a successful read at its last permitted position proves capacity, then a dated read from the built frame's first date establishes the floor, including older bars retained beyond that position. Unsettled refinement answers `syncing`.
+- The history source selector is removed: no `source` argument and no `Source`. `ranges` no longer carries the re-sync fields `claimable_through` and `resync_failure`; no history-control state is persisted.
+- Answers travel one part at a time, each sent on the consumer's receipt of the one before, and a consumer can cancel a read.
+- `MT5DataDownloader` is removed. Read `history.bars`, `history.ticks` or `history.ranges` on the connection's session instead.
+
+### Publishing
+
 - `VERSION` holds the one version both distributions carry.
+- Functional certification has eleven categories, each its own GitHub job, serialized on the demo login. Their list comes from the tests' category declarations. A full successful run posts the one `functional` status and gates tag publishing; a dispatch selecting fewer categories cannot open that gate. Use GitHub's "Re-run failed jobs" to repeat a failed category while retaining the passed categories' results.
+- History setup watches chart-service health and shares the category deadline derived from the workflow's job timeout, less a 45-second pytest teardown allowance (the flatten's 30-second settle bound plus the 15-second busy margin) and a 39-second cleanup reserve. That reserve is run `48690624023`'s longest observed post-pytest cleanup, 23.0497166 seconds in job `149742356993`, plus the 15-second busy margin rounded up; `tools/README.md` records the timestamps and log locations. Expiry interrupts pytest and waits out the teardown allowance before any kill, so its fixtures flatten and save their logs. Every terminal's container log is saved before removal; an always-run workflow step also saves containers left at cancellation. Evidence is redacted before upload, and a failed `functional` status fails the result job.
+- `python -m functional categories` lists the categories. `just functional-category chart-load path/to/private.env` runs one locally; `python -m functional --env-file path/to/private.env --category chart-load -- -k loaded` narrows its tests while keeping its preparation and cleanup stages. `just functional path/to/private.env` runs every category in order. Each category closes only positions and orders carrying the connector's certification magics before its cases and during cleanup; foreign holdings are left untouched and refuse the run. Redacted evidence is retained for seven days.
 - The connector `Dockerfile` pins the published terminal image by tag and digest in its `terminal` stage. The manual `terminal-image.yml` Action builds the terminal-only image and skips publishing a build already tagged. A terminal upgrade changes that one image reference in a PR, checked by the image tier.
 - A `vX.Y.Z+st` tag builds both wheels, each `py3-none-any` with a sha256 sidecar, and the server image. The image is pushed to `ghcr.io/swing-traders/mt5-connector-server:vX.Y.Z-st` once the image tier passes on it; only then are all four wheel files attached to one GitHub release and the PEP 503 index rebuilt on this repository's GitHub Pages, one page per project: `/simple/mt5-connector-client/` and `/simple/mt5-connector-server/`.
-- Functional certification runs by hand and publishes nothing. Release publication is independent of its result.
 - A manual `build-wheel` run with `dry-run` enabled rehearses the release jobs: both wheels and their checksums, the image build and image tier, release artifact download, and index generation. It skips the image push, release creation, and index deployment.
 - The image package is public. A new package's visibility is private by GitHub's default and no API sets it, so the first release's push is followed, once, by making the package public in its settings (Change visibility); later pushes keep it.
 - Consumers pin a release exactly, suffix included, from that index: `+st` is a constant local segment marking the fork's own index, never a build counter, and PyPI accepts no local version, so no release elsewhere can satisfy the pin.
@@ -470,7 +437,7 @@ just test
 All tests but the image tier's and the live hub tier's mock the MT5 terminal — no live connection required to run them.
 
 ```
-tests/client/              — the adapter: connection, data and execution clients, instruments, factories, the history client and the downloader
+tests/client/              — the adapter: connection, data and execution clients, instruments, factories and the history client
 tests/server/              — the WS hub: its streams, requests, clock gate, epoch conversion and settings, the EA's half of the protocol, and the MQL5 generator
 tests/image/               — the server image, started on a made-up account; its GUI driver and log tail
 tests/live/                — the hub and its EAs in two running images, through the client's hub session
@@ -481,12 +448,16 @@ The image tier runs against a built image when `MT5_IMAGE_TEST` names it, as the
 
 The live hub tier, `tests/live/`, runs against two running images' hubs on one account when `MT5_LIVE_HUB_SYMBOL` names a symbol that account trades, weekends included; the server README's [live hub tier](packages/server/mt5connector/server/README.md#the-live-hub-tier) playbook starts both and runs it. Every case leaves the account flat:
 
+- the execution burst: 150 minimum-volume entries from five nodes on the first ten eligible currency pairs by name over three rounds, every entry placed and answered without refusal, and the account flat after each round;
+- orders answered with queued publisher reads, a cold count or another node adding a timeframe; live cases check outcomes, and offline hub cases hold publisher work to prove ordering;
 - every read the spawner and a publisher serve, and a deal read by its ticket;
 - the symbol's ticks and M1 bars;
 - a pending order whose expiration has passed, which the venue refuses, and a command for a symbol no publisher serves;
-- its history: the floors `ranges` reports against a bar read from 1970 and the first real tick, windows before the M1 floor, before the ticks' floor and in the daily lead-in, one starting after the terminal's time, a cold M1 window, a day of ticks from the ticks' floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
-- the era spread rule: minutes from the spread floor on and before the first real tick synthesised from their M1 bars with each bar's own spread; a positive-volume bar with no tick inside the tick era fails the read;
-- on the terminal whose `MaxBars` is capped, the one window over the span cap a capped frame allows, whole and as thirds, a wide read beginning at the M1 floor `ranges` reports or one period after it, and a day of ticks between the ticks' floor and the M1 floor, settled with no minute synthesised.
+- its history: the first closes `ranges` reports against available bar windows, the first available tick minute, a window starting after the terminal's time, a cold M1 window, a day of ticks from the tick floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
+- the generator: a bar-bearing minute with no real ticks is generated from its M1 bar with that bar's spread, including gaps inside the tick era; fitting real minutes stay unchanged;
+- on the terminal whose `MaxBars` is capped, a wide M1 read whose first bar closes at the M1 floor `ranges` reports or one period after it, and a window from that first close through the present, read whole and as thirds.
+
+The burst's command-line driver and live cases share symbol selection. A pair is margined in its base currency and priced in a different profit currency. Metals and energies quoted the same way also qualify. It must be fully tradeable, have a positive minimum volume, support FOK or IOC filling, and have a positive two-sided quote less than 60 seconds old. Other instruments are excluded before any quote lookup opens a publisher chart.
 
 ---
 
@@ -508,7 +479,6 @@ mt5-connector/
 │   │       │   ├── constants.py     # venue, account-loop and reconnect defaults
 │   │       │   ├── currencies.py    # the precision ladder a venue currency code is built by
 │   │       │   ├── data.py          # MT5DataClient — pushed ticks, marks and venue bars, and history requests
-│   │       │   ├── downloader.py    # MT5DataDownloader — historical bar download
 │   │       │   ├── errors.py        # custom exceptions
 │   │       │   ├── execution.py     # MT5LiveExecutionClient — orders, their events, and reconciliation reports
 │   │       │   ├── factories.py     # LiveDataClientFactory + LiveExecClientFactory wiring
@@ -585,6 +555,7 @@ The hub has not verified the broker clock: the terminal is still booting, or it 
 - A reduce-only order is an exit of the position its submit names (NT's position id, the venue's position identifier), translated into what the venue holds for one, which is one stop loss and one take profit per position:
   - A stop-market order becomes the position's stop loss and a limit order its take profit. The order's venue order id is synthetic, `<identifier>-SL-<n>` or `<identifier>-TP-<n>`; a later order of the same kind moves the bracket and cancels the order it took the place of.
   - A cancel clears the bracket, and a modify moves it. The bracket has no volume and covers whatever the position holds, so the quantity a modify states changes nothing at the venue and is the order's own figure.
+  - Each bracket command sets both slots, carrying NT's current level for the other exit without waiting for its verdict. A later refusal never resends or rolls back that command; the caller owns reasserting its desired levels.
   - The venue answers a request setting a bracket to what it already holds with "no changes" (10025), which confirms the setting: a stop or target sent again to the level the venue holds is accepted like any other.
   - A market order closes the position by its current ticket at the order's quantity, whatever brackets stand: the venue alone judges that volume, and the position's stop loss and take profit stay on whatever remains.
   - A stop loss or take profit that fires is a fill of the order holding that bracket. The order first takes the ticket of the order the venue executed the bracket with as its venue order id, and each fill reports under the ticket of its execution.
@@ -592,7 +563,10 @@ The hub has not verified the broker clock: the terminal is still booting, or it 
   - A bracket can execute in parts, each part an execution of its own: the order keeps every execution ticket it took, across a restart too, and a later deal of one of them fills that order even after another order took the bracket.
   - An exit order reports once, under the ticket it took last, however many executions the venue records for it, and always as the exit: its own type, quantity and level. Once its bracket no longer holds it, the report carries the volume its executions filled at their average price, and reads filled when they filled the order, canceled when they did not.
   - A pending order bound to a position, a reduce-only stop-limit order, and an exit that expires are rejected before anything is sent: the venue ignores a pending order's position, and its fill would open a new one.
-- A submit, modify or cancel the terminal answered sent is settled by the venue's verdict, its `REQUEST` transaction; one the venue may have acted on without the client learning it — a verdict of 10031, an answer lost to a timeout or a connection closed after the request arrived — emits no event and logs a warning, and the transactions the venue pushes for it or NT's reconciliation settle the order. A request the terminal refused or that never reached the venue is rejected at once, one that never left the client as `not sent`.
+- A submit, modify or cancel follows what the client knows:
+  - A known unsent command — `NotSent`, `NotServed` or another hub refusal — is rejected at once with `not sent: …`, without waiting or retrying. Submit emits `OrderRejected`, modify `OrderModifyRejected` and cancel `OrderCancelRejected`.
+  - A command the venue may have acted on — a verdict of 10031, `ResponseLost`, a broken answer, an EA gone or a timeout — emits no event and logs one warning. Its venue transactions or NT's in-flight reconciliation settle the order.
+  - Reads on command paths and in reports ask once. A deferral rejects the command unsent or raises to NT from the report; reads completing a pushed venue event and the client's startup load honour the API's deferrals until answered or cancelled.
 - Fills come from the venue's deals alone, pushed as they happen, once per deal; deals already in the history when the client connects are never emitted, except a stop loss's or take profit's deal no exit order in NT's cache has booked while an exit holds its execution or occupies that bracket. Connect emits those before it returns, and fails naming the deal when it cannot build one, so the next start tries again.
 - Past backtest performance does not guarantee live performance. Spreads, slippage, and execution latency differ between backtest and live environments.
 

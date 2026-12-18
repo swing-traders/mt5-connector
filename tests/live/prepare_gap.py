@@ -1,4 +1,4 @@
-"""Install a native gap, complete normal re-sync, and reload its ticks before acceptance."""
+"""Import the frozen custom gap and record its local source before acceptance."""
 
 import argparse
 import asyncio
@@ -11,10 +11,10 @@ from pathlib import Path
 import prepare_tickgen
 import tickgen_gap
 
+from functional.__main__ import confirm_flat
 from functional.runtime import BASES, Runtime
 from functional.session import connected
 from functional.settings import Redactor, load, write
-from mt5connector.server.hub_resync import Outcome
 from mt5connector.wire import calls
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +25,6 @@ EA_SOURCE = "packages/server/mt5connector/server/mql5/Expert/ticks.mq5"
 class Mode(StrEnum):
     INSTALL = "install"
     READ = "read"
-    RELOAD = "reload"
 
 
 def native(runtime, image, name, env_file, volume, output, mode):
@@ -90,13 +89,6 @@ def native(runtime, image, name, env_file, volume, output, mode):
         time.sleep(1)
     runtime.stop(container)
     facts = tickgen_gap.verify_native(job / "out", fixture, read_only=mode is Mode.READ)
-    if mode is Mode.RELOAD and (
-        facts["reload"] != 1
-        or facts["written_bars"] != fixture.provenance["counts"]["bars"]
-        or facts["written_ticks"] != fixture.provenance["counts"]["broker_ticks"]
-        or facts["deleted_ticks"] != fixture.provenance["counts"]["removed_ticks"]
-    ):
-        raise ValueError("native gap reload did not restore its captured input")
     print(f"GAP_NATIVE_{mode.upper()}_VERIFIED " + json.dumps(facts), flush=True)
     return job / "out"
 
@@ -106,30 +98,14 @@ async def completed(runtime, port, symbol):
     try:
         account = (await asyncio.wait_for(session.request(calls.Call.ACCOUNT_INFO), 120)).result
         runtime.redact.hide(account.name, account.company)
-        answered = await asyncio.wait_for(
+        answered = await runtime.waiting(
+            port,
             session.deferring(calls.Call.RANGES, symbol=symbol),
-            3 * (600 + calls.HISTORY_BUSY_S) + 60,
+            f"{symbol} imported history",
         )
-        if answered.result.resync_failure:
-            raise RuntimeError(f"gap history re-sync failed: {answered.result.resync_failure}")
-        return {
-            "first_tick": answered.result.first_tick,
-            "claimable_through": answered.result.claimable_through,
-            "resync_failure": answered.result.resync_failure,
-        }
+        return {"first_tick": answered.result.first_tick}
     finally:
-        await session.disconnect()
-
-
-def record(runtime, container, symbol):
-    source = (
-        "import json; from pathlib import Path; "
-        f"p=Path({str(Path(BASES) / '.mt5-connector/resync.json')!r}); "
-        "print(json.dumps(json.loads(p.read_text()) if p.exists() else {}))"
-    )
-    return json.loads(runtime.command("podman", "exec", container, "python", "-c", source)).get(
-        symbol
-    )
+        await asyncio.wait_for(session.disconnect(), 120)
 
 
 def logs(runtime, container):
@@ -162,34 +138,21 @@ def prepare(arguments, runtime, values):
     with tempfile.TemporaryDirectory(prefix="gap-") as private:
         env_file = Path(private) / ".env"
         write(env_file, values)
-        native(runtime, arguments.image, arguments.name, env_file, volume, output, Mode.INSTALL)
-        prepare_tickgen.start_candidate(
-            arguments.image, arguments.name, env_file, volume, arguments.port
-        )
-        runtime.healthy(arguments.name, arguments.port)
-        completion = asyncio.run(completed(runtime, arguments.port, symbol))
-        deadline = time.monotonic() + 60
-        persisted = record(runtime, arguments.name, symbol)
-        while persisted is None or Outcome(persisted["outcome"]) is not Outcome.DOWNLOADED:
-            if time.monotonic() > deadline:
-                raise TimeoutError("hub did not persist its completed gap re-sync")
-            time.sleep(0.1)
-            persisted = record(runtime, arguments.name, symbol)
-        (output / "completed-resync.json").write_text(json.dumps(persisted, indent=2) + "\n")
-        (output / "initial-hub.log").write_text(logs(runtime, arguments.name))
-        print("GAP_HUB_RESYNC_COMPLETED " + json.dumps(completion), flush=True)
-        prepare_tickgen.podman("stop", "--time", "190", arguments.name)
-        prepare_tickgen.podman("rm", arguments.name)
         snapshot = native(
-            runtime, arguments.image, arguments.name, env_file, volume, output, Mode.RELOAD
+            runtime, arguments.image, arguments.name, env_file, volume, output, Mode.INSTALL
         )
         prepare_tickgen.start_candidate(
             arguments.image, arguments.name, env_file, volume, arguments.port
         )
-        runtime.healthy(arguments.name, arguments.port)
-        tickgen_gap.no_repeat_resync(logs(runtime, arguments.name), symbol)
-        if record(runtime, arguments.name, symbol) != persisted:
-            raise RuntimeError("hub changed its completed re-sync record after native tick reload")
+        try:
+            asyncio.run(confirm_flat(runtime, arguments.port))
+            runtime.healthy(arguments.name, arguments.port)
+            completion = asyncio.run(completed(runtime, arguments.port, symbol))
+            (output / "initial-hub.log").write_text(logs(runtime, arguments.name))
+            print("GAP_IMPORTED_HISTORY_MEASURED " + json.dumps(completion), flush=True)
+        except BaseException:
+            asyncio.run(confirm_flat(runtime, arguments.port))
+            raise
     reference = output / "reference"
     reference.mkdir()
     for target, source in (("gap-ticks.csv", "native-ticks.csv"), ("gap-bars.csv", "bars.csv")):
@@ -212,11 +175,10 @@ def prepare(arguments, runtime, values):
         },
         "snapshot": str(snapshot.relative_to(output)),
         "completion": completion,
-        "resync_record": persisted,
         "source_sha256": {EA_SOURCE: prepare_tickgen.sha256(ROOT / EA_SOURCE)},
     }
     (output / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-    print("GAP_READY_AFTER_NATIVE_RELOAD " + str(output), flush=True)
+    print("GAP_READY " + str(output), flush=True)
 
 
 def main():

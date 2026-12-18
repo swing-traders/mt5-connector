@@ -1,23 +1,21 @@
 """Every epoch a hub frame carries converted between true UTC and the broker's clock at the era of
 the timestamp itself; a range read's window judged in true UTC and read across its broker bounds.
 
-State: a Conversion's verdict on each broker hour it met, whether the clock repeats or skips it, for
-one frame or answer part; and a request's Results, for the life of its answer, the true-UTC window
-it keeps records of and the true-UTC open of the last bar it passed on, so a bar opening in the same
-period in a later part is dropped."""
+State: a Conversion's verdict on each broker hour it met, whether the clock repeats or skips it,
+for one frame or answer part."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import numpy as np
 
-from mt5connector.server.encoding import bar_close, bar_closes
+from mt5connector.server.encoding import bar_close
 from mt5connector.server.eras import Eras
 from mt5connector.server.repeated_hours import RepeatedHours
-from mt5connector.server.windows import broker_window, reading_into
+from mt5connector.server.windows import broker_window
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.broker_clock import BrokerClock
-from mt5connector.server.wire.history_wire import BAR_CLOSE, BARS, Series, bar_series
+from mt5connector.server.wire.history_wire import BAR_CLOSE, bar_series
 from mt5connector.server.wire.push_wire import (
     TRANSACTION_EPOCHS,
     Stream,
@@ -28,7 +26,6 @@ from mt5connector.server.wire.push_wire import (
 _HOUR_S = 3_600
 # The reads of a true-UTC window, which their EA reads across its broker window.
 WINDOWS = frozenset({calls.Call.COPY_RATES_RANGE, calls.Call.COPY_TICKS_RANGE})
-_BARS = np.dtype(list(BARS.dtype))
 
 
 class Conversion:
@@ -124,9 +121,8 @@ def published(
     raises ValueError for a bar of a timeframe no series serves."""
     conversion = Conversion(clock, repeated_hours)
     if isinstance(frame, binary.Ticks):
-        ticks = tuple(
-            conversion.record(mirror.TICKS.epochs, tick, binary.FrameKind.TICK.name.lower())
-            for tick in frame.ticks
+        ticks = conversion.rows(
+            mirror.TICKS.epochs, frame.ticks, binary.FrameKind.TICK.name.lower()
         )
         subscription = Subscription(Stream.TICKS, frame.symbol)
         passed = Published(subscription, frame.symbol, binary.Ticks(frame.symbol, ticks))
@@ -166,113 +162,40 @@ def window_refusal(arguments: dict[str, object], terminal_time: int) -> str | No
     it is valid."""
     if arguments["date_from"] > arguments["date_to"]:
         return "the window starts after it ends"
-    elif arguments["date_from"] > terminal_time:
+    elif arguments["date_from"] > terminal_time * 1_000_000_000:
         return (
             f"the window starts at {_iso(arguments['date_from'])}, after the terminal's time "
-            f"{_iso(terminal_time)}"
+            f"{_iso(terminal_time * 1_000_000_000)}"
         )
     else:
         return None
 
 
 def _iso(epoch: int) -> str:
-    return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
+    seconds, nanoseconds = divmod(epoch, 1_000_000_000)
+    text = datetime.fromtimestamp(seconds, UTC).isoformat(timespec="seconds")
+    if nanoseconds:
+        return text.replace("+00:00", f".{nanoseconds:09d}+00:00")
+    return text
 
 
 def broker_arguments(
     row: calls.Row, arguments: dict[str, object], clock: BrokerClock
 ) -> dict[str, object]:
-    """A request's arguments as its EA reads them: each epoch on the broker's clock, a trade
-    request's included, and a range read's window as the broker bounds it reads across."""
+    """A request's arguments as its EA reads them: each epoch on the broker's clock, and a range
+    read's window as the broker bounds it reads across."""
     converted = dict(arguments)
     if row.call in WINDOWS:
-        lo, hi = broker_window(clock, arguments["date_from"], arguments["date_to"])
-        # A zero bound is no time and stays zero.
-        if arguments["date_from"] != 0:
-            converted["date_from"] = lo
-        if arguments["date_to"] != 0:
-            converted["date_to"] = hi
+        start = arguments["date_from"]
+        end = arguments["date_to"]
+        lo, hi = broker_window(clock, start // 1_000_000_000, end // 1_000_000_000)
+        if start != 0:
+            converted["date_from"] = start + (lo - start // 1_000_000_000) * 1_000_000_000
+        if end != 0:
+            converted["date_to"] = end + (hi - end // 1_000_000_000) * 1_000_000_000
     else:
         for argument in row.arguments:
             if argument.name in arguments:
                 if argument.type is calls.ArgType.EPOCH:
                     converted[argument.name] = clock.to_broker(arguments[argument.name])
-                elif argument.type is calls.ArgType.TRADE_REQUEST:
-                    request = dict(arguments[argument.name])
-                    for name in binary.TRADE_REQUEST.epochs:
-                        request[name] = clock.to_broker(request[name])
-                    converted[argument.name] = request
     return converted
-
-
-class Results:
-    """One request's answer parts converted to true UTC as a consumer receives them: a range read's
-    records reading into its window, and of two bars opening at one true-UTC second the first."""
-
-    def __init__(
-        self,
-        row: calls.Row,
-        arguments: dict[str, object],
-        clock: BrokerClock,
-        repeated_hours: RepeatedHours,
-    ) -> None:
-        self._row = row
-        self._clock = clock
-        self._repeated_hours = repeated_hours
-        # The series of a bar read's timeframe.
-        self.series: Series | None = None
-        if row.shape is calls.Shape.RATES:
-            self.series = bar_series(arguments["timeframe"])
-        self._window: tuple[int, int] | None = None
-        if row.call in WINDOWS:
-            self._window = (arguments["date_from"], arguments["date_to"])
-        self._last_open: int | None = None
-
-    def part(self, value: object) -> object:
-        """A part's results in true UTC."""
-        conversion = Conversion(self._clock, self._repeated_hours)
-        where = self._row.call.name.lower()
-        if self._row.shape is calls.Shape.STRUCT:
-            converted = conversion.record(self._row.layout.epochs, value, where)
-        elif self._row.shape is calls.Shape.STRUCTS:
-            converted = [
-                conversion.record(self._row.layout.epochs, record, where) for record in value
-            ]
-        elif self._row.shape is calls.Shape.TICK:
-            converted = conversion.record(mirror.TICKS.epochs, value, where)
-        elif self._row.shape is calls.Shape.TICKS:
-            kept = self._in_window(value, value["time_msc"] // 1000)
-            converted = conversion.rows(mirror.TICKS.epochs, kept, where)
-        elif self._row.shape is calls.Shape.RATES:
-            converted = self._bars(self._in_window(value, value["time"]), conversion, where)
-        else:
-            converted = [_transaction(conversion, transaction, where) for transaction in value]
-        return converted
-
-    def _in_window(self, rows: np.ndarray, seconds: np.ndarray) -> np.ndarray:
-        """The rows whose broker second reads into the read's window."""
-        return rows[reading_into(self._clock, seconds, *self._window)]
-
-    def _bars(self, rates: np.ndarray, conversion: Conversion, where: str) -> np.ndarray:
-        """The bars with their opens and closes in true UTC, of two opening at one true-UTC second
-        the first."""
-        opened = conversion.rows(mirror.RATES.epochs, rates, where)
-        opens = opened["time"].astype(np.int64)
-        kept = np.ones(len(opens), dtype=bool)
-        kept[1:] = opens[1:] != opens[:-1]
-        if len(opens) > 0 and self._last_open is not None:
-            kept[0] = opens[0] != self._last_open
-        dropped = rates["time"][~kept].astype(np.int64)
-        _, firsts = np.unique(dropped // _HOUR_S, return_index=True)
-        for position in sorted(firsts.tolist()):
-            broker_open = int(dropped[position])
-            self._repeated_hours.warn_dropped_bar(
-                where, "time", broker_open, broker_open // _HOUR_S
-            )
-        if kept.any():
-            self._last_open = int(opens[kept][-1])
-        bars = np.zeros(int(kept.sum()), dtype=_BARS)
-        for name in mirror.RATES.names:
-            bars[name] = opened[name][kept]
-        bars[BAR_CLOSE] = bar_closes(conversion.eras, self.series, rates["time"][kept])
-        return bars

@@ -13,7 +13,7 @@ bool BuildStep()
 {
     if (probeFile != INVALID_HANDLE)
     {
-        probeClock += 20000;
+        probeClock += 1000;
         FileWrite(probeFile, probePhase, "work", probeClock, 0);
     }
     return true;
@@ -26,7 +26,7 @@ int BuildSize(const T &values[])
     return ArraySize(values);
 }
 
-void SendBusy(const ulong requestId, const uint boundSeconds);
+void SendBusy(const uint boundSeconds);
 
 #define GetTickCount64 BuildClock
 #define OnInit UnusedOnInit
@@ -42,17 +42,35 @@ void SendBusy(const ulong requestId, const uint boundSeconds);
 #undef OnTick
 #undef OnTradeTransaction
 
-void SendBusy(const ulong requestId, const uint boundSeconds)
+void SendBusy(const uint boundSeconds)
 {
     FileWrite(probeFile, probePhase, "busy", probeClock, boundSeconds);
+}
+
+MqlRates probeBars[];
+MqlTick probeTicks[];
+
+// Keep the native admission and merge, supplying completed reads without terminal I/O.
+bool ReadM1(const HistoryRequest *r, HistoryRun &run, const long lo, const long hi,
+            MqlRates &bars[])
+{
+    ArrayCopy(bars, probeBars);
+    return true;
+}
+
+bool SettleTicks(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ read,
+                 const long fromMsc, const long toOrCount, MqlTick &rows[])
+{
+    ArrayCopy(rows, probeTicks);
+    return true;
 }
 
 void BeginBuild(const string phase, HistoryRequest *r)
 {
     probePhase = phase;
-    probeClock = 0;
-    r.busyAt = 0;
-    FileWrite(probeFile, probePhase, "busy", probeClock, HUB_HISTORY_BUSY_S);
+    probeClock = 1;
+    g_buildBusyAt = probeClock;
+    FileWrite(probeFile, probePhase, "busy", probeClock, BUSY_BUILD_S);
 }
 
 void EndBuild()
@@ -100,8 +118,25 @@ void OnStart()
     BeginBuild("append", r);
     AppendTickless(r, run, bars, tickless, 0, ticks);
     EndBuild();
+    ArrayCopy(probeBars, bars);
+    ArrayResize(probeTicks, 256);
+    for (int i = 0; i < 128; i++)
+    {
+        if (i % 2 == 0)
+            probeBars[i].tick_volume = 2;
+        probeTicks[2 * i] = a[i];
+        probeTicks[2 * i].bid = 100;
+        probeTicks[2 * i].flags = TICK_FLAG_BID;
+        probeTicks[2 * i + 1] = b[i];
+        probeTicks[2 * i + 1].bid = 101;
+        probeTicks[2 * i + 1].flags = TICK_FLAG_BID;
+    }
+    r.symbol = _Symbol;
+    r.flags = COPY_TICKS_ALL;
+    r.from = 60000 * SECOND_NS;
+    r.servedThrough = (60000 + 128 * 60) * SECOND_NS - 1;
     BeginBuild("merge", r);
-    Merge(a, b, ticks);
+    ReadTickWindow(r, run, 60000, 60000 + 128 * 60 - 1);
     EndBuild();
     BeginBuild("keep_ticks", r);
     KeepTicksWithin(ticks, 0, 100000000);

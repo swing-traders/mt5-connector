@@ -1,4 +1,4 @@
-# Release tags publish the wheels and image after the image tier passes.
+# Publishing is called by the tag's successful functional result.
 name: build-wheel
 
 on:
@@ -16,8 +16,6 @@ on:
         description: Run the release jobs without publishing.
         type: boolean
         default: true
-  push:
-    tags: ["v*"]
 
 jobs:
   build:
@@ -62,18 +60,18 @@ jobs:
             dist/mt5_connector_server-*
 
   image:
-    if: inputs.publish || github.event_name == 'push' || inputs.dry-run
+    if: inputs.publish || inputs.dry-run
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/image.yml
     with:
-      push: ${{ (inputs.publish || github.event_name == 'push') && startsWith(github.ref, 'refs/tags/') }}
+      push: ${{ inputs.publish && startsWith(github.ref, 'refs/tags/') }}
       ref: ${{ inputs.ref || github.sha }}
 
   release:
     needs: [build, image]
-    if: inputs.publish || github.event_name == 'push' || inputs.dry-run
+    if: inputs.publish || inputs.dry-run
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -84,7 +82,7 @@ jobs:
           path: dist
 
       - uses: softprops/action-gh-release@v2
-        if: (inputs.publish || github.event_name == 'push') && startsWith(github.ref, 'refs/tags/')
+        if: inputs.publish && startsWith(github.ref, 'refs/tags/')
         with:
           files: |
             dist/mt5_connector_client-*
@@ -95,11 +93,11 @@ jobs:
   # `release` triggers, so the index is published from here instead.
   publish-index:
     needs: release
-    if: inputs.publish || github.event_name == 'push' || inputs.dry-run
+    if: inputs.publish || inputs.dry-run
     permissions:
       contents: read
       pages: write
       id-token: write
     uses: ./.github/workflows/publish-index.yml
     with:
-      publish: ${{ (inputs.publish || github.event_name == 'push') && startsWith(github.ref, 'refs/tags/') }}
+      publish: ${{ inputs.publish && startsWith(github.ref, 'refs/tags/') }}

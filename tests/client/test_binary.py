@@ -6,7 +6,9 @@ their offset."""
 import json
 import struct
 
+import numpy as np
 import pytest
+from hub_double import assert_frame_equal, tick_rows
 
 from mt5connector.wire import binary, mirror
 from mt5connector.wire.binary import CodecError, ErrorKind, FrameKind, Sender
@@ -167,7 +169,7 @@ def zeroed(layout: binary.Layout, **values) -> dict:
     return record | values
 
 
-def header(kind, payload=b"", *, version=2, flags=0, correlation=0, count=0, length=None):
+def header(kind, payload=b"", *, version=4, flags=0, correlation=0, count=0, length=None):
     if length is None:
         length = len(payload)
     return binary.HEADER.pack(version, kind, flags, correlation, count, length) + payload
@@ -180,7 +182,7 @@ def test_the_header_is_twenty_bytes_and_no_frame_opens_as_json():
     raw = binary.encode(binary.Ack(7))
 
     assert binary.HEADER.size == 20
-    assert raw[0] == binary.VERSION == 2
+    assert raw[0] == binary.VERSION == 4
     assert chr(raw[0]) not in ' \t\r\n{["-0123456789tfn'
     with pytest.raises(ValueError):
         json.loads(raw)
@@ -210,7 +212,22 @@ def test_a_captured_sixty_byte_tick_decodes_to_the_values_the_probe_read():
     decoded = binary.decode(header(FrameKind.TICK, payload, count=1), Sender.HUB)
 
     assert len(captured) == 60
-    assert decoded == binary.Ticks("EURUSD", (PROBE_TICK,))
+    assert_frame_equal(decoded, binary.Ticks("EURUSD", tick_rows(PROBE_TICK)))
+
+
+def test_ticks_decode_as_a_structured_array_with_the_same_wire_bytes():
+    second = PROBE_TICK | {"bid": 1.086}
+    records = PROBE.pack(*PROBE_TICK.values()) + PROBE.pack(*second.values())
+    symbol = b"EURUSD"
+    payload = struct.pack("<H", len(symbol)) + symbol + records
+    raw = header(FrameKind.TICK, payload, count=2)
+
+    decoded = binary.decode(raw, Sender.HUB)
+
+    assert isinstance(decoded.ticks, np.ndarray)
+    assert decoded.ticks.dtype == np.dtype(list(mirror.TICKS.dtype))
+    assert decoded.ticks.tolist() == [tuple(PROBE_TICK.values()), tuple(second.values())]
+    assert binary.encode(decoded) == raw
 
 
 # ── The struct layouts ────────────────────────────────────────────────────────
@@ -344,8 +361,8 @@ TRANSACTION = binary.TradeTransaction(
         binary.Ack(7),
         binary.Refusal(""),
         binary.Refusal("ünïcødé € and 中文"),
-        binary.Ticks("EURUSD", ()),
-        binary.Ticks("EURUSD.a", (tick(1), tick(2))),
+        binary.Ticks("EURUSD", tick_rows()),
+        binary.Ticks("EURUSD.a", tick_rows(tick(1), tick(2))),
         binary.Bar("EURUSD", Series.M5, bar()),
         TRANSACTION,
         binary.Answer(2**63, 0, True, 0, 1, b"\x01" + b"\x00" * 7),
@@ -370,7 +387,29 @@ TRANSACTION = binary.TradeTransaction(
     ],
 )
 def test_a_frame_the_hub_sends_a_consumer_round_trips(frame):
-    assert binary.decode(binary.encode(frame), Sender.HUB) == frame
+    assert_frame_equal(binary.decode(binary.encode(frame), Sender.HUB), frame)
+
+
+def test_a_not_served_answer_is_a_refusal_without_a_delay_and_no_ea_may_send_it():
+    message = b"no publisher for X; chart requested"
+    payload = b"\x00" * 8 + b"\x09" + struct.pack("<H", len(message)) + message
+    raw = header(FrameKind.ANSWER, payload, flags=2, correlation=17)
+
+    answer = binary.decode(raw, Sender.HUB)
+
+    assert answer.request_id == 17
+    assert answer.error.kind.value == 9
+    assert answer.error.message == message.decode()
+    assert answer.error.retry_after_ms is None
+    assert binary.encode(answer) == raw
+    with pytest.raises(CodecError, match="an EA answering not_served"):
+        binary.decode(raw, Sender.EA)
+    with pytest.raises(CodecError, match="a retry delay on a not_served answer"):
+        binary.encode(
+            binary.Answer(
+                17, 0, True, 0, error=binary.AnswerError(answer.error.kind, message.decode(), 50)
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -419,7 +458,7 @@ def test_a_string_past_its_length_prefix_is_refused():
     ("raw", "sender", "message"),
     [
         (b"\x02\x04\x00", Sender.HUB, "offset 0: 3 bytes hold no header"),
-        (header(FrameKind.ACK, version=1), Sender.HUB, "offset 0: version 1 is not 2"),
+        (header(FrameKind.ACK, version=1), Sender.HUB, "offset 0: version 1 is not 4"),
         (header(FrameKind.ACK, length=4), Sender.HUB, "offset 16: a payload of 4 bytes"),
         (header(FrameKind.HELLO), Sender.HUB, "offset 1: a hello frame from the hub"),
         (header(FrameKind.ACK, flags=1), Sender.HUB, "offset 2: flags 0x1 on a ack frame"),

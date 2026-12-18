@@ -3,6 +3,7 @@ shape of its answer, the role of the EA that serves it — none for a call the h
 and the deadline it waits under; and the codecs of a call's arguments and of its answer's
 results."""
 
+import struct
 from collections import namedtuple
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
@@ -11,20 +12,29 @@ import numpy as np
 
 from . import binary, mirror
 from .binary import CodecError, Reader, Writer
+from .history_result import (
+    HistoryRows,
+    NativeHistoryRows,
+    join_history,
+    read_history,
+    write_history,
+)
 from .history_wire import BARS, TICK_TIMEFRAME, Series, bar_series
-from .push_wire import ChartRole
+from .push_wire import ChartRole, CommandKind, CommandSide, CommandSlot
 
 # The deadlines a request waits under, which bind the hub and the session alike: a read's answer, a
 # command's answer that it was sent, and the margin past a busy's bound.
 READ_DEADLINE_S = 5.0
 COMMAND_DEADLINE_S = 1.0
 BUSY_MARGIN_S = 10.0
-# A history request's deadline from the moment it is sent, and the bound of the busy its history EA
-# renews while it is pending: the EA serves one request at a time, each blocking in the terminal's
-# calls, and a request queued behind another's call hears no busy until that call returns.
+# The request id of a busy for the whole EA, which no request carries: the hub numbers its requests
+# from 1.
+EA_BUSY_ID = 0
+# A history request's deadline: its EA serves one request at a time, each a measurement and reads
+# that can take minutes, so a request waits behind those queued before it.
 HISTORY_BUSY_S = 900
 # How long a deferred request waits before it is asked again, by default.
-RETRY_AFTER_S = 5.0
+RETRY_AFTER_S = 1.0
 # The most result bytes an EA's answer part carries, which keeps its frame within the hub's 1 MiB
 # message limit.
 PART_BYTES = 1_000_000
@@ -33,6 +43,8 @@ _TICKS = np.dtype(list(mirror.TICKS.dtype))
 _RATES = np.dtype(list(mirror.RATES.dtype))
 _BARS = np.dtype(list(BARS.dtype))
 _U32_MAX = 0xFFFFFFFF
+_U64_MAX = 0xFFFFFFFFFFFFFFFF
+_U64 = struct.Struct("<Q")
 
 
 class Call(IntEnum):
@@ -47,7 +59,6 @@ class Call(IntEnum):
     ORDERS_GET = 9
     HISTORY_ORDERS_GET = 10
     HISTORY_DEALS_GET = 11
-    ORDER_SEND = 12
     COPY_RATES_RANGE = 13
     COPY_TICKS_RANGE = 15
     RANGES = 17
@@ -56,6 +67,11 @@ class Call(IntEnum):
     TRADING_SESSIONS = 20
     SYMBOL_MARGIN_RATE = 21
     HISTORY_DEALS_RECOVER = 22
+    SUBMIT = 23
+    CLOSE = 24
+    BRACKET = 25
+    MODIFY = 26
+    CANCEL = 27
 
 
 class ArgType(StrEnum):
@@ -65,15 +81,16 @@ class ArgType(StrEnum):
     STRING = "string"
     # An int64 of epoch seconds: true UTC from a consumer, the broker's clock to the EA.
     EPOCH = "epoch"
-    # MqlTradeRequest's field sequence.
-    TRADE_REQUEST = "trade_request"
+    DOUBLE = "double"
     # A count, then each MQL5 request id as a uint32.
     REQUEST_IDS = "request_ids"
+    # A count, then each order ticket as a uint64.
+    TICKETS = "tickets"
+    # Exact history-window bounds, on UTC to the hub and on the broker clock to the EA.
+    EPOCH_NS = "epoch_nanoseconds"
 
 
-class Source(IntEnum):
-    SERVER_SYNCED = 0
-    TERMINAL = 1
+_SYMBOL_ACCOUNT_CALLS = frozenset({Call.POSITIONS_GET, Call.ORDERS_GET, Call.SYMBOL_MARGIN_RATE})
 
 
 class Shape(StrEnum):
@@ -92,10 +109,14 @@ class Shape(StrEnum):
     SESSIONS = "sessions"
     # Records of the three structs one OnTradeTransaction call receives, back to back.
     TRANSACTIONS = "transactions"
+    # An order intent's CommandResult per venue action.
+    COMMAND_RESULTS = "command_results"
 
 
 # The shapes of a result of rows, which alone travels in parts.
-_ROWS = frozenset({Shape.STRUCTS, Shape.TICKS, Shape.RATES, Shape.TRANSACTIONS})
+_ROWS = frozenset(
+    {Shape.STRUCTS, Shape.TICKS, Shape.RATES, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS}
+)
 
 
 class Wait(StrEnum):
@@ -111,12 +132,13 @@ class Argument:
     name: str
     type: ArgType
     required: bool
+    # The push_wire enum an integer argument's value is a member of.
+    enum: type[IntEnum] | None = None
 
 
 @dataclass(frozen=True)
 class Row:
-    """A call, its arguments and their forms, its answer's shape and layout, the role of the EA that
-    serves it, and the deadline it waits under."""
+    """A call's wire contract, routing role and the EA roles that can serve it."""
 
     call: Call
     arguments: tuple[Argument, ...]
@@ -126,12 +148,16 @@ class Row:
     layout: binary.Layout | None = None
     # The argument sets of which a call carries at least one in full.
     forms: tuple[tuple[str, ...], ...] = ()
-    hub_arguments: tuple[Argument, ...] = ()
+    roles: frozenset[ChartRole] = frozenset()
+
+    def __post_init__(self):
+        if self.role is not None:
+            object.__setattr__(self, "roles", self.roles | {self.role})
 
 
 @dataclass(frozen=True)
 class SeriesRange:
-    """A series' floor in true UTC, when the hub learned it, and its generation."""
+    """A first bar close or tick minute in UTC seconds, its measurement time and generation."""
 
     floor: int
     measured_at: int
@@ -140,13 +166,11 @@ class SeriesRange:
 
 @dataclass(frozen=True)
 class Ranges:
-    """A symbol's floors, first real tick, certified UTC-day edge and latest re-sync failure."""
+    """A symbol's available floors and first real tick."""
 
     maxbars: int
     series: dict[Series, SeriesRange]
     first_tick: int = 0
-    claimable_through: int = 0
-    resync_failure: str = ""
 
 
 @dataclass(frozen=True)
@@ -162,24 +186,34 @@ _ARG_TYPES = {
     mirror.ParamKind.INT: ArgType.INTEGER,
     mirror.ParamKind.STR: ArgType.STRING,
     mirror.ParamKind.DATETIME: ArgType.EPOCH,
-    mirror.ParamKind.REQUEST: ArgType.TRADE_REQUEST,
 }
 _SYMBOL = Argument("symbol", ArgType.STRING, required=True)
-_SOURCE = Argument("source", ArgType.INTEGER, required=False)
+_MAGIC = Argument("magic", ArgType.INTEGER, required=True)
+_COMMENT = Argument("comment", ArgType.STRING, required=True)
+_SIDE = Argument("side", ArgType.INTEGER, required=True, enum=CommandSide)
+_KIND = Argument("kind", ArgType.INTEGER, required=True, enum=CommandKind)
+_VOLUME = Argument("volume", ArgType.DOUBLE, required=True)
+_PRICE = Argument("price", ArgType.DOUBLE, required=True)
+_TRIGGER = Argument("trigger", ArgType.DOUBLE, required=True)
+# True-UTC epoch seconds a pending order expires at; 0 is good till cancelled.
+_EXPIRY = Argument("expiry", ArgType.EPOCH, required=True)
+_DEVIATION = Argument("deviation", ArgType.INTEGER, required=True)
+# A position's identifier, which outlives the ticket the venue holds it under.
+_POSITION = Argument("position", ArgType.INTEGER, required=True)
 
 
 def _package(call: Call, name: mirror.FunctionName, role: ChartRole, wait: Wait) -> Row:
     """The row of a call that is one package function, its arguments and answer as the inventory
     declares them."""
     function = mirror.FUNCTIONS[name]
-    arguments = tuple(
-        Argument(param.name, _ARG_TYPES[param.kind], param.required) for param in function.params
-    )
+    arguments = []
+    for param in function.params:
+        kind = _ARG_TYPES[param.kind]
+        if kind is ArgType.EPOCH and call in (Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE):
+            kind = ArgType.EPOCH_NS
+        arguments.append(Argument(param.name, kind, param.required))
     struct_layout = None
-    if name is mirror.FunctionName.ORDER_SEND:
-        shape = Shape.STRUCT
-        struct_layout = binary.TRADE_RESULT
-    elif name is mirror.FunctionName.SYMBOLS_GET:
+    if name is mirror.FunctionName.SYMBOLS_GET:
         shape = Shape.STRUCTS
         struct_layout = binary.SYMBOL_LISTING
     elif function.result is mirror.ResultKind.STRUCT and function.struct is mirror.StructName.TICK:
@@ -196,24 +230,24 @@ def _package(call: Call, name: mirror.FunctionName, role: ChartRole, wait: Wait)
         shape = Shape.RATES
     return Row(
         call,
-        arguments,
+        tuple(arguments),
         shape,
         role,
         wait,
         struct_layout,
         function.forms,
-        (_SOURCE,) if role is ChartRole.HISTORY else (),
+        roles=frozenset({ChartRole.PUBLISHER}) if call in _SYMBOL_ACCOUNT_CALLS else frozenset(),
     )
 
 
 CALLS: dict[Call, Row] = {
     row.call: row
     for row in (
-        _package(Call.ACCOUNT_INFO, mirror.FunctionName.ACCOUNT_INFO, ChartRole.SPAWNER, Wait.READ),
+        _package(Call.ACCOUNT_INFO, mirror.FunctionName.ACCOUNT_INFO, ChartRole.ACCOUNT, Wait.READ),
         _package(
-            Call.TERMINAL_INFO, mirror.FunctionName.TERMINAL_INFO, ChartRole.SPAWNER, Wait.READ
+            Call.TERMINAL_INFO, mirror.FunctionName.TERMINAL_INFO, ChartRole.ACCOUNT, Wait.READ
         ),
-        _package(Call.SYMBOLS_GET, mirror.FunctionName.SYMBOLS_GET, ChartRole.SPAWNER, Wait.READ),
+        _package(Call.SYMBOLS_GET, mirror.FunctionName.SYMBOLS_GET, ChartRole.ACCOUNT, Wait.READ),
         _package(Call.SYMBOL_INFO, mirror.FunctionName.SYMBOL_INFO, ChartRole.PUBLISHER, Wait.READ),
         _package(
             Call.SYMBOL_INFO_TICK,
@@ -222,23 +256,20 @@ CALLS: dict[Call, Row] = {
             Wait.READ,
         ),
         _package(
-            Call.POSITIONS_GET, mirror.FunctionName.POSITIONS_GET, ChartRole.SPAWNER, Wait.READ
+            Call.POSITIONS_GET, mirror.FunctionName.POSITIONS_GET, ChartRole.ACCOUNT, Wait.READ
         ),
-        _package(Call.ORDERS_GET, mirror.FunctionName.ORDERS_GET, ChartRole.SPAWNER, Wait.READ),
+        _package(Call.ORDERS_GET, mirror.FunctionName.ORDERS_GET, ChartRole.ACCOUNT, Wait.READ),
         _package(
             Call.HISTORY_ORDERS_GET,
             mirror.FunctionName.HISTORY_ORDERS_GET,
-            ChartRole.SPAWNER,
+            ChartRole.ACCOUNT,
             Wait.READ,
         ),
         _package(
             Call.HISTORY_DEALS_GET,
             mirror.FunctionName.HISTORY_DEALS_GET,
-            ChartRole.SPAWNER,
+            ChartRole.ACCOUNT,
             Wait.READ,
-        ),
-        _package(
-            Call.ORDER_SEND, mirror.FunctionName.ORDER_SEND, ChartRole.PUBLISHER, Wait.COMMAND
         ),
         _package(
             Call.COPY_RATES_RANGE,
@@ -259,14 +290,14 @@ CALLS: dict[Call, Row] = {
             Shape.RANGES,
             ChartRole.HISTORY,
             Wait.HISTORY,
-            hub_arguments=(_SOURCE,),
         ),
-        # A publisher answers each request id its outcome log holds with its REQUEST transaction.
+        # The execution EA answers each request id the symbol's outcome ring holds with its REQUEST
+        # transaction.
         Row(
             Call.OUTCOMES,
             (_SYMBOL, Argument("request_ids", ArgType.REQUEST_IDS, required=True)),
             Shape.TRANSACTIONS,
-            ChartRole.PUBLISHER,
+            ChartRole.EXECUTION,
             Wait.READ,
         ),
         Row(Call.COMMISSION_SCHEDULE, (_SYMBOL,), Shape.SCHEDULE, None, Wait.READ),
@@ -274,7 +305,7 @@ CALLS: dict[Call, Row] = {
         _package(
             Call.SYMBOL_MARGIN_RATE,
             mirror.FunctionName.SYMBOL_MARGIN_RATE,
-            ChartRole.SPAWNER,
+            ChartRole.ACCOUNT,
             Wait.READ,
         ),
         # A position's deals, read on its symbol's history chart so the read never queues behind an
@@ -286,6 +317,73 @@ CALLS: dict[Call, Row] = {
             ChartRole.HISTORY,
             Wait.READ,
             binary.layout(mirror.STRUCTS[mirror.StructName.TRADE_DEAL]),
+        ),
+        # The order intents, the connector's own command contract: each names what it acts on by
+        # the id that identifies it exactly, and the execution EA translates it into the venue's
+        # requests, a CommandResult per venue action.
+        Row(
+            Call.SUBMIT,
+            (
+                _SYMBOL,
+                _MAGIC,
+                _COMMENT,
+                _SIDE,
+                _KIND,
+                _VOLUME,
+                _PRICE,
+                _TRIGGER,
+                _EXPIRY,
+                _DEVIATION,
+            ),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        Row(
+            Call.CLOSE,
+            (_SYMBOL, _MAGIC, _COMMENT, _POSITION, _SIDE, _VOLUME, _DEVIATION),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        # An exit's id is its position, slot and generation; sl and tp are both levels the position
+        # is set to, 0 clearing one.
+        Row(
+            Call.BRACKET,
+            (
+                _SYMBOL,
+                _MAGIC,
+                _POSITION,
+                Argument("slot", ArgType.INTEGER, required=True, enum=CommandSlot),
+                Argument("generation", ArgType.INTEGER, required=True),
+                Argument("sl", ArgType.DOUBLE, required=True),
+                Argument("tp", ArgType.DOUBLE, required=True),
+            ),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        Row(
+            Call.MODIFY,
+            (
+                _SYMBOL,
+                _MAGIC,
+                Argument("ticket", ArgType.INTEGER, required=True),
+                _KIND,
+                _PRICE,
+                _TRIGGER,
+                _EXPIRY,
+            ),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
+        ),
+        Row(
+            Call.CANCEL,
+            (_SYMBOL, _MAGIC, Argument("tickets", ArgType.TICKETS, required=True)),
+            Shape.COMMAND_RESULTS,
+            ChartRole.EXECUTION,
+            Wait.COMMAND,
         ),
     )
 }
@@ -301,46 +399,23 @@ SymbolMarginRate = STRUCT_TYPES[mirror.StructName.SYMBOL_MARGIN_RATE]
 
 
 def routed_symbol(row: Row, arguments: dict[str, object]) -> str | None:
-    """The symbol whose EA serves a request, or whose relays answer it; None for the spawner's."""
-    if row.role is ChartRole.SPAWNER:
+    """The symbol a request is of: the one whose EA serves it or whose relays answer it, and an
+    order's own; None for account reads."""
+    if row.call in _SYMBOL_ACCOUNT_CALLS:
+        return arguments.get("symbol")
+    elif row.role is ChartRole.ACCOUNT:
         return None
-    elif row.call is Call.ORDER_SEND:
-        return arguments["request"]["symbol"]
     else:
         return arguments["symbol"]
-
-
-def trade_request(fields: dict[str, object]) -> dict[str, object]:
-    """A whole MqlTradeRequest from the fields given, every other member zero as MQL5 initialises
-    it; raises ValueError naming a field it has no member for."""
-    unknown = sorted(set(fields) - set(binary.TRADE_REQUEST.fields))
-    if unknown:
-        raise ValueError(f"MqlTradeRequest: unknown field: {', '.join(unknown)}")
-    request = {}
-    for member in binary.TRADE_REQUEST.members:
-        kind = mirror.accessor(member.declared)
-        if member.name in fields:
-            request[member.name] = fields[member.name]
-        elif kind is mirror.Accessor.STRING:
-            request[member.name] = ""
-        elif kind is mirror.Accessor.DOUBLE:
-            request[member.name] = 0.0
-        else:
-            request[member.name] = 0
-    return request
 
 
 # ── Arguments ─────────────────────────────────────────────────────────────────
 
 
-def _all_arguments(row: Row) -> tuple[Argument, ...]:
-    return row.arguments + row.hub_arguments
-
-
 def encode_arguments(row: Row, arguments: dict[str, object]) -> tuple[int, bytes]:
     """The count and the bytes of a request's arguments, each by its index in the row; raises
     ValueError for an argument the row does not take, one of the wrong type, or a missing one."""
-    known = {argument.name for argument in _all_arguments(row)}
+    known = {argument.name for argument in row.arguments}
     unknown = sorted(set(arguments) - known)
     if unknown:
         raise ValueError(f"{row.call.name.lower()}: unknown argument: {', '.join(unknown)}")
@@ -349,7 +424,7 @@ def encode_arguments(row: Row, arguments: dict[str, object]) -> tuple[int, bytes
         raise ValueError(refusal)
     writer = Writer()
     count = 0
-    for index, argument in enumerate(_all_arguments(row)):
+    for index, argument in enumerate(row.arguments):
         if argument.name in arguments:
             writer.u8(index)
             _write_argument(writer, row, argument, arguments[argument.name])
@@ -366,16 +441,19 @@ def decode_arguments(row: Row, request: binary.Request) -> dict[str, object]:
     for _ in range(request.count):
         at = reader.offset
         index = reader.u8("argument index")
-        if not last < index < len(_all_arguments(row)):
+        if not last < index < len(row.arguments):
             raise CodecError(f"argument offset {at}: index {index} is out of order or range")
         last = index
-        argument = _all_arguments(row)[index]
+        argument = row.arguments[index]
         arguments[argument.name] = _read_argument(reader, argument)
-        if argument is _SOURCE:
+        members = argument.enum
+        if members is not None:
             try:
-                arguments[argument.name] = Source(arguments[argument.name])
+                arguments[argument.name] = members(arguments[argument.name])
             except ValueError:
-                raise CodecError(f"source {arguments[argument.name]} is unknown") from None
+                raise CodecError(
+                    f"{argument.name} {arguments[argument.name]} is not a {members.__name__}"
+                ) from None
     reader.done()
     refusal = _arguments_refusal(row, set(arguments))
     if refusal is not None:
@@ -386,7 +464,7 @@ def decode_arguments(row: Row, request: binary.Request) -> dict[str, object]:
 def _arguments_refusal(row: Row, given: set[str]) -> str | None:
     missing = [
         argument.name
-        for argument in _all_arguments(row)
+        for argument in row.arguments
         if argument.required and argument.name not in given
     ]
     if missing:
@@ -399,7 +477,7 @@ def _arguments_refusal(row: Row, given: set[str]) -> str | None:
 
 def _write_argument(writer: Writer, row: Row, argument: Argument, value: object) -> None:
     where = f"{row.call.name.lower()}.{argument.name}"
-    if argument.type is ArgType.INTEGER or argument.type is ArgType.EPOCH:
+    if argument.type in (ArgType.INTEGER, ArgType.EPOCH, ArgType.EPOCH_NS):
         if not _is_integer(value):
             raise ValueError(f"{where}: {value!r} is not an integer")
         writer.i64(value)
@@ -407,10 +485,16 @@ def _write_argument(writer: Writer, row: Row, argument: Argument, value: object)
         if not isinstance(value, str):
             raise ValueError(f"{where}: {value!r} is not a string")
         writer.string(value)
-    elif argument.type is ArgType.TRADE_REQUEST:
-        if not (isinstance(value, dict) and set(value) == set(binary.TRADE_REQUEST.fields)):
-            raise ValueError(f"{where}: not a whole MqlTradeRequest")
-        binary.write_record(writer, binary.TRADE_REQUEST, value)
+    elif argument.type is ArgType.DOUBLE:
+        if not isinstance(value, float):
+            raise ValueError(f"{where}: {value!r} is not a float")
+        writer.f64(value)
+    elif argument.type is ArgType.TICKETS:
+        if not all(_is_integer(item) and 0 <= item <= _U64_MAX for item in value):
+            raise ValueError(f"{where}: {value!r} are not uint64 tickets")
+        writer.u32(len(value))
+        for item in value:
+            writer.pack(_U64, item)
     else:
         if not all(_is_integer(item) and 0 <= item <= _U32_MAX for item in value):
             raise ValueError(f"{where}: {value!r} are not uint32 request ids")
@@ -420,12 +504,16 @@ def _write_argument(writer: Writer, row: Row, argument: Argument, value: object)
 
 
 def _read_argument(reader: Reader, argument: Argument) -> object:
-    if argument.type is ArgType.INTEGER or argument.type is ArgType.EPOCH:
+    if argument.type in (ArgType.INTEGER, ArgType.EPOCH, ArgType.EPOCH_NS):
         return reader.i64(argument.name)
     elif argument.type is ArgType.STRING:
         return reader.string(argument.name)
-    elif argument.type is ArgType.TRADE_REQUEST:
-        return binary.read_record(reader, binary.TRADE_REQUEST)
+    elif argument.type is ArgType.DOUBLE:
+        return reader.f64(argument.name)
+    elif argument.type is ArgType.TICKETS:
+        return tuple(
+            reader.unpack(_U64, argument.name)[0] for _ in range(reader.u32(argument.name))
+        )
     else:
         return tuple(reader.u32(argument.name) for _ in range(reader.u32(argument.name)))
 
@@ -439,7 +527,14 @@ def read_ea_result(row: Row, answer: binary.Answer) -> object:
     if not answer.last and row.shape not in _ROWS:
         raise CodecError(f"{row.call.name.lower()}: a {row.shape} answer in a part before its last")
     reader = Reader(answer.result)
-    value = _read_value(row, reader, answer.count, binary.Sender.EA)
+    if row.shape in (Shape.TICKS, Shape.RATES):
+        sampled_at = reader.i64("sampled_at")
+        history = _read_value(row, reader, answer.count, binary.Sender.EA)
+        value = NativeHistoryRows(
+            history.rows, history.served_through, history.generated_minutes, sampled_at=sampled_at
+        )
+    else:
+        value = _read_value(row, reader, answer.count, binary.Sender.EA)
     reader.done()
     return value
 
@@ -467,17 +562,13 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
         count = 1
         binary.write_pod(writer, binary.TICK, mirror.TICKS, value)
     elif row.shape is Shape.TICKS:
-        count = len(value)
-        writer.raw(np.ascontiguousarray(value, dtype=_TICKS).tobytes())
+        return write_history(value, _TICKS)
     elif row.shape is Shape.RATES:
-        count = len(value)
-        writer.raw(np.ascontiguousarray(value, dtype=_BARS).tobytes())
+        return write_history(value, _BARS)
     elif row.shape is Shape.RANGES:
         count = len(value.series)
         writer.i64(value.maxbars)
         writer.i64(value.first_tick)
-        writer.i64(value.claimable_through)
-        writer.string(value.resync_failure)
         for series, entry in value.series.items():
             writer.string(series)
             writer.i64(entry.floor)
@@ -490,6 +581,10 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
         count = len(value)
         for transaction in value:
             binary.write_transaction(writer, transaction)
+    elif row.shape is Shape.COMMAND_RESULTS:
+        count = len(value)
+        for command_result in value:
+            binary.write_command_result(writer, command_result)
     else:
         count = 1
         binary.write_sessions(writer, value)
@@ -499,10 +594,10 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
 def joined(row: Row, parts: list[object]) -> object:
     """A result from the values of its answer's parts, in order: the rows of every part, or the one
     part of a single-record shape."""
-    if row.shape is Shape.STRUCTS or row.shape is Shape.TRANSACTIONS:
+    if row.shape in (Shape.STRUCTS, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS):
         return tuple(record for part in parts for record in part)
     elif row.shape is Shape.TICKS or row.shape is Shape.RATES:
-        return np.concatenate(parts)
+        return join_history(parts)
     elif len(parts) == 1:
         return parts[0]
     else:
@@ -512,7 +607,9 @@ def joined(row: Row, parts: list[object]) -> object:
 def typed(row: Row, value: object) -> object:
     """A result as a session hands it back: a struct as its record type, rows as numpy arrays,
     transactions as the frames a live one arrives as."""
-    if row.shape is Shape.STRUCT:
+    if isinstance(value, HistoryRows):
+        return value.rows
+    elif row.shape is Shape.STRUCT:
         return STRUCT_TYPES[row.layout.name](**value)
     elif row.shape is Shape.STRUCTS:
         return tuple(STRUCT_TYPES[row.layout.name](**record) for record in value)
@@ -532,30 +629,30 @@ def _read_value(row: Row, reader: Reader, count: int, sender: binary.Sender) -> 
         _one(row, count)
         return binary.read_pod(reader, binary.TICK, mirror.TICKS)
     elif row.shape is Shape.TICKS:
-        return _rows(reader, count, _TICKS)
+        return read_history(reader, count, _TICKS)
     elif row.shape is Shape.RATES and sender is binary.Sender.EA:
-        return _rows(reader, count, _RATES)
+        return read_history(reader, count, _RATES)
     elif row.shape is Shape.RATES:
-        return _rows(reader, count, _BARS)
+        return read_history(reader, count, _BARS)
     elif row.shape is Shape.RANGES and sender is binary.Sender.EA:
         return _measured_floors(reader, count)
     elif row.shape is Shape.RANGES:
         maxbars = reader.i64("maxbars")
         first_tick = reader.i64("first_tick")
-        claimable_through = reader.i64("claimable_through")
-        resync_failure = reader.string("resync_failure")
         series = {}
         for _ in range(count):
             name = reader.member(Series, "series")
             series[name] = SeriesRange(
                 reader.i64("floor"), reader.i64("measured_at"), reader.i64("generation")
             )
-        return Ranges(maxbars, series, first_tick, claimable_through, resync_failure)
+        return Ranges(maxbars, series, first_tick)
     elif row.shape is Shape.SCHEDULE:
         _one(row, count)
         return binary.read_schedule(reader)
     elif row.shape is Shape.TRANSACTIONS:
         return [binary.read_transaction(reader) for _ in range(count)]
+    elif row.shape is Shape.COMMAND_RESULTS:
+        return [binary.read_command_result(reader) for _ in range(count)]
     else:
         _one(row, count)
         return binary.read_sessions(reader)
@@ -580,10 +677,6 @@ def _measured_floors(reader: Reader, count: int) -> MeasuredFloors:
             raise CodecError(f"result offset {at}: timeframe {timeframe} is repeated")
         floors[series] = reader.i64("floor")
     return MeasuredFloors(maxbars, floors, first_tick)
-
-
-def _rows(reader: Reader, count: int, dtype: np.dtype) -> np.ndarray:
-    return np.frombuffer(reader.raw(count * dtype.itemsize, "rows"), dtype=dtype)
 
 
 def _one(row: Row, count: int) -> None:

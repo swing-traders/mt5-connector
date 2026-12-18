@@ -215,6 +215,38 @@ async def test_a_deal_added_fills_at_once_under_the_venues_position_and_the_deal
     h.venue.history_deals_get.assert_called_once_with(ticket=7001)
 
 
+@pytest.mark.parametrize("deferred_read", ["deal", "identity"])
+async def test_a_pushed_fill_waits_out_its_deferred_read_and_emits_once(exec_venue, deferred_read):
+    h = build(exec_venue)
+    if deferred_read == "deal":
+        order = h.place(h.limit(), ticket=9001)
+    else:
+        order = h.place(h.limit(), status=OrderStatus.SUBMITTED)
+    await h.connect()
+    deal = ours_deal(ticket=7001, order=9001, position_id=8133477)
+    asked_at = []
+    read = h.venue.history_deals_get if deferred_read == "deal" else h.venue.orders_get
+
+    def deferred_once(**query):
+        asked_at.append(asyncio.get_running_loop().time())
+        if len(asked_at) == 1:
+            raise errors.NotReady("the event read is not ready", 0, 0.025)
+        if deferred_read == "deal":
+            return (deal,)
+        else:
+            return (
+                ours_order(ticket=9001, comment=execution.order_comment(order.client_order_id)),
+            )
+
+    h.venue.history_deals_get.return_value = (deal,)
+    read.side_effect = deferred_once
+    await asyncio.wait_for(h.delivered(deal_added(deal)), 1.0)
+    assert [fill.client_order_id for fill in fills(h)] == [order.client_order_id]
+    assert read.call_count == 2
+    assert asked_at[1] - asked_at[0] >= 0.025
+    assert h.logged(LogLevel.ERROR) == []
+
+
 async def test_deals_already_in_the_history_at_connect_are_never_emitted(exec_venue):
     h = build(exec_venue)
     h.place(h.limit(), ticket=9001)
@@ -607,6 +639,23 @@ async def test_an_order_filled_while_its_requests_link_reads_the_venue_is_not_ac
 
     assert order.status == OrderStatus.FILLED
     assert h.names() == []
+
+
+async def test_a_verdict_the_terminal_repeats_accepts_its_placed_order_once(exec_venue):
+    h = build(exec_venue)
+    order = h.place(h.limit(), status=OrderStatus.SUBMITTED)
+    await h.connect()
+    comment = execution.order_comment(order.client_order_id)
+    h.venue.orders_get.side_effect = resting_by_ticket(ours_order(ticket=9500, comment=comment))
+    verdict = request_done(9500, comment, MAGIC, action=mirror.TRADE_ACTION_PENDING)
+
+    # The terminal hands one verdict over again before the first one's accept has read the venue.
+    h.push.deliver(verdict)
+    h.push.deliver(verdict)
+    await h.drained()
+
+    assert h.names() == ["OrderAccepted"]
+    assert h.events[0].venue_order_id == VenueOrderId("9500")
 
 
 async def test_a_request_of_an_order_nt_holds_accepted_emits_nothing(exec_venue):

@@ -154,6 +154,7 @@ class Harness:
         forgets what connecting emitted and read."""
         await self.connect_keeping_events()
         self.ledger.clear()
+        self.push.requests.clear()
         self.venue.reset_mock()
         self.conn.account_info.reset_mock()
 

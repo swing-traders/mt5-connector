@@ -36,7 +36,6 @@ cp /job/input/native-*.csv "$td/MQL5/Files/"
 case "$PROBE_MODE" in
     install) ;;
     read) : >"$td/MQL5/Files/read-only.marker" ;;
-    reload) : >"$td/MQL5/Files/reload.marker" ;;
     *) echo CUSTOM_PROBE_MODE_INVALID; exit 2 ;;
 esac
 (
@@ -77,7 +76,7 @@ done
 [[ -f "$outcome" && "$(cat "$outcome")" == done ]] \
     || { echo CUSTOM_PROBE_IMPORT_FAILED; exit 4; }
 cp "$td/MQL5/Files/reference-floor/"*.csv /job/out/
-chmod a+r /job/out/*.csv
+chmod a+rw /job/out/*.csv
 wine taskkill /IM terminal64.exe >/dev/null 2>&1 || :
 wait "$terminal" || :
 printf 'CUSTOM_PROBE_NATIVE_INSTALL_FINISHED\n'

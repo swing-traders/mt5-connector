@@ -12,9 +12,12 @@ from types import SimpleNamespace
 import prepare_tickgen as native
 import pytest
 
+from functional.categories import Category
 from functional.settings import load, write
 from mt5connector.server import hub_requests
 from mt5connector.server.wire import calls
+
+pytestmark = pytest.mark.category(Category.HUB_READS)
 
 HERE = Path(__file__).parent
 ROOT = HERE.parents[1]
@@ -29,8 +32,12 @@ def instrument(source):
         ("#property script_show_inputs", "", True),
         ("\ninput ", "\n", False),
         ("ArraySize(", "BuildSize(", False),
+        # Only these three object-pointer arrays bypass BuildSize's incompatible const reference.
         ("BuildSize(g_history)", "ArraySize(g_history)", False),
-        ("k < na + nb;", "k < na + nb && BuildStep();", True),
+        ("BuildSize(g_queued)", "ArraySize(g_queued)", False),
+        ("BuildSize(g_outcomeRings)", "ArraySize(g_outcomeRings)", False),
+        ("bool ReadM1(", "bool UnusedReadM1(", True),
+        ("bool SettleTicks(", "bool UnusedSettleTicks(", True),
     )
     for before, after, unique in edits:
         matches = source.count(before)

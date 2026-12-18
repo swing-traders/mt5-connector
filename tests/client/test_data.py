@@ -3,7 +3,6 @@ tests/client/test_data_push.py's."""
 
 import asyncio
 import calendar
-from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,7 +23,7 @@ from venue_doubles import SymbolVenue, serve, symbol_info
 
 from mt5connector.client.connection import MT5Connection
 from mt5connector.client.constants import MT5_VENUE
-from mt5connector.client.data import MT5DataClient, _epoch_s
+from mt5connector.client.data import MT5DataClient
 from mt5connector.client.errors import (
     EaError,
     MT5ConfigError,
@@ -34,6 +33,7 @@ from mt5connector.client.errors import (
     ProtocolError,
     ResponseLost,
 )
+from mt5connector.client.hub import Answered
 from mt5connector.client.providers import MT5InstrumentProvider
 from mt5connector.wire import calls, mirror
 from mt5connector.wire.history_wire import Series
@@ -209,15 +209,6 @@ def client_with_loop():
 # ═════════════════════════════════════════════════════════════════════════════
 # 1. Helpers
 # ═════════════════════════════════════════════════════════════════════════════
-
-
-class TestEpochS:
-
-    def test_nanoseconds_become_seconds(self):
-        assert _epoch_s(1_700_000_000_500_000_000) == 1_700_000_000
-
-    def test_a_datetime_becomes_its_epoch_seconds(self):
-        assert _epoch_s(datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC)) == 1_700_000_000
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -439,34 +430,19 @@ def recorded():
     loop.close()
 
 
-async def test_warmup_reads_take_anything_the_terminal_holds(recorded):
-    c0, c1 = 1_752_570_060, 1_752_570_300
-    request = minute_bars_request(c0, c1)
-    with (
-        patch("mt5connector.client.history.bars", return_value=rate_rows()) as bars,
-        patch("mt5connector.client.history.ticks", return_value=tick_rows()) as ticks,
-    ):
-        await recorded._request_bars(request)
-        await recorded._request_quote_ticks(ticks_request(c0, c1))
-    assert bars.await_count == 1
-    assert bars.await_args.kwargs["source"] is calls.Source.TERMINAL
-    assert ticks.await_args.kwargs["source"] is calls.Source.TERMINAL
-
-
 class TestRequestQuoteTicks:
 
     @pytest.mark.asyncio
     async def test_asks_the_server_for_the_window_and_delivers_its_ticks(self, recorded):
         rows = tick_rows(*((1_752_570_000 + i) * 1000 + 250 for i in range(10)))
-        with patch("mt5connector.client.history.ticks", return_value=rows) as ticks:
+        with patch("mt5connector.client.history.ticks", return_value=Answered(rows, 0)) as ticks:
             await recorded._request_quote_ticks(ticks_request(1_752_570_000, 1_752_573_600))
 
         ticks.assert_awaited_once_with(
             recorded._conn.session,
             "EURUSDm",
-            1_752_570_000,
-            1_752_573_600,
-            source=calls.Source.TERMINAL,
+            1_752_570_000_000_000_000,
+            1_752_573_600_000_000_000,
         )
         delivered = recorded._handle_quote_ticks.call_args[0][1]
         assert [tick.ts_event for tick in delivered] == [
@@ -478,7 +454,7 @@ class TestRequestQuoteTicks:
     async def test_an_empty_answer_completes_the_request_with_nothing_and_no_warning(
         self, recorded
     ):
-        with patch("mt5connector.client.history.ticks", return_value=tick_rows()):
+        with patch("mt5connector.client.history.ticks", return_value=Answered(tick_rows(), 0)):
             await recorded._request_quote_ticks(ticks_request(1_752_570_000, 1_752_573_600))
 
         assert recorded._handle_quote_ticks.call_args[0][1] == []
@@ -499,7 +475,7 @@ class TestRequestQuoteTicks:
     @pytest.mark.asyncio
     async def test_both_sizes_are_the_instruments_largest_order(self, recorded):
         rows = tick_rows(1_752_570_000_250)
-        with patch("mt5connector.client.history.ticks", return_value=rows):
+        with patch("mt5connector.client.history.ticks", return_value=Answered(rows, 0)):
             await recorded._request_quote_ticks(ticks_request(1_752_570_000, 1_752_573_600))
 
         [tick] = recorded._handle_quote_ticks.call_args[0][1]
@@ -524,20 +500,18 @@ class TestRequestQuoteTicks:
 class TestRequestBars:
 
     @pytest.mark.asyncio
-    async def test_asks_the_server_for_the_opens_of_the_closes_requested(self, recorded):
+    async def test_asks_the_server_for_the_exact_closes_requested(self, recorded):
         c0, c1 = 1_752_570_060, 1_752_570_300
-        rows = rate_rows(*range(c0 - 120, c1, 60))
-        with patch("mt5connector.client.history.bars", return_value=rows) as bars:
+        rows = rate_rows(*range(c0 - 60, c1, 60))
+        with patch("mt5connector.client.history.bars", return_value=Answered(rows, 0)) as bars:
             await recorded._request_bars(minute_bars_request(c0, c1))
 
-        # Every bar closing in the request opened from two periods before its first close on.
         bars.assert_awaited_once_with(
             recorded._conn.session,
             "EURUSDm",
             Series.M1,
-            c0 - 120,
-            c1 - 1,
-            source=calls.Source.TERMINAL,
+            c0 * 1_000_000_000,
+            c1 * 1_000_000_000,
         )
         delivered = recorded._handle_bars.call_args[0][1]
         assert [bar.ts_event for bar in delivered] == [
@@ -549,7 +523,7 @@ class TestRequestBars:
     async def test_an_empty_answer_completes_the_request_with_nothing_and_no_warning(
         self, recorded
     ):
-        with patch("mt5connector.client.history.bars", return_value=rate_rows()):
+        with patch("mt5connector.client.history.bars", return_value=Answered(rate_rows(), 0)):
             await recorded._request_bars(minute_bars_request(1_752_570_060, 1_752_570_300))
 
         assert recorded._handle_bars.call_args[0][1] == []
@@ -572,7 +546,7 @@ class TestRequestBars:
         reading = asyncio.Event()
         cancelled = []
 
-        async def syncing(*args, source=None):
+        async def syncing(*args):
             reading.set()
             try:
                 await asyncio.Event().wait()
@@ -598,7 +572,9 @@ class TestRequestBars:
 
         request = minute_bars_request(1_752_570_060, 1_752_570_120)
         request.bar_type = BarType.from_str("EURUSDm.MT5-1-MINUTE-BID-EXTERNAL")
-        with patch("mt5connector.client.history.bars", return_value=rate_rows(1_752_570_000)):
+        with patch(
+            "mt5connector.client.history.bars", return_value=Answered(rate_rows(1_752_570_000), 0)
+        ):
             await recorded._request_bars(request)
 
         assert recorded._handle_bars.call_args[0][0] == request.bar_type
@@ -617,8 +593,13 @@ class TestRequestBars:
     async def test_a_request_answers_the_bars_whose_real_closes_it_names(
         self, recorded, first_close, last_close, closes
     ):
-        def served(session, symbol, series, start, end, *, source=None):
-            return closed_rows(*((t, c) for t, c in AUTUMN_WEEKS if start <= t <= end))
+        def served(session, symbol, series, start, end):
+            return Answered(
+                closed_rows(
+                    *((t, c) for t, c in AUTUMN_WEEKS if start <= c * 1_000_000_000 <= end)
+                ),
+                0,
+            )
 
         with patch("mt5connector.client.history.bars", side_effect=served):
             await recorded._request_bars(week_bars_request(first_close, last_close))

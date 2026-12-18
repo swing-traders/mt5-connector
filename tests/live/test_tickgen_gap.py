@@ -1,6 +1,5 @@
 """Terminal-free checks of the frozen gap input and native snapshot verifier."""
 
-import asyncio
 import csv
 import gzip
 import io
@@ -9,18 +8,12 @@ import shutil
 import pytest
 import tickgen_gap
 
+pytestmark = pytest.mark.unit
+
 
 @pytest.fixture(scope="module")
 def fixture():
     return tickgen_gap.load()
-
-
-def test_frozen_gap_has_the_recorded_native_counts_and_day_boundary(fixture):
-    assert len(fixture.broker.ticks) == fixture.provenance["counts"]["broker_ticks"]
-    assert len(fixture.native.ticks) == fixture.provenance["counts"]["retained_ticks"]
-    assert len(fixture.preceding) == fixture.provenance["counts"]["preceding_ticks"]
-    assert fixture.native.bars[0][0] == fixture.provenance["native_first_dates"]["terminal_first"]
-    assert fixture.provenance["removed_minute_utc"] == "2026-11-20T00:02:00+00:00"
 
 
 @pytest.mark.parametrize("field", range(8))
@@ -118,57 +111,3 @@ def test_native_snapshot_still_requires_exact_post_import_flags(snapshot, fixtur
         writer.writerows(parsed)
     with pytest.raises(ValueError, match="frozen post-import"):
         tickgen_gap.verify_native(snapshot, fixture)
-
-
-def test_a_new_resync_of_the_reloaded_symbol_stops_acceptance():
-    with pytest.raises(RuntimeError, match="after native tick reload"):
-        tickgen_gap.no_repeat_resync(
-            "re-sync of BTCUSD.a.GAPTEST: due 202611 (attempt 1 of 3)", "BTCUSD.a.GAPTEST"
-        )
-
-
-def test_other_symbols_resync_does_not_stop_the_reloaded_input():
-    tickgen_gap.no_repeat_resync(
-        "re-sync of BTCUSD.a: due 202611 (attempt 1 of 3)", "BTCUSD.a.GAPTEST"
-    )
-
-
-@pytest.mark.parametrize("resync", [False, True])
-async def test_log_subscription_precedes_reads_and_stops_on_a_resync(monkeypatch, resync):
-    class Stream:
-        def __init__(self):
-            self.stdout = asyncio.StreamReader()
-            self.returncode = None
-
-        def terminate(self):
-            self.returncode = 0
-
-        async def wait(self):
-            return self.returncode
-
-    stream = Stream()
-    subscribed = False
-
-    async def subscribe(*arguments, **options):
-        nonlocal subscribed
-        assert arguments == ("podman", "logs", "--follow", "candidate")
-        subscribed = True
-        return stream
-
-    async def reads():
-        assert subscribed
-        if resync:
-            stream.stdout.feed_data(b"re-sync of SYMBOL: due 202611\n")
-            await asyncio.Event().wait()
-        return "answered"
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", subscribe)
-    if resync:
-        with pytest.raises(RuntimeError, match="after native tick reload"):
-            await tickgen_gap.subscribed_reads("candidate", "SYMBOL", reads, timeout=1)
-    else:
-        assert (
-            await tickgen_gap.subscribed_reads("candidate", "SYMBOL", reads, timeout=1)
-            == "answered"
-        )
-    assert stream.returncode == 0

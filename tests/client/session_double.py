@@ -2,11 +2,12 @@
 frames the hub pushes."""
 
 import asyncio
+from dataclasses import dataclass
 
 from mt5connector.client.connection import ConnectionState, MT5Connection
 from mt5connector.client.hub import Answered, HubSession
 from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import TransactionType
+from mt5connector.wire.push_wire import CommandKind, CommandSide, TransactionType
 
 
 class SessionDouble:
@@ -52,7 +53,7 @@ class SessionDouble:
 
 class ExecSession(SessionDouble):
     """Stands in for the execution client's HubSession, answering from the venue double it is built
-    over."""
+    over, and recording every request the client asks."""
 
     deferring = HubSession.deferring
 
@@ -60,7 +61,11 @@ class ExecSession(SessionDouble):
         super().__init__(config, loop, on_frame, on_reconnect, log)
         self._log = log
         self.venue = venue
+        self.requests: list[tuple[calls.Call, dict]] = []
         self.sent: dict[int, dict] = {}
+        # The ticket the terminal holds each position under, by identifier, where it is not the
+        # identifier itself.
+        self.tickets: dict[int, int] = {}
         self._next_request_id = 1
 
     async def connect(self):
@@ -68,28 +73,141 @@ class ExecSession(SessionDouble):
             raise RuntimeError("hub session: already connected")
         self.connected = True
 
+    def commands(self) -> list[tuple[calls.Call, dict]]:
+        """The order intents the client sent, with their arguments, in order."""
+        return [
+            (call, arguments)
+            for call, arguments in self.requests
+            if calls.CALLS[call].wait is calls.Wait.COMMAND
+        ]
+
     async def request(self, call: calls.Call, **arguments) -> Answered:
         """A call's answer on a later turn of the loop, once the registry's codec takes its
-        arguments: the venue's method named after it, handed an order_send's request as the client
-        gave it and a read's arguments by name. A command answered sent takes the next request id
-        when its answer names none, and is kept whole under it."""
+        arguments: a read's from the venue's method named after it, an order intent's a row per
+        venue action the execution EA would send, each the venue's `order_send` answer to the
+        request the EA builds. A row answered sent takes the next request id when its result names
+        none, and its request is kept whole under it."""
         if not self.connected:
             raise RuntimeError("hub session: not connected")
         row = calls.CALLS[call]
-        if call is calls.Call.ORDER_SEND:
-            whole = calls.trade_request(arguments["request"])
-            calls.encode_arguments(row, {"request": whole})
-            result = self.venue.order_send(arguments["request"])
-            if result.retcode == mirror.TRADE_RETCODE_PLACED:
-                if result.request_id == 0:
-                    result = result._replace(request_id=self._next_request_id)
-                    self._next_request_id += 1
-                self.sent[result.request_id] = whole
+        calls.encode_arguments(row, arguments)
+        self.requests.append((call, arguments))
+        if row.wait is calls.Wait.COMMAND:
+            result = tuple(
+                self._row(request) for request in ea_requests(call, arguments, self.tickets)
+            )
         else:
-            calls.encode_arguments(row, arguments)
             result = getattr(self.venue, call.name.lower())(**arguments)
         await asyncio.sleep(0)
         return Answered(result, 0)
+
+    def _row(self, request: dict) -> binary.CommandResult:
+        answered = self.venue.order_send(request)
+        if isinstance(answered, Unsent):
+            return binary.CommandResult(request, answered.result._asdict(), answered.error)
+        else:
+            if answered.retcode == mirror.TRADE_RETCODE_PLACED:
+                if answered.request_id == 0:
+                    answered = answered._replace(request_id=self._next_request_id)
+                    self._next_request_id += 1
+                self.sent[answered.request_id] = request
+            return binary.CommandResult(request, answered._asdict(), 0)
+
+
+@dataclass(frozen=True)
+class Unsent:
+    """A venue action the terminal did not send: MT5's result, and the runtime error it left."""
+
+    result: tuple
+    error: int
+
+
+def ea_requests(call: calls.Call, arguments: dict, tickets: dict[int, int]) -> list[dict]:
+    """The MqlTradeRequests the execution EA builds for an order intent, every member it leaves
+    unset zero: one per ticket of a cancel, one for any other intent."""
+    base = zeroed(binary.TRADE_REQUEST) | {
+        "symbol": arguments["symbol"],
+        "magic": arguments["magic"],
+    }
+    if call is calls.Call.CANCEL:
+        return [
+            base | {"action": mirror.TRADE_ACTION_REMOVE, "order": ticket}
+            for ticket in arguments["tickets"]
+        ]
+    elif call is calls.Call.BRACKET:
+        position = tickets.get(arguments["position"], arguments["position"])
+        return [
+            base
+            | {
+                "action": mirror.TRADE_ACTION_SLTP,
+                "position": position,
+                "sl": arguments["sl"],
+                "tp": arguments["tp"],
+            }
+        ]
+    elif call is calls.Call.CLOSE:
+        position = tickets.get(arguments["position"], arguments["position"])
+        return [
+            base
+            | _deal(arguments["side"])
+            | {
+                "comment": arguments["comment"],
+                "volume": arguments["volume"],
+                "deviation": arguments["deviation"],
+                "position": position,
+            }
+        ]
+    elif call is calls.Call.MODIFY:
+        return [
+            base
+            | {"action": mirror.TRADE_ACTION_MODIFY, "order": arguments["ticket"]}
+            | _prices(arguments)
+        ]
+    elif arguments["kind"] == CommandKind.MARKET:
+        return [
+            base
+            | _deal(arguments["side"])
+            | {
+                "comment": arguments["comment"],
+                "volume": arguments["volume"],
+                "deviation": arguments["deviation"],
+            }
+        ]
+    else:
+        return [
+            base
+            | {
+                "action": mirror.TRADE_ACTION_PENDING,
+                "comment": arguments["comment"],
+                "volume": arguments["volume"],
+                "type_filling": mirror.ORDER_FILLING_RETURN,
+            }
+            | _prices(arguments)
+        ]
+
+
+def _deal(side: CommandSide) -> dict:
+    if side == CommandSide.BUY:
+        return {"action": mirror.TRADE_ACTION_DEAL, "type": mirror.ORDER_TYPE_BUY}
+    else:
+        return {"action": mirror.TRADE_ACTION_DEAL, "type": mirror.ORDER_TYPE_SELL}
+
+
+def _prices(arguments: dict) -> dict:
+    """A pending request's prices and lifetime as the EA lays them out from the intent's kind."""
+    if arguments["kind"] == CommandKind.STOP:
+        prices = {"price": arguments["trigger"]}
+    elif arguments["kind"] == CommandKind.STOP_LIMIT:
+        prices = {"price": arguments["trigger"], "stoplimit": arguments["price"]}
+    else:
+        prices = {"price": arguments["price"]}
+    if arguments["expiry"] == 0:
+        return prices | {"type_time": mirror.ORDER_TIME_GTC}
+    else:
+        return prices | {
+            "type_time": mirror.ORDER_TIME_SPECIFIED,
+            "expiration": arguments["expiry"],
+        }
 
 
 def connected_over(session: SessionDouble, config, *, account=None) -> MT5Connection:

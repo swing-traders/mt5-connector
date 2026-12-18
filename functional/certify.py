@@ -4,6 +4,7 @@ import asyncio
 from enum import IntFlag
 
 from mt5connector.wire import calls, mirror
+from mt5connector.wire.push_wire import CommandKind, CommandSide
 
 MAGIC = 7_490_001
 CALL_SECONDS = 120
@@ -26,7 +27,12 @@ async def _ask(session, call, **arguments):
     return (await asyncio.wait_for(session.deferring(call, **arguments), CALL_SECONDS)).result
 
 
-async def _close_and_confirm_flat(session, symbol, filling, report):
+def _retcodes(rows) -> list[int]:
+    """The retcode of each venue action an order intent's answer holds."""
+    return [row.result["retcode"] for row in rows]
+
+
+async def _close_and_confirm_flat(session, symbol, report):
     for attempt in range(2):
         try:
             orders = await _ask(session, calls.Call.ORDERS_GET)
@@ -34,37 +40,30 @@ async def _close_and_confirm_flat(session, symbol, filling, report):
                 if order.magic == MAGIC:
                     removed = await _ask(
                         session,
-                        calls.Call.ORDER_SEND,
-                        request={
-                            "action": mirror.TRADE_ACTION_REMOVE,
-                            "order": order.ticket,
-                            "symbol": order.symbol,
-                        },
+                        calls.Call.CANCEL,
+                        symbol=order.symbol,
+                        magic=MAGIC,
+                        tickets=(order.ticket,),
                     )
-                    if removed.retcode not in ACCEPTED:
+                    if any(retcode not in ACCEPTED for retcode in _retcodes(removed)):
                         raise CertificationError("certification order removal was rejected")
             positions = await _ask(session, calls.Call.POSITIONS_GET)
             owned = [position for position in positions if position.magic == MAGIC]
             for position in owned:
                 if position.symbol != symbol or position.type != mirror.POSITION_TYPE_BUY:
                     raise CertificationError("the certification position has an unexpected shape")
-                tick = await _ask(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
                 closed = await _ask(
                     session,
-                    calls.Call.ORDER_SEND,
-                    request={
-                        "action": mirror.TRADE_ACTION_DEAL,
-                        "symbol": symbol,
-                        "position": position.ticket,
-                        "volume": position.volume,
-                        "type": mirror.ORDER_TYPE_SELL,
-                        "price": tick.bid,
-                        "deviation": 50,
-                        "type_filling": filling,
-                        "magic": MAGIC,
-                    },
+                    calls.Call.CLOSE,
+                    symbol=symbol,
+                    magic=MAGIC,
+                    comment="",
+                    position=position.identifier,
+                    side=CommandSide.SELL,
+                    volume=position.volume,
+                    deviation=50,
                 )
-                if closed.retcode not in ACCEPTED:
+                if any(retcode not in ACCEPTED for retcode in _retcodes(closed)):
                     raise CertificationError("the certification close was rejected")
             async with asyncio.timeout(SETTLE_SECONDS):
                 while True:
@@ -103,11 +102,7 @@ async def certify(session, *, login, server, symbol, report):
     if positions or orders:
         raise CertificationError("the login is not flat before certification")
     info = await _ask(session, calls.Call.SYMBOL_INFO, symbol=symbol)
-    if info.filling_mode & FillCapability.FOK:
-        filling = mirror.ORDER_FILLING_FOK
-    elif info.filling_mode & FillCapability.IOC:
-        filling = mirror.ORDER_FILLING_IOC
-    else:
+    if not info.filling_mode & (FillCapability.FOK | FillCapability.IOC):
         raise CertificationError("the symbol has no supported market filling mode")
     tick = await _ask(session, calls.Call.SYMBOL_INFO_TICK, symbol=symbol)
     if tick.ask <= 0 or tick.bid <= 0 or info.volume_min <= 0:
@@ -115,19 +110,19 @@ async def certify(session, *, login, server, symbol, report):
     try:
         sent = await _ask(
             session,
-            calls.Call.ORDER_SEND,
-            request={
-                "action": mirror.TRADE_ACTION_DEAL,
-                "symbol": symbol,
-                "volume": info.volume_min,
-                "type": mirror.ORDER_TYPE_BUY,
-                "price": tick.ask,
-                "deviation": 50,
-                "type_filling": filling,
-                "magic": MAGIC,
-            },
+            calls.Call.SUBMIT,
+            symbol=symbol,
+            magic=MAGIC,
+            comment="",
+            side=CommandSide.BUY,
+            kind=CommandKind.MARKET,
+            volume=info.volume_min,
+            price=0.0,
+            trigger=0.0,
+            expiry=0,
+            deviation=50,
         )
-        if sent.retcode not in ACCEPTED:
+        if any(retcode not in ACCEPTED for retcode in _retcodes(sent)):
             raise CertificationError("the minimum-volume market buy was rejected")
         async with asyncio.timeout(SETTLE_SECONDS):
             while True:
@@ -139,4 +134,4 @@ async def certify(session, *, login, server, symbol, report):
                     break
                 await asyncio.sleep(0.25)
     finally:
-        await _close_and_confirm_flat(session, symbol, filling, report)
+        await _close_and_confirm_flat(session, symbol, report)

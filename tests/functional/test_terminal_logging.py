@@ -8,12 +8,16 @@ from pathlib import Path
 import pytest
 from test_mt5_image import _await_log, _logs, _needs_image
 
+from functional.categories import Category
 from functional.runtime import Runtime
 from functional.settings import PRIVATE, Redactor, load, write
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("MT5_FUNCTIONAL") != "1", reason="MT5_FUNCTIONAL is not enabled"
-)
+pytestmark = [
+    pytest.mark.category(Category.LOGIN),
+    pytest.mark.skipif(
+        os.environ.get("MT5_FUNCTIONAL") != "1", reason="MT5_FUNCTIONAL is not enabled"
+    ),
+]
 _ACCOUNT = {}
 
 
