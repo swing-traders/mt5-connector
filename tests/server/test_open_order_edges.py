@@ -4,19 +4,18 @@ import asyncio
 import logging
 
 import pytest
-from ea_wire import decode_to_ea, encode_ea
-from hub_doubles import Peer
+from ea_wire import decode_to_ea
 from native_spawner import native_spawner as native_spawner
 from open_order_driver import drive
 
-from mt5connector.server.wire import binary
+from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.push_wire import ChartRole
 
 
 @pytest.mark.parametrize("first", [ChartRole.ACCOUNT, ChartRole.EXECUTION])
 async def test_terminal_role_keeps_its_place_ahead_of_publisher(native_spawner, first):
     async with drive(native_spawner, startup=True) as run:
-        run.hub._to_ea(run.link, binary.OpenChart(first, "A"))
+        await run.terminal(first)
         run.open(ChartRole.HISTORY, "H2")
         run.open(ChartRole.HISTORY, "H1")
         run.publisher("P2")
@@ -24,32 +23,45 @@ async def test_terminal_role_keeps_its_place_ahead_of_publisher(native_spawner, 
         run.sender.set()
         await run.deliver(7, serve=True)
 
-        expected = ["BOOT", "BOOT", "A", "P2", "P1", "H2", "H1"]
+        expected = ["BOOT", "BOOT", "BOOT", "P2", "P1", "H2", "H1"]
         assert run.link.started == expected
         assert run.link.completed == expected
-        assert run.native.entered == expected
+        assert run.native.entered == ["BOOT", "BOOT", "P2", "P1", "H2", "H1"]
+        assert run.native.acknowledged[:3] == [
+            ("account", "BOOT"),
+            ("execution", "BOOT"),
+            (first, "BOOT"),
+        ]
 
 
 async def test_history_yields_without_promoting_later_account_or_execution(native_spawner):
     async with drive(native_spawner, startup=True) as run:
         run.open(ChartRole.HISTORY, "H1")
-        run.hub._to_ea(run.link, binary.OpenChart(ChartRole.ACCOUNT, "A"))
-        run.hub._to_ea(run.link, binary.OpenChart(ChartRole.EXECUTION, "E"))
+        await run.terminal(ChartRole.ACCOUNT)
+        await run.terminal(ChartRole.EXECUTION)
         run.publisher()
         run.sender.set()
         await run.deliver(6, serve=True)
 
-        expected = ["BOOT", "BOOT", "P", "H1", "A", "E"]
+        expected = ["BOOT", "BOOT", "P", "H1", "BOOT", "BOOT"]
         assert run.link.started == expected
         assert run.link.completed == expected
-        assert run.native.entered == expected
+        assert run.native.entered == ["BOOT", "BOOT", "P", "H1"]
+        assert run.native.acknowledged == [
+            ("account", "BOOT"),
+            ("execution", "BOOT"),
+            ("publisher", "P"),
+            ("history", "H1"),
+            ("account", "BOOT"),
+            ("execution", "BOOT"),
+        ]
 
 
 @pytest.mark.parametrize("other_publisher", [False, True], ids=["same-symbol", "other-symbol"])
 async def test_history_close_blocks_its_symbols_publisher_only(native_spawner, other_publisher):
     async with drive(native_spawner, startup=True) as run:
         run.open(ChartRole.HISTORY, "X")
-        run.hub._to_ea(run.link, binary.CloseChart(ChartRole.HISTORY, "S"))
+        await run.close(ChartRole.HISTORY, "S")
         run.publisher("S")
         expected = [
             binary.OpenChart(ChartRole.ACCOUNT, "BOOT"),
@@ -66,6 +78,7 @@ async def test_history_close_blocks_its_symbols_publisher_only(native_spawner, o
             expected.append(binary.OpenChart(ChartRole.HISTORY, "Y"))
             native_order = ["BOOT", "BOOT", "T", "X", "S", "Y"]
         run.sender.set()
+        await run.handled_all()
         writes = []
         for _ in expected:
             active = await run.link.started_write()
@@ -86,7 +99,7 @@ async def test_close_and_reopen_during_preparation_reacquires_queue_identity(nat
         await run.deliver(2)
         await run.native.action("drain")
         await run.native.action("serve", "gate symbol_selected H1")
-        run.hub._to_ea(run.link, binary.CloseChart(ChartRole.HISTORY, "H1"))
+        await run.close(ChartRole.HISTORY, "H1")
         run.open(ChartRole.HISTORY, "H1")
         run.publisher("P1")
         run.publisher("P2")
@@ -104,12 +117,10 @@ async def test_chart_queue_bound_includes_all_unsent_selections(native_spawner):
     async with drive(native_spawner, startup=True) as run:
         run.histories()
         run.publisher()
-        queue = run.hub._eas[run.link].outbound.queue
-        assert queue.qsize() == 5
         run.sender.set()
-        for remaining in range(4, -1, -1):
+        await run.handled_all()
+        for _ in range(5):
             active = await run.link.started_write()
-            assert queue.qsize() == remaining
             await run.link.finish(active)
         await run.serve(5)
 
@@ -118,25 +129,50 @@ async def test_chart_queue_bound_includes_all_unsent_selections(native_spawner):
         assert run.native.entered == ["BOOT", "BOOT", "P", "H1", "H2"]
 
 
+@pytest.mark.parametrize("started", range(1, 6))
+async def test_chart_queue_bound_releases_one_slot_per_started_write(native_spawner, started):
+    async with drive(native_spawner, startup=True, queue_bound=5) as run:
+        run.histories()
+        run.publisher()
+        await run.handled_all()
+        run.sender.set()
+        for _ in range(started - 1):
+            await run.link.deliver_one()
+        await run.link.started_write()
+        for index in range(started):
+            run.publisher(f"EXTRA{index}")
+        await run.handled_all()
+        assert run.link.closed is None
+
+        run.publisher("OVERFLOW")
+        await run.handled_all()
+        async with asyncio.timeout(10):
+            await asyncio.shield(run.connections[run.link])
+
+        assert run.link.closed == (4008, "queue overflow")
+
+
 async def test_other_ea_connections_keep_fifo(native_spawner):
     async with drive(native_spawner) as run:
-        peer = Peer()
-        run.hub._on_frame(peer, encode_ea(binary.EaHello(ChartRole.HISTORY, "OTHER")))
-        task = run.hub._eas[peer].outbound.sender
-        frames = [
-            binary.OpenChart(ChartRole.HISTORY, "H1"),
-            binary.OpenChart(ChartRole.HISTORY, "H2"),
-            binary.OpenChart(ChartRole.PUBLISHER, "P"),
+        peer = await run.greet(ChartRole.HISTORY, "OTHER")
+        frames = []
+        for request_id, timeframe in enumerate(
+            (mirror.TIMEFRAME_M1, mirror.TIMEFRAME_M5, mirror.TIMEFRAME_M15), 1
+        ):
+            count, body = calls.encode_arguments(
+                calls.CALLS[calls.Call.COPY_RATES_RANGE],
+                {"symbol": "OTHER", "timeframe": timeframe, "date_from": 0, "date_to": 0},
+            )
+            frame = binary.Request(request_id, calls.Call.COPY_RATES_RANGE, count, body)
+            frames.append(frame)
+            run.consumer.put_frame(frame)
+        async with asyncio.timeout(10), peer.sent_changed:
+            await peer.sent_changed.wait_for(lambda: len(peer.sent) == 3)
+
+        received = [decode_to_ea(raw) for raw in peer.sent]
+        assert [(frame.call, frame.count, frame.arguments) for frame in received] == [
+            (frame.call, frame.count, frame.arguments) for frame in frames
         ]
-        try:
-            for frame in frames:
-                run.hub._to_ea(peer, frame)
-            async with asyncio.timeout(10), peer.sent_changed:
-                await peer.sent_changed.wait_for(lambda: len(peer.sent) == 3)
-            assert [decode_to_ea(raw) for raw in peer.sent] == frames
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("role", [ChartRole.HISTORY, ChartRole.PUBLISHER])
@@ -146,6 +182,7 @@ async def test_request_log_precedes_writes_and_write_logs_mark_boundaries(
     caplog.set_level(logging.INFO)
     async with drive(native_spawner, startup=True) as run:
         run.open(role, "S")
+        await run.handled_all()
         requested = f"chart open sent: {role} S"
         starting = f"chart open write starting: {role} S"
         completed = f"chart open write completed: {role} S"

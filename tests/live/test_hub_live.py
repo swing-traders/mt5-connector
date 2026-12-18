@@ -617,6 +617,17 @@ async def test_the_one_window_over_the_span_cap_a_capped_frame_allows_answers_wh
     assert np.array_equal(stable(whole), stable(joined))
 
 
+async def test_a_wide_m1_read_on_the_capped_terminal_begins_at_the_m1_floor_ranges_reports():
+    hub_session = await capped()
+    try:
+        floor = (await ranges(hub_session)).series[Series.M1].floor
+        bars = await m1_bars(hub_session, floor - DAY_S, floor + DAY_S)
+    finally:
+        await hub_session.disconnect()
+
+    assert int(bars["time_close"][0]) in (floor, floor + MINUTE_S)
+
+
 async def test_a_tick_window_one_day_wide_a_month_back_answers_its_ticks_in_time_order(session):
     hub_session, _ = session
     start = int(time.time()) - 30 * DAY_S

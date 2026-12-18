@@ -96,6 +96,7 @@ class Spawner:
         self.completed: list[str] = []
         self.closed: list[str] = []
         self.acknowledged: list[tuple[str, str]] = []
+        self.busy: list[int] = []
         self.trace: list[str] = []
 
     async def command(self, text: str) -> None:
@@ -110,7 +111,9 @@ class Spawner:
                 line = (await self.process.stdout.readline()).decode().strip()
             assert line, f"native spawner exited {self.process.returncode}"
             self.trace.append(line)
-            if line.startswith("opened "):
+            if line.startswith("busy "):
+                self.busy.append(int(line.split()[1]))
+            elif line.startswith("opened "):
                 self.completed.append(line.split()[1])
             elif line.startswith("closed "):
                 self.closed.append(line.split()[1])

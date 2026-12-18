@@ -111,7 +111,7 @@ just lint
 just test
 ```
 
-The unit suite needs a C++17 compiler on a host with 64-bit `long`. It executes the EA's history functions with deterministic terminal doubles; the image build checks MQL5 syntax.
+The unit suite needs a C++17 compiler on a host with 64-bit `long`. It compiles and executes the EA's history and spawner functions with deterministic terminal and socket doubles; the image build checks MQL5 syntax.
 
 ---
 
@@ -443,9 +443,9 @@ The live hub tier, `tests/live/`, runs against two running images' hubs on one a
 - every read the spawner and a publisher serve, and a deal read by its ticket;
 - the symbol's ticks and M1 bars;
 - a pending order whose expiration has passed, which the venue refuses, and a command for a symbol no publisher serves;
-- its history: the first closes `ranges` reports against available bar windows, the first available tick minute, the daily lead-in, a window starting after the terminal's time, a cold M1 window, a day of ticks from the tick floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
+- its history: the first closes `ranges` reports against available bar windows, the first available tick minute, a window starting after the terminal's time, a cold M1 window, a day of ticks from the tick floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
 - the generator: a bar-bearing minute with no real ticks is generated from its M1 bar with that bar's spread, including gaps inside the tick era; fitting real minutes stay unchanged;
-- on the terminal whose `MaxBars` is capped, a window from the first M1 close that `ranges` reports through the present, read whole and as thirds.
+- on the terminal whose `MaxBars` is capped, a wide M1 read whose first bar closes at the M1 floor `ranges` reports or one period after it, and a window from that first close through the present, read whole and as thirds.
 
 ---
 

@@ -15,6 +15,7 @@ from hub_doubles import (
     MAX_AGE_S,
     SAFETY_TIMEOUT_S,
     Consumer,
+    ControlledClock,
     Peer,
     eventually,
     health,
@@ -28,7 +29,7 @@ from hub_doubles import (
 )
 from mirror_samples import BROKER_EPOCH, CLOCK, UTC_EPOCH
 
-from mt5connector.server import ws_server
+from mt5connector.server import hub_gate, ws_server
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import FrameKind
 from mt5connector.server.wire.history_wire import Series
@@ -1506,33 +1507,39 @@ async def test_a_publishers_server_time_sample_reaches_the_clock_gate():
         await close_all(server, ea)
 
 
-async def test_a_publisher_keeps_the_gate_open_while_the_connected_spawner_is_silent():
+async def test_a_publisher_keeps_the_gate_open_while_the_connected_spawner_is_silent(monkeypatch):
     hub, server, port = await run_hub()
     async with verified(port) as spawner:
         account = await FakeEa.connect(port, ChartRole.ACCOUNT, "EURUSD")
         execution = await FakeEa.connect(port, ChartRole.EXECUTION, "EURUSD")
         ea = await publisher(port, "GBPUSD")
     consumer = await Consumer.connect(port)
+    clock = ControlledClock(time.monotonic())
+    monkeypatch.setattr(
+        hub_gate, "time", SimpleNamespace(time=time.time, monotonic=clock.monotonic)
+    )
     try:
-        async with verified_by(ea):
-            await asyncio.sleep(MAX_AGE_S * 3)
-            status, body = await health_of(port)
-            assert status == 200
-            assert body["result"]["sample_age_s"] < MAX_AGE_S
+        for _ in range(6):
+            clock.now += MAX_AGE_S / 2
+            await ea.send(sample("GBPUSD"))
+            await eventually(lambda: health(port)[1]["result"]["sample_age_s"] == 0)
+        status, body = await health_of(port)
+        assert status == 200
+        assert body["result"]["sample_age_s"] < MAX_AGE_S
 
-            await consumer.ask(1, calls.Call.SYMBOL_INFO_TICK, symbol="GBPUSD")
-            requested = await ea.request()
-            assert requested.call == calls.Call.SYMBOL_INFO_TICK
-            assert calls.decode_arguments(calls.CALLS[requested.call], requested) == {
-                "symbol": "GBPUSD"
-            }
-            await ea.send(answer(requested.request_id, calls.Call.SYMBOL_INFO_TICK, tick()))
-            received = await consumer.received()
-            assert received.error is None
-            assert (
-                calls.read_hub_result(calls.CALLS[calls.Call.SYMBOL_INFO_TICK], received)["bid"]
-                == 1.085
-            )
+        await consumer.ask(1, calls.Call.SYMBOL_INFO_TICK, symbol="GBPUSD")
+        requested = await ea.request()
+        assert requested.call == calls.Call.SYMBOL_INFO_TICK
+        assert calls.decode_arguments(calls.CALLS[requested.call], requested) == {
+            "symbol": "GBPUSD"
+        }
+        await ea.send(answer(requested.request_id, calls.Call.SYMBOL_INFO_TICK, tick()))
+        received = await consumer.received()
+        assert received.error is None
+        assert (
+            calls.read_hub_result(calls.CALLS[calls.Call.SYMBOL_INFO_TICK], received)["bid"]
+            == 1.085
+        )
     finally:
         await close_all(server, consumer, ea, spawner, account, execution)
 

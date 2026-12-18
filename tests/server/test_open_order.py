@@ -4,7 +4,6 @@ import pytest
 from native_spawner import native_spawner as native_spawner
 from open_order_driver import drive
 
-from mt5connector.server.wire import binary
 from mt5connector.server.wire.push_wire import ChartRole
 
 
@@ -75,6 +74,7 @@ async def test_publisher_arriving_during_history_write_precedes_unsent_history(n
         active = await run.link.started_write()
         run.open(ChartRole.HISTORY, "H2")
         run.publisher()
+        await run.handled_all()
         await run.link.finish(active)
         await run.native.action("drain")
         await run.native.action("serve")
@@ -113,6 +113,7 @@ async def test_undelivered_publisher_cannot_recall_a_handed_off_history(native_s
         run.publisher()
         active = await run.link.started_write()
         run.open(ChartRole.HISTORY, "H2")
+        await run.handled_all()
         await run.serve(1)
         await run.link.finish(active)
         await run.deliver(1)
@@ -141,7 +142,7 @@ async def test_multiple_publishers_and_duplicate_opens_keep_role_fifo(native_spa
         run.histories()
         run.publisher("P1")
         run.publisher("P2")
-        run.hub.use_chart((ChartRole.PUBLISHER, "P1"))
+        run.publisher("P1")
         run.open(ChartRole.HISTORY, "H1")
         run.sender.set()
         await run.deliver(8)
@@ -155,7 +156,7 @@ async def test_multiple_publishers_and_duplicate_opens_keep_role_fifo(native_spa
 async def test_later_publisher_open_does_not_cross_its_close(native_spawner):
     async with drive(native_spawner, startup=True) as run:
         run.histories()
-        run.hub._to_ea(run.link, binary.CloseChart(ChartRole.PUBLISHER, "P"))
+        await run.close(ChartRole.PUBLISHER, "P")
         run.publisher()
         run.sender.set()
         await run.deliver(6)
@@ -173,7 +174,7 @@ async def test_history_close_during_preparation_withdraws_selected_entry(native_
         await run.deliver(2)
         await run.native.action("drain")
         await run.native.action("serve", "gate symbol_selected H1")
-        run.hub._to_ea(run.link, binary.CloseChart(ChartRole.HISTORY, "H1"))
+        await run.close(ChartRole.HISTORY, "H1")
         run.publisher()
         await run.deliver(2)
         await run.native.action("continue")

@@ -3840,7 +3840,6 @@ bool CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long una
     long chart = unallocated;
     if (chart < 0)
     {
-        SendBusy(BUSY_TERMINAL_CALL_S);
         if (role == ROLE_HISTORY)
         {
             // Blocking preparation may have left a publisher or withdrawal unread.
@@ -3850,6 +3849,7 @@ bool CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long una
                 || g_chartFrameSymbols[selected] != symbol)
                 return false;
         }
+        SendBusy(BUSY_TERMINAL_CALL_S);
         ResetLastError();
         const ulong openedAt = GetTickCount64();
         chart = ChartOpen(symbol, PERIOD_M1);

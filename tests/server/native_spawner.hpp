@@ -16,7 +16,7 @@ int last_error = 0;
 void ResetLastError() { last_error = 0; }
 int GetLastError() { return last_error; }
 unsigned long GetTickCount64() { return 1; }
-void SendBusy(int) {}
+void SendBusy(int seconds) { std::cout << "busy " << seconds << std::endl; }
 void ObserveStep(int step, unsigned long) {
     if (step == PASS_OPEN) Gate("selection");
 }

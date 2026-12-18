@@ -698,7 +698,7 @@ A manual `build-wheel` run with `dry-run` enabled rehearses the same jobs, skipp
 |---|---|---|
 | `MT5_LIVE_HUB_SYMBOL` | the symbol every case reads and trades | — |
 | `MT5_LIVE_HUB_URL` | the hub of container 1, its `MaxBars` the ceiling, which every case but the capped ones reads | `ws://127.0.0.1:9000` |
-| `MT5_LIVE_CAPPED_HUB_URL` | the hub of container 2, its `MaxBars` capped, which the span-cap case and the capped floor's case read; a case that finds no hub there fails naming it | `ws://127.0.0.1:9001` |
+| `MT5_LIVE_CAPPED_HUB_URL` | the hub of container 2, its `MaxBars` capped; the span-cap case compares an M1 window read whole and in thirds, and the capped-floor case reads from one day before the reported M1 floor to one day after it and checks that the first bar closes at that floor or one minute later; a case that finds no hub there fails naming it | `ws://127.0.0.1:9001` |
 | `MT5_LIVE_PREPARED_DIR` | the native live preparation holding `provenance.json` and its checked captures | — |
 
 `just functional` starts and synchronizes both containers and runs this tier. By hand, from the repository root:
