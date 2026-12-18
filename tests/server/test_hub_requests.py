@@ -6,6 +6,7 @@ import calendar
 import dataclasses
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -1930,7 +1931,9 @@ TICKS_READ = {
 }
 
 
-async def _paced(hub_settings, *, held=False, consumers=1):
+async def _paced(
+    hub_settings, *, held=False, consumers=1, clock: hub_doubles.ControlledClock | None = None
+):
     """A hub with a verified clock, its spawner, a history, account and execution EA, a publisher
     and `consumers` consumers, the first one's sends held until released when `held`; its peers
     end with the consumers'."""
@@ -1951,7 +1954,11 @@ async def _paced(hub_settings, *, held=False, consumers=1):
         node.put_frame(binary.AdapterHello())
     for _ in range(8):
         eas[ChartRole.SPAWNER].put_ea(sample("EURUSD"))
-        await asyncio.sleep(MAX_AGE_S / 4)
+        if clock is None:
+            await asyncio.sleep(MAX_AGE_S / 4)
+        else:
+            await eas[ChartRole.SPAWNER].waiting.wait()
+            await clock.advance(MAX_AGE_S / 4)
     return hub, peers, tasks, eas, nodes
 
 
@@ -2142,23 +2149,35 @@ async def test_an_answer_of_any_size_arrives_whole_one_confirmed_part_at_a_time(
     await _end(peers, tasks)
 
 
-async def test_with_a_history_answer_paused_other_reads_orders_and_events_are_served():
-    hub, peers, tasks, eas, (node_a, node_b) = await _paced(settings(), consumers=2)
+async def test_with_a_history_answer_paused_other_reads_orders_and_events_are_served(monkeypatch):
+    async def recorded(peer: Peer, predicate: Callable[[], bool]) -> None:
+        async with peer.sent_changed:
+            await peer.sent_changed.wait_for(predicate)
+
+    clock = controlled_clock(monkeypatch)
+    monkeypatch.setattr(
+        hub_gate, "time", SimpleNamespace(time=time.time, monotonic=clock.monotonic)
+    )
+    hub, peers, tasks, eas, (node_a, node_b) = await _paced(settings(), consumers=2, clock=clock)
     history, account = eas[ChartRole.HISTORY], eas[ChartRole.ACCOUNT]
     execution = eas[ChartRole.EXECUTION]
     node_b.put_frame(binary.Subscribe(1, Subscription(Stream.TRADE_TRANSACTIONS)))
     _ask(node_a, 4, Call.COPY_TICKS_RANGE, **TICKS_READ)
-    await settle()
+    await recorded(history, lambda: len(_asked(history)) >= 1)
     (paused,) = _asked(history)
     history.put_ea(answer(paused, Call.COPY_TICKS_RANGE, [tick(msc=1)], last=False))
-    await settle()
+    await recorded(node_a, lambda: len(_parts(node_a, 4)) >= 1)
     # Node A never confirms part 0: its read stays paused throughout.
 
     _ask(node_b, 5, Call.COPY_TICKS_RANGE, **TICKS_READ)
     _ask(node_b, 6, Call.ACCOUNT_INFO)
     _ask(node_b, 7, Call.SUBMIT, **submit_intent("EURUSD"))
     _ask(node_b, 8, Call.OUTCOMES, symbol="EURUSD", request_ids=(1, 2))
-    await settle()
+    await asyncio.gather(
+        recorded(history, lambda: len(_asked(history)) >= 2),
+        recorded(account, lambda: len(_asked(account)) >= 1),
+        recorded(execution, lambda: len(_asked(execution)) >= 2),
+    )
     _, same_symbol = _asked(history)
     (account_read,) = _asked(account)
     order, outcomes = _asked(execution)
@@ -2169,11 +2188,19 @@ async def test_with_a_history_answer_paused_other_reads_orders_and_events_are_se
     execution.put_ea(answer(order, Call.SUBMIT, [command_row(3)]))
     execution.put_ea(_record(Call.OUTCOMES, 3))
     execution.put_ea(answer(outcomes, Call.OUTCOMES, [_record(Call.OUTCOMES, 1)], last=False))
-    await settle()
+    await recorded(node_b, lambda: len(_parts(node_b, 8)) >= 1)
     node_b.put_frame(binary.Receipt(8, 0))
-    await settle()
+    await recorded(execution, lambda: binary.Receipt(outcomes, 0) in _credits(execution))
     execution.put_ea(answer(outcomes, Call.OUTCOMES, [_record(Call.OUTCOMES, 2)], part=1))
-    await settle()
+    await recorded(
+        node_b,
+        lambda: all(len(_parts(node_b, request_id)) >= 1 for request_id in (5, 6, 7))
+        and len(_parts(node_b, 8)) >= 2
+        and any(
+            isinstance(binary.decode(raw, binary.Sender.HUB), binary.TradeTransaction)
+            for raw in node_b.sent
+        ),
+    )
 
     assert [_parts(node_b, request_id) for request_id in (5, 6, 7, 8)] == [
         [(0, True, None)],
