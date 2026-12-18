@@ -396,12 +396,21 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 - A request that cannot be written immediately raises `NotSent`. A command the hub cannot serve immediately raises `NotServed`; it is rejected unsent without waiting or retrying. An unknown command outcome stays with NT's reconciliation.
 - A bracket command no longer waits for a sibling's verdict.
 - Reads on command paths and in reports are asked once.
-- The server runs a dedicated account EA. Symbol-named position, order and margin-rate reads use that symbol's publisher; account-wide reads use the account EA. Health requires both the spawner and account EA and a fresh verified clock, which any serving EA can relay.
+- Every order is one intent, `submit`, `close`, `bracket`, `modify` or `cancel`, naming its target by exact id and answered with a `CommandResult` per venue action. The `order_send` call is removed from the hub protocol. One execution EA per login, opened at startup, sends every intent, publishes the account's trade transactions and holds each symbol's outcome record; publishers no longer carry commands or transactions.
+- The server runs a dedicated account EA. Symbol-named position, order and margin-rate reads use that symbol's publisher; account-wide reads use the account EA. Health requires the spawner, account and execution EAs and a fresh verified clock, which any serving EA can relay.
+- The hub protocol is wire version 4 and refuses every other version, so a peer of an earlier release is refused at its hello. It adds `receipt` and `cancel` frames, and a busy under correlation 0 covers the whole EA.
+- `MT5Config.timeout_s` defaults to 60 s, and deferred work is asked again after 1 s.
 - The EA-to-hub binary protocol adds `chart_status` (kind 22), carrying the spawner's listed-chart count and terminal capacity as two uint32 values. Health exposes `chart_count` and `chart_limit`; the count is cleared when the spawner disconnects and remains unknown until its replacement reports.
 - Symbol-named account reads defer until the symbol's publisher opens.
 - Chart opens progress ahead of unrelated closes. Each spawner pass permits one chart close and one Market Watch deselection, preserving hidden conversion symbols.
 - Instrument loads, cancel batches and report reads fan out by key. Historical quote and bar construction yields between batches; pushed tick frames carry a structured NumPy array in `Ticks.ticks`.
 - The history API no longer accepts `on_syncing`, and `OnSyncing` is removed. Remove that argument and its import; history reads continue waiting out the hub's deferrals.
+- `history.bars` and `history.ticks` take exact inclusive request windows in UTC nanoseconds, on NT's timestamp: a bar is selected by its close and a tick by its own time. They return `Answered`, whose `served_through` states the inclusive served boundary on every answer, empty ones included.
+- Only closed history is served: bars closed at the terminal's sampled time and ticks from finished minutes. A window still loading answers `syncing`, never a partial or empty success.
+- Real ticks are admitted per minute, as the Strategy Tester does, only when they fit that minute's M1 bar; otherwise the whole minute comes from the generator, and the answer names the generated minutes whose ticks it returns. A tick selection outside MT5's three is refused.
+- A bar series' floor in `ranges` is its first bar's close. Discovery reads each timeframe from the server's first date and, on a terminal whose bar limit is smaller than the bars that could exist since then, also reads the bar at the limit's last position.
+- The history source selector is removed: no `source` argument and no `Source`. `ranges` no longer carries the re-sync fields `claimable_through` and `resync_failure`, nor a floor's `measured_at` and `generation`; no history-control state is persisted.
+- Answers travel one part at a time, each sent on the consumer's receipt of the one before, and a consumer can cancel a read.
 - `MT5DataDownloader` is removed. Read `history.bars`, `history.ticks` or `history.ranges` on the connection's session instead.
 
 ### Publishing
