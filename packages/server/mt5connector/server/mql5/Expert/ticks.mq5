@@ -3834,13 +3834,22 @@ bool ApplyChartTemplate(const long chart, const ENUM_CHART_ROLE role, const stri
     return applied;
 }
 
-void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long unallocated,
+bool CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long unallocated,
                  ENUM_CHART_OPEN_CALL &failing, int &error)
 {
     long chart = unallocated;
     if (chart < 0)
     {
         SendBusy(BUSY_TERMINAL_CALL_S);
+        if (role == ROLE_HISTORY)
+        {
+            // Blocking preparation may have left a publisher or withdrawal unread.
+            ReadHub();
+            const int selected = NextChartOpen();
+            if (selected < 0 || g_chartFrameRoles[selected] != role
+                || g_chartFrameSymbols[selected] != symbol)
+                return false;
+        }
         ResetLastError();
         const ulong openedAt = GetTickCount64();
         chart = ChartOpen(symbol, PERIOD_M1);
@@ -3868,6 +3877,7 @@ void CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long una
                 PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
         }
     }
+    return true;
 }
 
 bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
@@ -3921,7 +3931,8 @@ bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
                 if (rounds == -1 && unallocated < 0)
                     PrintFormat("ticks: retrying the %s chart open of '%s' after a cursor round",
                                 ChartRoleName(role), symbol);
-                CreateChart(role, symbol, unallocated, failing, error);
+                if (!CreateChart(role, symbol, unallocated, failing, error))
+                    return false;
                 if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_CANNOT_OPEN)
                     g_limitRefusedAt = count;
             }
@@ -4142,17 +4153,8 @@ bool PrepareOpen(const int i)
                || UnallocatedChart(g_chartFrameSymbols[i]) >= 0);
 }
 
-void ServeChartFrame()
+int NextChartOpen()
 {
-    if (Role != ROLE_SPAWNER || !wss.isConnected() || g_refused)
-        return;
-    g_chartCloseUsed = false;
-    g_deselectUsed = false;
-    ForgetGoneClosing();
-    const ulong inspectedAt = GetTickCount64();
-    const int retry = CursorTemplateRetry();
-    ObserveStep(PASS_CURSOR, inspectedAt);
-    const ulong openedAt = GetTickCount64();
     int nextOpen = -1;
     // Only a history open yields its place to the first eligible publisher open.
     for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
@@ -4175,6 +4177,21 @@ void ServeChartFrame()
             }
         }
     }
+    return nextOpen;
+}
+
+void ServeChartFrame()
+{
+    if (Role != ROLE_SPAWNER || !wss.isConnected() || g_refused)
+        return;
+    g_chartCloseUsed = false;
+    g_deselectUsed = false;
+    ForgetGoneClosing();
+    const ulong inspectedAt = GetTickCount64();
+    const int retry = CursorTemplateRetry();
+    ObserveStep(PASS_CURSOR, inspectedAt);
+    const ulong openedAt = GetTickCount64();
+    int nextOpen = NextChartOpen();
     bool closingAtLimit = false;
     if (nextOpen >= 0 && ArraySize(g_closingCharts) > 0
         && OpenedIndex(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]) < 0
@@ -4207,9 +4224,24 @@ void ServeChartFrame()
     }
     else if (nextOpen >= 0 && !closingAtLimit)
     {
-        if (OpenChart(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen],
-                      g_chartFrameRounds[nextOpen]))
-            ForgetChartFrame(nextOpen);
+        const ENUM_CHART_ROLE role = g_chartFrameRoles[nextOpen];
+        const string symbol = g_chartFrameSymbols[nextOpen];
+        int rounds = g_chartFrameRounds[nextOpen];
+        nextOpen = -1;
+        const bool finished = OpenChart(role, symbol, rounds);
+        // The pre-open drain can remove an entry or resize every queue array.
+        for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+        {
+            if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && g_chartFrameRoles[i] == role
+                && g_chartFrameSymbols[i] == symbol)
+            {
+                if (finished)
+                    ForgetChartFrame(i);
+                else if (rounds > 0)
+                    g_chartFrameRounds[i] = rounds;
+                break;
+            }
+        }
     }
     const ulong closedAt = GetTickCount64();
     if (!g_chartCloseUsed)

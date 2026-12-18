@@ -42,6 +42,21 @@ from mt5connector.server.floors import FloorStore
 from mt5connector.server.hub_gate import ClockGate
 from mt5connector.server.hub_health import health
 from mt5connector.server.hub_history import Results
+from mt5connector.server.hub_outbound import (
+    Control as _Control,
+)
+from mt5connector.server.hub_outbound import (
+    Notice as _Notice,
+)
+from mt5connector.server.hub_outbound import (
+    Outbound as _Outbound,
+)
+from mt5connector.server.hub_outbound import (
+    OutboundQueue,
+)
+from mt5connector.server.hub_outbound import (
+    Part as _Part,
+)
 from mt5connector.server.hub_requests import Pending, Requests
 from mt5connector.server.hub_utc import (
     WINDOWS,
@@ -79,44 +94,6 @@ logger = logging.getLogger(__name__)
 
 ChartKey = tuple[ChartRole, str | None]
 _EXECUTION = (ChartRole.EXECUTION, None)
-
-
-@dataclass
-class _Outbound:
-    """A connection's frames not yet sent, and the task sending them in the order queued."""
-
-    queue: asyncio.Queue
-    sender: asyncio.Task
-
-
-@dataclass
-class _Part:
-    """An answer part queued for its consumer: its write completing is half its confirmation, and a
-    cancel drops it while unsent."""
-
-    raw: bytes
-    pending: Pending
-    part: int
-    dropped: bool = False
-
-
-@dataclass
-class _Notice:
-    """A request's busy notice queued for its consumer: a later busy moves its end while it is
-    unsent, and its bound is what is left of that end when it is sent."""
-
-    pending: Pending
-    until: float
-    dropped: bool = False
-
-
-@dataclass
-class _Control:
-    """A request's credit queued for its EA, which a cancel turns into the read's cancellation while
-    it is unsent."""
-
-    pending: Pending
-    frame: binary.Receipt | binary.Cancel
 
 
 @dataclass
@@ -1086,7 +1063,7 @@ class Hub:
     # ── Sending ───────────────────────────────────────────────────────────────
 
     def _outbound(self, ws) -> _Outbound:
-        queue = asyncio.Queue()
+        queue = OutboundQueue()
         return _Outbound(queue, asyncio.create_task(self._send_queued(ws, queue)))
 
     def _to_consumer(self, ws, frame: binary.Frame) -> None:
@@ -1117,6 +1094,10 @@ class Hub:
         if ea is not None and ea.outbound.queue.qsize() < self._settings.ea_queue_bound:
             if isinstance(frame, _Control):
                 ea.outbound.queue.put_nowait(frame)
+            elif ea.chart_role is ChartRole.SPAWNER and isinstance(
+                frame, binary.OpenChart | binary.CloseChart
+            ):
+                ea.outbound.queue.put_nowait(frame)
             else:
                 ea.outbound.queue.put_nowait(binary.encode(frame))
         elif ea is not None:
@@ -1130,9 +1111,8 @@ class Hub:
             self._close_later(ws, OVERFLOW, "queue overflow")
 
     async def _send_queued(self, ws, queue: asyncio.Queue) -> None:
-        """Sends a connection the frames queued for it, in the order they were queued, but a part or
-        busy notice dropped while it waited, and a credit as what it is when its write starts; a
-        part's completed write counts toward its confirmation."""
+        """Sends the queue's next selection, dropping cancelled parts and notices and resolving
+        controls at write entry. A part's completed write counts toward confirmation."""
         try:
             while True:
                 queued = await queue.get()
@@ -1148,12 +1128,22 @@ class Hub:
                     if queued.pending.control is queued:
                         queued.pending.control = None
                     raw = binary.encode(queued.frame)
+                elif isinstance(queued, binary.OpenChart | binary.CloseChart):
+                    raw = binary.encode(queued)
                 else:
                     raw = queued
                 if raw is not None:
+                    if isinstance(queued, binary.OpenChart):
+                        logger.info(
+                            "chart open write starting: %s %s", queued.chart_role, queued.symbol
+                        )
                     await ws.send(raw)
                     if isinstance(queued, _Part):
                         self._written(queued)
+                    elif isinstance(queued, binary.OpenChart):
+                        logger.info(
+                            "chart open write completed: %s %s", queued.chart_role, queued.symbol
+                        )
         except ConnectionClosed:
             # The connection's handler logs the close and drops it.
             pass
