@@ -329,6 +329,7 @@ async def test_the_info_carries_the_venue_facts_and_bar_calendar(venue):
         "filling_mode": 3,
         "trade_calc_mode": "FOREX",
         "trade_mode": "FULL",
+        "trading": {"tradeable": True},
         "trade_stops_level": 10,
         "trade_freeze_level": 5,
         "volume_limit": 50.0,
@@ -792,6 +793,30 @@ async def test_a_pair_prefers_the_fully_tradable_symbol_over_a_disabled_one(venu
     await provider.initialize()
     assert provider.quoted_pairs()[("EUR", "USD")] == "EURUSD+"
     assert venue.asked_of("EURUSD") == []
+
+
+async def test_an_unknown_trade_mode_loads_and_yields_to_a_fully_tradable_quote(venue):
+    venue.add(symbol_info(name="EURUSD", trade_mode=99999))
+    venue.add(symbol_info(name="EURUSD+", trade_mode=mirror.SYMBOL_TRADE_MODE_FULL))
+    provider = provider_for(venue, "EURUSD+", currency="EUR")
+    await provider.initialize()
+    assert provider.quoted_pairs()[("EUR", "USD")] == "EURUSD+"
+    assert venue.asked_of("EURUSD") == []
+
+    instrument = await provider.load_symbol("EURUSD")
+    assert instrument.info["trade_mode"] == 99999
+    assert instrument.info["trading"] == {"tradeable": False}
+
+
+async def test_a_pair_with_an_unknown_trade_mode_can_quote_a_conversion(venue):
+    venue.add(forex("USTUSD", "UST", "USD", trade_mode=99999), bid=1.0, ask=1.0)
+    venue.add(symbol_info(name="EURUSD+"))
+    provider = provider_for(venue, "EURUSD+", currency="UST")
+    await provider.initialize()
+    assert provider.quoted_pairs() == {("UST", "USD"): "USTUSD"}
+    instrument = provider.get_instrument("USTUSD")
+    assert instrument.info["trade_mode"] == 99999
+    assert instrument.info["trading"] == {"tradeable": False}
 
 
 async def test_a_pair_no_symbol_trades_fully_is_the_first_that_prices(venue):

@@ -392,7 +392,8 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 ### 0.30.0+st
 
 - Carried from 0.20.3+st: malformed account figures and unknown account modes raise `MalformedAnswer`, a subclass of `MT5ConnectionError`.
-- The client requires `nautilus_trader==1.231.0+st.43`.
+- The client requires `nautilus_trader==1.231.0+st.47`.
+- Carried from 0.20.10+st: an instrument's `info` states `trading.tradeable`, true only while the symbol's trade mode allows full trading. A trade mode the client does not know loads with the terminal's raw value and is not tradeable.
 - A request that cannot be written immediately raises `NotSent`. A command the hub cannot serve immediately raises `NotServed`; it is rejected unsent without waiting or retrying. An unknown command outcome stays with NT's reconciliation.
 - A bracket command no longer waits for a sibling's verdict.
 - Reads on command paths and in reports are asked once.
