@@ -22,6 +22,7 @@ import test_first_tick as first_tick
 import test_history_busy as history_busy
 import test_hub_certification as hub_certification
 import test_spawner_live as spawner_live
+import test_spawner_open_order as spawner_open_order
 from certification import (
     COLD_READ_SYMBOL,
     HISTORY_SYMBOLS,
@@ -878,6 +879,48 @@ def test_delayed_journal_delivery_across_midnight_keeps_the_previous_day():
         journal_event_time(line)
         == datetime(2026, 11, 19, 23, 59, 59, 999000, tzinfo=UTC).timestamp()
     )
+
+
+@pytest.mark.parametrize("history_first", [False, True])
+async def test_open_order_waits_for_its_boundary_and_ignores_previous_case_opens(
+    monkeypatch, history_first
+):
+    publisher = "FRESH"
+    queued = "\n".join(f"chart open sent: history {symbol}" for symbol in HISTORY_SYMBOLS)
+    sent = f"{queued}\nchart open sent: publisher {publisher}"
+    stale = f"ticks: opened the history chart of '{HISTORY_SYMBOLS[0]}'"
+    opens = [
+        f"ticks: opened the publisher chart of '{publisher}'",
+        *(f"ticks: opened the history chart of '{symbol}'" for symbol in HISTORY_SYMBOLS),
+    ]
+    if history_first:
+        opens[0], opens[1] = opens[1], opens[0]
+    completed = "\n".join([sent, stale, "chart probe: log boundary boundary-token", *opens])
+    control = SimpleNamespace(
+        command=AsyncMock(return_value=SimpleNamespace(token="boundary-token")),
+        logs=AsyncMock(side_effect=[queued, sent, stale, completed]),
+        resume_terminal=AsyncMock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(), subscribe=AsyncMock())
+    session.request.side_effect = spawner_open_order.NoPublisher("chart requested", 0, 1)
+    monkeypatch.setattr(spawner_open_order, "symbols_for", AsyncMock(return_value=[publisher]))
+    unsubscribe = AsyncMock()
+    monkeypatch.setattr(spawner_open_order, "unsubscribe", unsubscribe)
+
+    async def served(_url, awaitable):
+        return await awaitable
+
+    monkeypatch.setattr(spawner_open_order, "with_chart_service", served)
+    scenario = session, None, control, "ws://unused"
+    if history_first:
+        with pytest.raises(AssertionError):
+            await spawner_open_order.test_publisher_open_precedes_queued_history_opens(scenario)
+    else:
+        await spawner_open_order.test_publisher_open_precedes_queued_history_opens(scenario)
+    control.command.assert_awaited_once_with(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
+    control.resume_terminal.assert_awaited_once()
+    assert control.logs.await_count == 4
+    unsubscribe.assert_awaited_once_with(session, [publisher])
 
 
 def test_acknowledged_backlog_uses_caught_up_event_times_and_excludes_later_requests():

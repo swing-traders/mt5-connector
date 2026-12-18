@@ -22,7 +22,7 @@ async def test_publisher_open_precedes_queued_history_opens(scenario):
     since = time.time()
     try:
         try:
-            await control.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
+            boundary = await control.command(ProbeCommand.LOG_BOUNDARY, "", pause_terminal=True)
             for symbol in history:
                 with pytest.raises(NoPublisher):
                     await session.request(calls.Call.RANGES, symbol=symbol)
@@ -37,10 +37,15 @@ async def test_publisher_open_precedes_queued_history_opens(scenario):
             )
         finally:
             await control.resume_terminal()
+
+        async def chart_log():
+            text = await control.logs(since)
+            return text.partition(f"chart probe: log boundary {boundary.token}")[2]
+
         log = await with_chart_service(
             url,
             until(
-                lambda: control.logs(since),
+                chart_log,
                 lambda text: f"opened the publisher chart of '{publisher}'" in text
                 and all(f"opened the history chart of '{symbol}'" in text for symbol in history),
                 SAFETY_TIMEOUT_S,
