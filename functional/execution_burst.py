@@ -202,14 +202,16 @@ class Burst:
         self.report("every publisher answers")
 
     async def _select_symbols(self) -> None:
-        """The first symbols by name the market trades now: fully tradeable, a positive minimum
-        volume, FOK or IOC filling, and a fresh two-sided quote."""
+        """The first currency pairs by name: fully tradeable, a positive minimum volume,
+        FOK or IOC filling, and a fresh two-sided quote."""
         listing = sorted(await self.read(calls.Call.SYMBOLS_GET), key=lambda row: row.name)
         for row in listing:
             if len(self.symbols) == self.symbol_count:
                 break
             if (
-                row.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
+                row.trade_calc_mode
+                in (mirror.SYMBOL_CALC_MODE_FOREX, mirror.SYMBOL_CALC_MODE_FOREX_NO_LEVERAGE)
+                and row.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
                 and row.volume_min > 0
                 and row.filling_mode & (FillCapability.FOK | FillCapability.IOC)
             ):
@@ -233,7 +235,8 @@ class Burst:
                 f"{len(listing)} symbols listed; fully tradeable by calc mode: {dict(modes)}"
             )
             raise BurstFailure(
-                f"only {len(self.symbols)} symbols are tradeable now, not {self.symbol_count}"
+                f"only {len(self.symbols)} currency pairs are tradeable now, "
+                f"not {self.symbol_count}"
             )
         for symbol in self.symbols:
             self.report(f"symbol {symbol}: minimum volume {self.volume[symbol]}")

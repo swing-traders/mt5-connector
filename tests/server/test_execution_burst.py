@@ -135,14 +135,14 @@ def listed(name: str, currency_base: str, currency_profit: str, **fields) -> Sim
     return SimpleNamespace(**row)
 
 
-async def test_the_burst_trades_the_first_ten_symbols_tradeable_now_whatever_their_currencies():
+async def test_the_burst_trades_the_first_ten_tradeable_pairs_whatever_their_currencies():
     now = time.time()
     pairs = [f"{base}USD" for base in ("AUD", "CAD", "CHF", "EUR", "GBP", "NOK", "NZD", "SEK")]
     listing = [
         listed("ZARUSD", "ZAR", "USD"),
         *(listed(name, name[:3], "USD") for name in pairs),
         listed("JPYUSD", "JPY", "USD", filling_mode=FillCapability.IOC),
-        # A stock: its base and profit currencies are one.
+        # One currency on both sides: a pair still, by its forex calculation mode.
         listed("AAPL", "USD", "USD"),
         listed("AAA", "EUR", "USD", trade_mode=mirror.SYMBOL_TRADE_MODE_FULL - 1),
         listed("AAB", "EUR", "USD", volume_min=0.0),

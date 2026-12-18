@@ -447,7 +447,7 @@ The image tier runs against a built image when `MT5_IMAGE_TEST` names it, as the
 
 The live hub tier, `tests/live/`, runs against two running images' hubs on one account when `MT5_LIVE_HUB_SYMBOL` names a symbol that account trades, weekends included; the server README's [live hub tier](packages/server/mt5connector/server/README.md#the-live-hub-tier) playbook starts both and runs it. Every case leaves the account flat:
 
-- the execution burst: 150 minimum-volume entries from five nodes on ten symbols over three rounds, every entry placed and answered without refusal, and the account flat after each round;
+- the execution burst: 150 minimum-volume entries from five nodes on the first ten eligible currency pairs by name over three rounds, every entry placed and answered without refusal, and the account flat after each round;
 - orders answered with queued publisher reads, a cold count or another node adding a timeframe; live cases check outcomes, and offline hub cases hold publisher work to prove ordering;
 - every read the spawner and a publisher serve, and a deal read by its ticket;
 - the symbol's ticks and M1 bars;
@@ -455,6 +455,8 @@ The live hub tier, `tests/live/`, runs against two running images' hubs on one a
 - its history: the first closes `ranges` reports against available bar windows, the first available tick minute, a window starting after the terminal's time, a cold M1 window, a day of ticks from the tick floor and a month back, and a week of ticks, timing a publisher read every second while it downloads;
 - the generator: a bar-bearing minute with no real ticks is generated from its M1 bar with that bar's spread, including gaps inside the tick era; fitting real minutes stay unchanged;
 - on the terminal whose `MaxBars` is capped, a wide M1 read whose first bar closes at the M1 floor `ranges` reports or one period after it, and a window from that first close through the present, read whole and as thirds.
+
+The burst's command-line driver and live cases share symbol selection. A currency pair has the symbol definition's forex or forex-without-leverage calculation mode. It must be fully tradeable, have a positive minimum volume, support FOK or IOC filling, and have a positive two-sided quote less than 60 seconds old. Other instruments are excluded before any quote lookup opens a publisher chart.
 
 ---
 

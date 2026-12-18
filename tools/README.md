@@ -39,6 +39,8 @@ Spawner cases share one owned demo terminal and its native chart probe. They ope
 
 The execution burst sends 150 minimum-volume market entries from five nodes on ten symbols over three rounds. It requires every entry placed and answered without refusal, and a flat account after each round. The separate `python -m functional.execution_burst --nodes 5 --symbols 10 --rounds 3 --env-file "$private_settings"` driver uses the same outcome judge. Neither case collects per-order timings or makes a latency verdict.
 
+Both paths select the first ten eligible currency pairs by name. The symbol definition must use the forex or forex-without-leverage calculation mode, allow full trading, have a positive minimum volume and support FOK or IOC filling. Its quote must be positive on both sides and less than 60 seconds old. Non-pair instruments receive no quote lookup, so discovery opens no publisher chart for them.
+
 The live queued-read cases assert outcomes:
 
 - The account-queue case completes twenty account reads across ten sessions, sees a first answer part on every session, keeps issuing publisher quote reads while the account work runs, and checks for no overdue pong.
