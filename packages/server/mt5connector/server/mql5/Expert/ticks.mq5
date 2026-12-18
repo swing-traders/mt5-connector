@@ -1646,8 +1646,10 @@ public:
     int error;
     // The error the latest read left.
     int lastError;
+    ENUM_HISTORY_READ lastRead;
 
-    HistoryRun() : state(RUN_GOING), why(""), error(0), lastError(0) {}
+    HistoryRun()
+        : state(RUN_GOING), why(""), error(0), lastError(0), lastRead(READ_EVERY_TICK_RANGE) {}
 
     bool Going() const { return state == RUN_GOING; }
 
@@ -1945,6 +1947,7 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
             }
             copied = CallRead(r, nextRead, timeframe, readFrom, readTo, ticks, rates);
             run.lastError = GetLastError();
+            run.lastRead = nextRead;
             long first = 0;
             if (copied > 0 && bars)
             {
@@ -2778,6 +2781,27 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
                 read = READ_BARS_FLOOR;
             if (SettleBars(r, run, read, HUB_SERIES[s], from, through, rows))
             {
+                if (run.lastRead == READ_BARS_POSITION)
+                {
+                    long builtFirst = 0;
+                    ResetLastError();
+                    if (!SeriesInfoInteger(r.symbol, (ENUM_TIMEFRAMES)HUB_SERIES[s],
+                                           SERIES_FIRSTDATE, builtFirst) || builtFirst <= 0)
+                    {
+                        run.Stop(RUN_UNPROVEN, "the frame's first date is unavailable",
+                                 GetLastError());
+                        break;
+                    }
+                    // A frame can retain dated-readable bars beyond its last permitted position.
+                    if (!SettleBars(r, run, READ_BARS_RANGE, HUB_SERIES[s], builtFirst,
+                                    builtFirst + period - 1, rows))
+                        break;
+                    if (ArraySize(rows) == 0)
+                    {
+                        run.Stop(RUN_UNPROVEN, "the frame's first bar is unavailable", 0);
+                        break;
+                    }
+                }
                 KeepRatesWithin(rows, first, cap);
                 if (FirstOffGrid(rows, period) >= 0)
                     run.Stop(RUN_FAILED, "discovery rows are off the grid", 0);

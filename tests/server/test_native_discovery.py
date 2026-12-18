@@ -39,13 +39,13 @@ def test_history_over_the_limit_uses_its_last_position_without_looping(native_hi
             "present": 1260,
             "bars": [bar(minute) for minute in range(60, 1261, 60)],
             "capacity_first": 480,
-            "local_first": 1200,
+            "local_first": 480,
         },
     )
 
     assert result["state"] is Outcome.OK
     assert result["floors"] == [(1, 480), (0, 480)]
-    assert result["range_reads"] == [(60, 239)]
+    assert result["range_reads"] == [(60, 239), (480, 539)]
     assert result["position_reads"] == [(13, 1)]
     assert result["position_busies"] == [180]
 
@@ -128,12 +128,13 @@ def test_tick_discovery_resumes_after_a_zero_volume_capacity_bar(native_history)
                 bar(minute, volume=0 if minute == 480 else 3) for minute in range(60, 1261, 60)
             ],
             "capacity_first": 480,
+            "local_first": 480,
         },
     )
 
     assert result["state"] is Outcome.OK
     assert result["floors"] == [(1, 480), (0, 540)]
-    assert result["range_reads"] == [(60, 239), (540, 719)]
+    assert result["range_reads"] == [(60, 239), (480, 539), (540, 719)]
     assert result["position_reads"] == [(13, 1)]
 
 

@@ -92,6 +92,7 @@ long local_first = 0, capacity_first = 0;
 int rates_error = 0, ticks_error = 0, last_error = 0, digits = 2;
 int position_error = 0, rates_failures = 0, last_busy = 0;
 bool position_empty_success = false;
+bool rates_empty_success = false, first_date_available = true;
 unsigned long clock_ms = 1;
 unsigned long g_buildBusyAt = 0;
 bool g_closing = false;
@@ -121,6 +122,7 @@ bool SeriesInfoInteger(string, int, int property, long& first) {
         if (frame_built)
             for (const auto& row : native_bars)
                 if (row.time >= local_first) { first = row.time; break; }
+        return first_date_available;
     }
     return true;
 }
@@ -139,6 +141,7 @@ int CopyRates(string, int, datetime from, datetime through, Array<MqlRates>& out
         last_error = ERR_HISTORY_NOT_FOUND;
         return -1;
     }
+    if (rates_empty_success) { last_error = 0; return 0; }
     for (const auto& row : native_bars)
         if (from <= row.time && row.time <= through && (!capped || row.time >= capacity_first))
             out.push_back(row);

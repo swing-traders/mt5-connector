@@ -50,6 +50,8 @@ class HistoryCase(TypedDict, total=False):
     capacity_first: int
     position_error: int
     position_empty_success: bool
+    rates_empty_success: bool
+    first_date_available: bool
     rates_failures: int
     bars: list[NativeBar]
     ticks: list[NativeTick]
@@ -87,6 +89,7 @@ int main() {
              >> request.flags >> maxbars >> rates_error >> ticks_error >> error_through
              >> local_first >> history_start >> request.timeframe >> capacity_first
              >> position_error >> position_empty_success >> rates_failures
+             >> rates_empty_success >> first_date_available
              >> bar_count >> tick_count;
     HUB_SERIES = {request.timeframe};
     request.symbol = "fixture";
@@ -213,6 +216,8 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
         request.get("position_error", request.get("rates_error", 0)),
         int(request.get("position_empty_success", False)),
         request.get("rates_failures", 0),
+        int(request.get("rates_empty_success", False)),
+        int(request.get("first_date_available", True)),
         len(bars),
         len(ticks),
     ]
