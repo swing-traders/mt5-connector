@@ -126,8 +126,9 @@ def listed(name: str, currency_base: str, currency_profit: str, **fields) -> Sim
         "name": name,
         "currency_base": currency_base,
         "currency_profit": currency_profit,
+        "currency_margin": currency_base,
         "trade_mode": mirror.SYMBOL_TRADE_MODE_FULL,
-        "trade_calc_mode": 0,
+        "trade_calc_mode": mirror.SYMBOL_CALC_MODE_CFD,
         "volume_min": VOLUME,
         "filling_mode": FillCapability.FOK,
     }
@@ -135,14 +136,17 @@ def listed(name: str, currency_base: str, currency_profit: str, **fields) -> Sim
     return SimpleNamespace(**row)
 
 
-async def test_the_burst_trades_the_first_ten_tradeable_pairs_whatever_their_currencies():
-    now = time.time()
+async def test_the_burst_trades_the_first_ten_tradeable_pairs_whatever_their_currencies(
+    monkeypatch,
+):
+    now = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
     pairs = [f"{base}USD" for base in ("AUD", "CAD", "CHF", "EUR", "GBP", "NOK", "NZD", "SEK")]
     listing = [
         listed("ZARUSD", "ZAR", "USD"),
         *(listed(name, name[:3], "USD") for name in pairs),
         listed("JPYUSD", "JPY", "USD", filling_mode=FillCapability.IOC),
-        # One currency on both sides: a pair still, by its forex calculation mode.
+        # A stock has the same base, profit and margin currency.
         listed("AAPL", "USD", "USD"),
         listed("AAA", "EUR", "USD", trade_mode=mirror.SYMBOL_TRADE_MODE_FULL - 1),
         listed("AAB", "EUR", "USD", volume_min=0.0),
@@ -176,7 +180,6 @@ async def test_the_burst_trades_the_first_ten_tradeable_pairs_whatever_their_cur
     await burst._select_symbols()
 
     assert burst.symbols == [
-        "AAPL",
         "AUDUSD",
         "CADUSD",
         "CHFUSD",
@@ -186,6 +189,7 @@ async def test_the_burst_trades_the_first_ten_tradeable_pairs_whatever_their_cur
         "NOKUSD",
         "NZDUSD",
         "SEKUSD",
+        "ZARUSD",
     ]
     assert burst.volume == dict.fromkeys(burst.symbols, VOLUME)
 

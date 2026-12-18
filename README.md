@@ -456,7 +456,7 @@ The live hub tier, `tests/live/`, runs against two running images' hubs on one a
 - the generator: a bar-bearing minute with no real ticks is generated from its M1 bar with that bar's spread, including gaps inside the tick era; fitting real minutes stay unchanged;
 - on the terminal whose `MaxBars` is capped, a wide M1 read whose first bar closes at the M1 floor `ranges` reports or one period after it, and a window from that first close through the present, read whole and as thirds.
 
-The burst's command-line driver and live cases share symbol selection. A currency pair has the symbol definition's forex or forex-without-leverage calculation mode. It must be fully tradeable, have a positive minimum volume, support FOK or IOC filling, and have a positive two-sided quote less than 60 seconds old. Other instruments are excluded before any quote lookup opens a publisher chart.
+The burst's command-line driver and live cases share symbol selection. A pair is margined in its base currency and priced in a different profit currency. Metals and energies quoted the same way also qualify. It must be fully tradeable, have a positive minimum volume, support FOK or IOC filling, and have a positive two-sided quote less than 60 seconds old. Other instruments are excluded before any quote lookup opens a publisher chart.
 
 ---
 
