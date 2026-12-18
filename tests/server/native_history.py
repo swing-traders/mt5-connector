@@ -45,6 +45,12 @@ class HistoryCase(TypedDict, total=False):
     ticks_error: int
     error_through: int
     local_first: int
+    history_start: int
+    timeframe: int
+    capacity_first: int
+    position_error: int
+    position_empty_success: bool
+    rates_failures: int
     bars: list[NativeBar]
     ticks: list[NativeTick]
 
@@ -58,6 +64,8 @@ class HistoryResult(TypedDict):
     generated: list[int]
     floors: list[tuple[int, int]]
     range_reads: list[tuple[int, int]]
+    position_reads: list[tuple[int, int]]
+    position_busies: list[int]
 
 
 def bar(opened: int = 60, *, volume: int = 3) -> NativeBar:
@@ -77,8 +85,10 @@ int main() {
     HistoryRequest request(1, HUB_CALL_COPY_RATES_RANGE);
     std::cin >> kind >> request.from >> request.to >> request.present >> request.period
              >> request.flags >> maxbars >> rates_error >> ticks_error >> error_through
-             >> local_first >> bar_count >> tick_count;
-    request.timeframe = PERIOD_M1;
+             >> local_first >> history_start >> request.timeframe >> capacity_first
+             >> position_error >> position_empty_success >> rates_failures
+             >> bar_count >> tick_count;
+    HUB_SERIES = {request.timeframe};
     request.symbol = "fixture";
     for (int i = 0; i < bar_count; ++i) {
         MqlRates row;
@@ -121,6 +131,11 @@ int main() {
     std::cout << "READS\\n";
     for (const auto& bounds : range_reads)
         std::cout << bounds.first << ' ' << bounds.second << '\\n';
+    std::cout << "POSITIONS\\n";
+    for (const auto& bounds : position_reads)
+        std::cout << bounds.first << ' ' << bounds.second << '\\n';
+    std::cout << "BUSIES\\n";
+    for (int bound : position_busies) std::cout << bound << '\\n';
 }
 """
 
@@ -192,6 +207,12 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
         request.get("ticks_error", 0),
         request.get("error_through", 0),
         request.get("local_first", 0),
+        request.get("history_start", 60),
+        request.get("timeframe", 1),
+        request.get("capacity_first", 0),
+        request.get("position_error", request.get("rates_error", 0)),
+        int(request.get("position_empty_success", False)),
+        request.get("rates_failures", 0),
         len(bars),
         len(ticks),
     ]
@@ -202,6 +223,8 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
     rows, flags = result.stdout.split("FLAGS\n")
     minutes, floors = flags.split("FLOORS\n")
     floors, reads = floors.split("READS\n")
+    reads, positions = reads.split("POSITIONS\n")
+    positions, busies = positions.split("BUSIES\n")
     state, opens, *ticks = rows.splitlines()
     status, error, boundary = state.split()
     decoded_ticks = []
@@ -232,4 +255,6 @@ def run_history(executable: Path, request: HistoryCase) -> HistoryResult:
         "generated": list(map(int, minutes.split())),
         "floors": decoded_floors,
         "range_reads": [tuple(map(int, row.split())) for row in reads.splitlines()],
+        "position_reads": [tuple(map(int, row.split())) for row in positions.splitlines()],
+        "position_busies": list(map(int, busies.split())),
     }

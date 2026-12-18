@@ -1562,7 +1562,9 @@ enum ENUM_HISTORY_READ
 {
     READ_EVERY_TICK_RANGE,
     READ_FIRST_TICK,
-    READ_BARS_RANGE
+    READ_BARS_RANGE,
+    READ_BARS_POSITION,
+    READ_BARS_FLOOR
 };
 
 // How a run of a request ended, or that it goes on: not settled within its bound, which answers
@@ -1856,7 +1858,7 @@ long FloorMod(const long value, const long unit)
 
 bool IsBarRead(const ENUM_HISTORY_READ read)
 {
-    return read == READ_BARS_RANGE;
+    return read == READ_BARS_RANGE || read == READ_BARS_POSITION || read == READ_BARS_FLOOR;
 }
 
 // Makes one call of the read, into `ticks` or `rates` by its kind, answering what it copied: a tick
@@ -1881,6 +1883,10 @@ int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int ti
         copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (datetime)from,
                            (datetime)toOrCount, rates);
         break;
+    case READ_BARS_POSITION:
+        copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (int)from,
+                           (int)toOrCount, rates);
+        break;
     }
     return copied;
 }
@@ -1900,6 +1906,9 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
     bool settled = false;
     int copied = -1;
     int attempt = 0;
+    ENUM_HISTORY_READ nextRead = read;
+    if (read == READ_BARS_FLOOR)
+        nextRead = READ_BARS_RANGE;
     while (run.Going() && !settled)
     {
         const ulong now = GetTickCount64();
@@ -1927,7 +1936,14 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
         {
             attempt++;
             const ulong started = GetMicrosecondCount();
-            copied = CallRead(r, read, timeframe, from, toOrCount, ticks, rates);
+            long readFrom = from;
+            long readTo = toOrCount;
+            if (nextRead == READ_BARS_POSITION)
+            {
+                readFrom = r.maxbars - 1;
+                readTo = 1;
+            }
+            copied = CallRead(r, nextRead, timeframe, readFrom, readTo, ticks, rates);
             run.lastError = GetLastError();
             long first = 0;
             if (copied > 0 && bars)
@@ -1943,12 +1959,14 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
                                             || run.lastError == ERR_HISTORY_NOT_FOUND);
             if (!emptyFirstTick)
                 PrintFormat("ticks: request %I64u reads %s %I64d,%I64d, call %d: %d rows, error %d,"
-                            " first %I64d, in %.3f s", r.id, EnumToString(read), from, toOrCount,
+                            " first %I64d, in %.3f s", r.id, EnumToString(nextRead), readFrom, readTo,
                             attempt, copied, run.lastError, first,
                             (double)(GetMicrosecondCount() - started) / 1000000.0);
             const bool loading = run.lastError == ERR_HISTORY_NOT_FOUND
                                  || run.lastError == ERR_HISTORY_TIMEOUT
-                                 || (copied < 0 && run.lastError == 0);
+                                 || (copied < 0 && run.lastError == 0)
+                                 || (nextRead == READ_BARS_POSITION && copied == 0
+                                     && run.lastError == 0);
             // A call that returns past the bound answers nothing, whatever it read.
             if (GetTickCount64() - r.startedAt >= bound)
             {
@@ -1956,6 +1974,15 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
             }
             else if (loading)
             {
+                // Neither an unreachable server head nor an impossible position can starve
+                // the other read.
+                if (read == READ_BARS_FLOOR)
+                {
+                    if (nextRead == READ_BARS_RANGE)
+                        nextRead = READ_BARS_POSITION;
+                    else
+                        nextRead = READ_BARS_RANGE;
+                }
                 const long left = HISTORY_CALL_SPACING_MS
                                   - (long)((GetMicrosecondCount() - started) / 1000);
                 if (left > 0)
@@ -2735,6 +2762,10 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
         if (!SpanSeconds(r, run, period, span))
             break;
         const long cap = ClosedOpen(r.present, period);
+        long countFrom = first;
+        if (HUB_SERIES[s] == (int)PERIOD_W1)
+            countFrom -= FloorMod(countFrom - 3 * DAY_SECONDS, period);
+        const long possible = (r.present - countFrom + period - 1) / period + 1;
         long from = first;
         bool found = false;
         bool quotes = HUB_SERIES[s] != (int)PERIOD_M1;
@@ -2742,9 +2773,12 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
         {
             const long through = Earliest(cap, from + span - 1);
             MqlRates rows[];
-            if (SettleBars(r, run, READ_BARS_RANGE, HUB_SERIES[s], from, through, rows))
+            ENUM_HISTORY_READ read = READ_BARS_RANGE;
+            if (!found && r.maxbars < possible)
+                read = READ_BARS_FLOOR;
+            if (SettleBars(r, run, read, HUB_SERIES[s], from, through, rows))
             {
-                KeepRatesWithin(rows, from, through);
+                KeepRatesWithin(rows, first, cap);
                 if (FirstOffGrid(rows, period) >= 0)
                     run.Stop(RUN_FAILED, "discovery rows are off the grid", 0);
                 if (!found && ArraySize(rows) > 0)
@@ -2761,8 +2795,11 @@ void RunRanges(HistoryRequest *r, HistoryRun &run)
                         quotes = true;
                     }
                 }
+                if (ArraySize(rows) > 0)
+                    from = (long)rows[ArraySize(rows) - 1].time + period;
+                else
+                    from = through + 1;
             }
-            from = through + 1;
         }
     }
     MqlDateTime month;

@@ -37,6 +37,7 @@ double NormalizeDouble(double value, int digits) {
 
 constexpr long DAY_SECONDS = 86400;
 constexpr int PERIOD_M1 = 1;
+constexpr int PERIOD_W1 = 32769;
 constexpr int HUB_SPAN_MARGIN = 11;
 constexpr int HUB_HISTORY_DEADLINE_S = 1;
 constexpr int HISTORY_CALL_SPACING_MS = 100;
@@ -49,7 +50,7 @@ constexpr int HUB_CALL_COPY_RATES_RANGE = 13, HUB_CALL_COPY_TICKS_RANGE = 15, HU
 constexpr int COPY_TICKS_ALL = 3, COPY_TICKS_INFO = 1, COPY_TICKS_TRADE = 2;
 constexpr unsigned TICK_FLAG_BID = 2, TICK_FLAG_ASK = 4, TICK_FLAG_LAST = 8, TICK_FLAG_VOLUME = 16;
 constexpr int HUB_TICK_TIMEFRAME = 0;
-const Array<int> HUB_SERIES = {1};
+Array<int> HUB_SERIES = {1};
 
 struct MqlRates {
     datetime time = 0;
@@ -84,9 +85,13 @@ long StructToTime(const MqlDateTime& value) {
 Array<MqlRates> native_bars;
 Array<MqlTick> native_ticks;
 Array<std::pair<long, long>> range_reads;
+Array<std::pair<int, int>> position_reads;
+Array<int> position_busies;
 long maxbars = 100000, history_start = 60, error_through = 0;
-long local_first = 0;
+long local_first = 0, capacity_first = 0;
 int rates_error = 0, ticks_error = 0, last_error = 0, digits = 2;
+int position_error = 0, rates_failures = 0, last_busy = 0;
+bool position_empty_success = false;
 unsigned long clock_ms = 1;
 unsigned long g_buildBusyAt = 0;
 bool g_closing = false;
@@ -98,7 +103,7 @@ int GetLastError() { return last_error; }
 unsigned long GetTickCount64() { return clock_ms++; }
 unsigned long GetMicrosecondCount() { return clock_ms * 1000; }
 void Sleep(int ms) { clock_ms += ms; }
-void SendBusy(int) {}
+void SendBusy(int bound) { last_busy = bound; }
 void RenewEveryBusy(unsigned long) {}
 void ReadHub() {}
 bool IsStopped() { return false; }
@@ -120,19 +125,22 @@ bool SeriesInfoInteger(string, int, int property, long& first) {
     return true;
 }
 bool SymbolInfoInteger(string, int, long& value) { value = digits; return true; }
-void HubSeries(int, string& name, int& period) { name = "M1"; period = 60; }
+void HubSeries(int timeframe, string& name, int& period) {
+    name = timeframe == PERIOD_W1 ? "W1" : "M1";
+    period = timeframe == PERIOD_W1 ? 7 * DAY_SECONDS : 60;
+}
 template <typename R> string SeriesName(const R*) { return "fixture"; }
 
 int CopyRates(string, int, datetime from, datetime through, Array<MqlRates>& out) {
     range_reads.emplace_back(from, through);
     out.clear();
-    const bool capped = Bars("", PERIOD_M1) >= maxbars;
-    if (capped && through < local_first) {
+    const bool capped = capacity_first > 0;
+    if ((capped && through < capacity_first) || rates_failures-- > 0) {
         last_error = ERR_HISTORY_NOT_FOUND;
         return -1;
     }
     for (const auto& row : native_bars)
-        if (from <= row.time && row.time <= through && (!capped || row.time >= local_first))
+        if (from <= row.time && row.time <= through && (!capped || row.time >= capacity_first))
             out.push_back(row);
     if (rates_error == -1) { last_error = 0; return -1; }
     last_error = error_through == 0 || from <= error_through ? rates_error : 0;
@@ -143,16 +151,22 @@ int CopyRates(string, int, datetime from, datetime through, Array<MqlRates>& out
     return int(out.size());
 }
 int CopyRates(string, int, int position, int count, Array<MqlRates>& out) {
+    position_reads.emplace_back(position, count);
+    position_busies.push_back(last_busy);
     const int end = std::max(0, int(native_bars.size()) - position);
     const int start = std::max(0, end - count);
     if (start == end) {
         out.clear();
-        last_error = rates_error;
-        return 0;
+        if (position_empty_success) {
+            last_error = 0;
+            return 0;
+        }
+        last_error = ERR_HISTORY_NOT_FOUND;
+        return -1;
     }
     out.assign(native_bars.begin() + start, native_bars.begin() + end);
-    if (rates_error == -1) { last_error = 0; return -1; }
-    last_error = error_through == 0 || out.front().time <= error_through ? rates_error : 0;
+    if (position_error == -1) { last_error = 0; return -1; }
+    last_error = position_error;
     if (last_error == 0) frame_built = true;
     return int(out.size());
 }
