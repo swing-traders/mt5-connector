@@ -4,6 +4,7 @@ import pytest
 
 from functional.certify import MAGIC, CertificationError, certify
 from mt5connector.wire import calls, mirror
+from mt5connector.wire.push_wire import CommandSide
 
 
 class Session:
@@ -35,12 +36,12 @@ class Session:
             result = SimpleNamespace(name="TEST", volume_min=0.01, digits=2, filling_mode=3)
         elif call == calls.Call.SYMBOL_INFO_TICK:
             result = SimpleNamespace(bid=100.0, ask=100.1)
-        elif call == calls.Call.ORDER_SEND:
-            request = arguments["request"]
-            self.sent.append(request.copy())
-            if request["type"] == mirror.ORDER_TYPE_BUY:
+        elif call in (calls.Call.SUBMIT, calls.Call.CLOSE):
+            self.sent.append(dict(arguments))
+            if arguments["side"] == CommandSide.BUY:
                 self.position = SimpleNamespace(
                     ticket=42,
+                    identifier=42,
                     symbol="TEST",
                     magic=MAGIC,
                     volume=0.01,
@@ -56,7 +57,7 @@ class Session:
                 if self.close_answer_lost:
                     self.close_answer_lost = False
                     raise TimeoutError("close answer lost after execution")
-            result = SimpleNamespace(retcode=mirror.TRADE_RETCODE_PLACED)
+            result = (SimpleNamespace(result={"retcode": mirror.TRADE_RETCODE_PLACED}),)
         else:
             raise AssertionError(call)
         return SimpleNamespace(result=result)
@@ -67,10 +68,7 @@ async def test_the_smallest_buy_is_closed_and_the_account_is_flat():
     await certify(session, login=1, server="Example-Demo", symbol="TEST", report=print)
     assert session.position is None
     assert session.orders == []
-    assert [request["type"] for request in session.sent] == [
-        mirror.ORDER_TYPE_BUY,
-        mirror.ORDER_TYPE_SELL,
-    ]
+    assert [intent["side"] for intent in session.sent] == [CommandSide.BUY, CommandSide.SELL]
     assert [request["volume"] for request in session.sent] == [0.01, 0.01]
     assert session.sent[1]["position"] == 42
 
@@ -127,7 +125,7 @@ async def test_foreign_exposure_after_the_buy_refuses_without_retry():
 
     async def deferring(call, **arguments):
         answered = await original(call, **arguments)
-        if call == calls.Call.ORDER_SEND and arguments["request"]["type"] == mirror.ORDER_TYPE_SELL:
+        if call == calls.Call.CLOSE:
             session.position = SimpleNamespace(ticket=99, magic=0)
         return answered
 

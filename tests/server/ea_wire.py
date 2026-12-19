@@ -9,13 +9,31 @@ import websockets
 
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.binary import FrameKind, Reader, Writer
-from mt5connector.server.wire.push_wire import ChartRole, Role
+from mt5connector.server.wire.history_result import HistoryRows
+from mt5connector.server.wire.push_wire import ChartRole, CommandKind, CommandSide, Role
 
 _RATES = np.dtype(list(mirror.RATES.dtype))
 _TICKS = np.dtype(list(mirror.TICKS.dtype))
 
 
-def frame(kind: FrameKind, payload: bytes, *, correlation=0, count=0, flags=0, version=2) -> bytes:
+def tick_rows(*records):
+    return np.array(
+        [tuple(record[name] for name in mirror.TICKS.names) for record in records], dtype=_TICKS
+    )
+
+
+def assert_frame_equal(actual, expected):
+    assert type(actual) is type(expected)
+    if isinstance(expected, binary.Ticks):
+        assert actual.symbol == expected.symbol
+        np.testing.assert_array_equal(actual.ticks, expected.ticks)
+    else:
+        assert actual == expected
+
+
+def frame(
+    kind: FrameKind, payload: bytes, *, correlation=0, count=0, flags=0, version=binary.VERSION
+) -> bytes:
     return binary.HEADER.pack(version, kind, flags, correlation, count, len(payload)) + payload
 
 
@@ -54,6 +72,11 @@ def encode_ea(sent) -> bytes:
         writer.i64(sent.gmt)
         writer.boolean(sent.connected)
         return frame(FrameKind.SERVER_TIME, writer.payload())
+    elif isinstance(sent, binary.ChartStatus):
+        writer.u32(sent.count)
+        writer.u32(sent.capacity)
+        writer.u32(sent.refused_at)
+        return frame(FrameKind.CHART_STATUS, writer.payload())
     elif isinstance(sent, binary.Commissions):
         writer.string(sent.symbol)
         binary.write_schedule(writer, sent.schedule)
@@ -87,6 +110,10 @@ def decode_to_ea(data: bytes):
         decoded = binary.Request(correlation, reader.u16("call"), count, reader.rest())
     elif kind is FrameKind.ERROR:
         decoded = binary.Refusal(reader.string("message"))
+    elif kind is FrameKind.RECEIPT:
+        decoded = binary.Receipt(correlation, reader.u32("part"))
+    elif kind is FrameKind.CANCEL:
+        decoded = binary.Cancel(correlation)
     else:
         raise AssertionError(f"the hub sent an EA a {kind.name} frame")
     reader.done()
@@ -102,6 +129,10 @@ def ea_result(call: calls.Call, value):
     """The count and bytes of an EA's answer part: rows as the EA packs them, and a ranges answer,
     `value` its MaxBars and its (timeframe, floor) pairs, as the MaxBars then each pair."""
     row = calls.CALLS[call]
+    boundary = 2_000_000_000_000_000_000
+    history = value if isinstance(value, HistoryRows) else HistoryRows(value, boundary)
+    if row.shape in (calls.Shape.RATES, calls.Shape.TICKS):
+        value = history.rows
     if row.shape is calls.Shape.RATES:
         rows = np.array([tuple(r[name] for name in mirror.RATES.names) for r in value], _RATES)
         count, body = len(rows), rows.tobytes()
@@ -119,6 +150,15 @@ def ea_result(call: calls.Call, value):
         count, body = len(floors), writer.payload()
     else:
         count, body = calls.write_result(row, value)
+    if row.shape in (calls.Shape.RATES, calls.Shape.TICKS):
+        writer = Writer()
+        writer.i64(2_000_000_000)
+        writer.i64(history.served_through)
+        writer.u32(len(history.generated_minutes))
+        for minute in history.generated_minutes:
+            writer.i64(minute)
+        writer.raw(body)
+        body = writer.payload()
     return count, body
 
 
@@ -134,6 +174,29 @@ class FakeEa:
     ws: object
     chart_role: ChartRole
     symbol: str
+    # Frames `received` passes over, once `ignore` has started draining the connection.
+    ignored: frozenset = frozenset()
+    _kept: asyncio.Queue | None = None
+    _pump: asyncio.Task | None = None
+
+    def ignore(self, frames: frozenset) -> None:
+        """Passes over `frames` from now on, reading every frame as it arrives so that frames
+        repeated while the test reads nothing never hold back the hub's sends."""
+        self.ignored = frames
+        self._kept = asyncio.Queue()
+
+        async def pump():
+            try:
+                async for raw in self.ws:
+                    frame = decode_to_ea(raw)
+                    if frame not in self.ignored:
+                        self._kept.put_nowait(frame)
+            except websockets.ConnectionClosed as closed:
+                self._kept.put_nowait(closed)
+            else:
+                self._kept.put_nowait(websockets.ConnectionClosedOK(None, None))
+
+        self._pump = asyncio.create_task(pump())
 
     @classmethod
     async def connect(cls, port: int, chart_role: ChartRole, symbol: str) -> "FakeEa":
@@ -145,7 +208,14 @@ class FakeEa:
         await self.ws.send(encode_ea(sent))
 
     async def received(self, timeout=1.0):
-        return decode_to_ea(await asyncio.wait_for(self.ws.recv(), timeout=timeout))
+        if self._kept is None:
+            return decode_to_ea(await asyncio.wait_for(self.ws.recv(), timeout=timeout))
+        else:
+            frame = await asyncio.wait_for(self._kept.get(), timeout=timeout)
+            if isinstance(frame, websockets.ConnectionClosed):
+                self._kept.put_nowait(frame)
+                raise frame
+            return frame
 
     async def request(self, timeout=1.0) -> binary.Request:
         """The next request the hub sends, skipping its wanted frames."""
@@ -172,3 +242,35 @@ def zeroed(layout: binary.Layout, **values) -> dict[str, object]:
         else:
             record[name] = 0
     return record | values
+
+
+def submit_intent(symbol="EURUSD", comment="c0ffee", **fields) -> dict[str, object]:
+    """A market buy's submit intent, as a consumer asks it, but `fields`."""
+    return {
+        "symbol": symbol,
+        "magic": 7,
+        "comment": comment,
+        "side": CommandSide.BUY,
+        "kind": CommandKind.MARKET,
+        "volume": 0.01,
+        "price": 0.0,
+        "trigger": 0.0,
+        "expiry": 0,
+        "deviation": 20,
+    } | fields
+
+
+def command_row(
+    request_id: int,
+    retcode=mirror.TRADE_RETCODE_PLACED,
+    *,
+    symbol="EURUSD",
+    error=0,
+    **request,
+) -> binary.CommandResult:
+    """One venue action the execution EA answers: the request it sent and MT5's result."""
+    return binary.CommandResult(
+        zeroed(binary.TRADE_REQUEST, symbol=symbol, **request),
+        zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id),
+        error,
+    )

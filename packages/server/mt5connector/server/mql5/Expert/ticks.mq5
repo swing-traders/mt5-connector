@@ -1,8 +1,6 @@
-// The EA inside the terminal, in the role its chart's template sets: the spawner serves the
-// account, relays the trade server's time and opens and closes the charts the hub asks for; a
-// publisher serves its symbol's ticks, closed bars, transactions, reads and trade commands; a
-// history EA serves its symbol's history, read in its own thread once it has measured the symbol.
-// Every frame it sends and reads is the hub protocol's binary one.
+// The chart's template assigns this EA its role: chart control, account-wide reads, a symbol's live
+// streams, its history, or every symbol's orders and order events. Every frame it sends and
+// reads is binary.
 #property script_show_inputs
 
 #include <MQL5Book/ws/wsclient.mqh>
@@ -13,9 +11,11 @@ input string Server = "ws://127.0.0.1:9000/";
 input int ReconnectIntervalSec = 3;
 input int RelaySeconds = 5;
 input int PollMilliseconds = 16;
-// The templates the spawner applies to a chart it opens for a publisher and for a history EA.
+// The templates the spawner applies to the charts it opens.
 input string ChartTemplate = "ticks.tpl";
 input string HistoryTemplate = "ticks_history.tpl";
+input string AccountTemplate = "ticks_account.tpl";
+input string ExecutionTemplate = "ticks_execution.tpl";
 // The whole time from a dead connection's last pong to the hub dropping it, while the hub's writes
 // to it drain: the hub's ping interval, ping timeout and close timeout together.
 input int HubPingTimeoutSec = 50;
@@ -25,9 +25,64 @@ input int HubPingTimeoutSec = 50;
 // How long a chart the spawner closed may stay listed before the frames of its symbol are served
 // again.
 #define CHART_CLOSE_GONE_SECONDS 10
-// The REQUEST transactions a publisher keeps for the outcomes call, the latest first.
+// The REQUEST transactions the execution EA keeps of each symbol for the outcomes call, the latest
+// first.
 #define OUTCOME_RING 1000
 #define DAY_SECONDS 86400
+#define SLOW_TICK_MS 100
+// Spacing for loading retries, whose MT5 wait is documented at the pages below.
+#define HISTORY_CALL_SPACING_MS 1000
+// Scheduling margin on https://www.mql5.com/en/docs/series/timeseries_access.
+#define BUSY_MARGIN_S 15
+// EA startup may wait five seconds: https://www.mql5.com/en/docs/runtime/running.
+#define CHART_EA_STARTUP_S (5 + BUSY_MARGIN_S)
+// One-second poll plus scheduling margin: https://www.mql5.com/en/docs/common/sleep.
+#define BUSY_PAUSE_S (1 + BUSY_MARGIN_S)
+// Service bound beyond the documented wait: https://www.mql5.com/en/docs/series/copyticks.
+#define BUSY_COPY_TICKS_S 180
+// Service bound beyond the documented wait of a timeseries read (CopyRates, iTime, iBarShift):
+// https://www.mql5.com/en/docs/series/timeseries_access.
+#define BUSY_COPY_RATES_S 180
+// ChartOpen, ChartSymbol, ChartClose and SymbolSelect: service bound for terminal chart calls.
+#define BUSY_TERMINAL_CALL_S 30
+// Service bound; no wait is specified: https://www.mql5.com/en/docs/trading/historyselect.
+#define BUSY_HISTORY_SELECT_S 180
+// Row construction between calls, which no MT5 page bounds: a work-clock bound renewed while the
+// rows are built, covering two renewals and the margin.
+#define BUSY_BUILD_RENEWAL_S 10
+#define BUSY_BUILD_S (2 * BUSY_BUILD_RENEWAL_S + BUSY_MARGIN_S)
+
+enum ENUM_PASS_STEP
+{
+    PASS_DRAIN, PASS_OPEN, PASS_SYMBOL_SELECT, PASS_CHART_OPEN, PASS_TEMPLATE_APPLY,
+    PASS_CLOSE, PASS_CURSOR, PASS_RELAY,
+    PASS_TICKS, PASS_BARS, PASS_QUEUE, PASS_HISTORY, PASS_RECONNECT
+};
+enum ENUM_CHART_OPEN_CALL
+{
+    OPEN_CALL_NONE, OPEN_CALL_SYMBOL_EXIST, OPEN_CALL_SYMBOL_SELECT,
+    OPEN_CALL_CHART_OPEN, OPEN_CALL_TEMPLATE, OPEN_CALL_LIMIT
+};
+ENUM_PASS_STEP g_longestStep = PASS_DRAIN;
+ulong g_longestStepMs = 0;
+
+void ObserveStep(const ENUM_PASS_STEP step, const ulong started)
+{
+    const ulong elapsed = GetTickCount64() - started;
+    if (elapsed > g_longestStepMs)
+    {
+        g_longestStepMs = elapsed;
+        g_longestStep = step;
+    }
+}
+
+void FinishPass(const ulong started)
+{
+    const ulong elapsed = GetTickCount64() - started;
+    if (elapsed >= SLOW_TICK_MS)
+        PrintFormat("ticks: slow tick: %I64u ms (%s, %I64u ms), role=%s", elapsed,
+                    EnumToString(g_longestStep), g_longestStepMs, ChartRoleName(Role));
+}
 
 // The two session schedules a symbol states per weekday.
 enum ENUM_SESSION_KIND
@@ -43,12 +98,24 @@ enum ENUM_TICK_CURSOR_STATE
     CURSOR_READY
 };
 
-// A REQUEST transaction a publisher published: its request id, and its three structs as the
+// A REQUEST transaction the execution EA published: its request id, and its three structs as the
 // trade_transaction frame and an outcome carry them.
 struct Outcome
 {
     uint requestId;
     uchar record[];
+};
+
+// A symbol's outcome ring: `next` is the slot the next transaction takes.
+class OutcomeRing
+{
+public:
+    string symbol;
+    Outcome outcomes[OUTCOME_RING];
+    int held;
+    int next;
+
+    OutcomeRing(const string named) : symbol(named), held(0), next(0) {}
 };
 
 WebSocketClient<Hybi> *wss = NULL;
@@ -75,28 +142,33 @@ ENUM_TICK_CURSOR_STATE g_tickCursorState = CURSOR_COUNT_PENDING;
 ENUM_TIMEFRAMES g_barTimeframes[];
 datetime g_barOpens[];
 
-// The charts the spawner opened, each with the role and symbol it was opened for.
+// The charts the spawner opened, each with its role, symbol and last template apply's cursor
+// round; a cursor-identified chart starts at zero.
 long g_openedCharts[];
 ENUM_CHART_ROLE g_openedRoles[];
 string g_openedSymbols[];
+ulong g_openedTemplateRounds[];
+ulong g_openedTemplateAt[];
+// The chart count at the terminal's last 4105 refusal, 0 once cleared; reported, it gates no open.
+uint g_limitRefusedAt = 0;
 
-// The open_chart and close_chart frames the spawner has not served, in arrival order. It serves one
-// per timer pass: the terminal tears a chart down, and loads a template's EA, after the call
-// returns.
+// Chart teardown and template loading finish after the call returns.
 ENUM_HUB_FRAME g_chartFrameKinds[];
 ENUM_CHART_ROLE g_chartFrameRoles[];
 string g_chartFrameSymbols[];
+// Zero is fresh, positive counts chart rounds to wait, and -1 permits a held open's retry.
+int g_chartFrameRounds[];
 
-// The charts the spawner closed that the terminal may still list, each with its symbol and when it
-// was closed, by GetTickCount64. A synchronous chart call on a chart being torn down blocks the
-// EA's thread, so no chart of the list is searched for its comment, and no frame of its symbol is
-// served while it is listed.
+// The charts the spawner closed that the terminal may still list, each with its role (-1 for an
+// unallocated chart), symbol and close time by GetTickCount64. A closing chart stays out of the
+// cursor until it is unlisted; only the symbol's open gate expires.
 long g_closingCharts[];
+int g_closingRoles[];
 string g_closingSymbols[];
 ulong g_closingSince[];
+bool g_closingGateReleased[];
 
-// The charts the last periodic sweep found that the connector has not allocated; one found again
-// is closed.
+// Charts unallocated on the preceding cleanup round; a second sighting permits their close.
 long g_unallocatedSeen[];
 // The charts the sweep closed that the terminal still lists; a chart is closed by the sweep once.
 long g_sweptCharts[];
@@ -104,23 +176,56 @@ long g_sweptCharts[];
 // or whose deselect the terminal refused; a symbol is reported once per spell.
 string g_heldReported[];
 string g_refusedReported[];
+string g_heldThisRound[];
+string g_refusedThisRound[];
+string g_goneSymbols[];
+long g_templateFailedCharts[];
+string g_templateFailedSymbols[];
+bool g_chartCloseUsed = false;
+bool g_deselectUsed = false;
+enum ENUM_CLEANUP_PHASE
+{
+    CLEANUP_CHARTS,
+    CLEANUP_SYMBOLS
+};
+ENUM_CLEANUP_PHASE g_cleanupPhase = CLEANUP_CHARTS;
+bool g_cleanupStarted = false;
+ulong g_cleanupRound = 0;
+bool g_cleanupReportRound = false;
+int g_cleanupListed = 0;
+long g_cleanupChart = -1;
+int g_cleanupSymbol = -1;
+long g_listedThisRound[];
+long g_unallocatedThisRound[];
+// Last observed chart symbols, updated by opens and completed teardowns between cursor rounds.
+long g_knownCharts[];
+string g_knownSymbols[];
+struct ChartMarker { long chart; ENUM_CHART_ROLE role; string symbol; string name; };
+ChartMarker g_chartMarkers[];
+string g_chartMarker;
+long g_strayCharts[];
+long g_unreadCharts[];
+int g_identifyFailures = 0;
 
-// The publisher's outcome log, a ring: g_outcomeNext is the slot the next transaction takes.
-Outcome g_outcomes[OUTCOME_RING];
-int g_outcomesHeld = 0;
-int g_outcomeNext = 0;
+// The execution EA's outcome rings, one per symbol a REQUEST transaction named.
+OutcomeRing *g_outcomeRings[];
 
 // ── Frames to the hub ────────────────────────────────────────────────────────────────────────────
+
+// When the last build busy went out, on the EA's tick clock; 0 once any other frame has, since that
+// frame ended the build busy's hold at the hub.
+ulong g_buildBusyAt = 0;
 
 // Sends a frame while connected; a frame holding a string too long for its length prefix is not
 // sent.
 void Send(BinaryWriter &frame)
 {
+    g_buildBusyAt = 0;
     if (frame.failed)
     {
         Print("ticks: a frame holding a string too long for the protocol is not sent");
     }
-    else if (wss.isConnected())
+    else if (wss != NULL && wss.isConnected())
     {
         // The library waits on every send to a lost connection; the first lost send tells
         // isConnected.
@@ -132,6 +237,9 @@ void Send(BinaryWriter &frame)
 
 void SendHello()
 {
+    // Request ids belong to the hub connection that issued them.
+    DropAllHistory();
+    DropAllQueued();
     BinaryWriter frame;
     frame.Begin(HUB_FRAME_HELLO, 0, 0);
     frame.String(HUB_ROLE_EA);
@@ -152,6 +260,31 @@ void SendServerTime()
     frame.I64((long)TimeCurrent());
     frame.I64((long)TimeGMT());
     frame.U8((uchar)TerminalInfoInteger(TERMINAL_CONNECTED));
+    frame.Seal(0);
+    Send(frame);
+}
+
+uint ChartCount()
+{
+    uint count = 0;
+    for (long chart = ChartFirst(); chart != -1; chart = ChartNext(chart))
+        count++;
+    for (int i = 0; i < ArraySize(g_closingCharts); i++)
+        if (!Listed(g_closingCharts[i]))
+            count++;
+    return count;
+}
+
+void SendChartStatus()
+{
+    const uint count = ChartCount();
+    if (count < g_limitRefusedAt)
+        g_limitRefusedAt = 0;
+    BinaryWriter frame;
+    frame.Begin(HUB_FRAME_CHART_STATUS, 0, 0);
+    frame.U32(count);
+    frame.U32(CHARTS_MAX);
+    frame.U32(g_limitRefusedAt);
     frame.Seal(0);
     Send(frame);
 }
@@ -274,19 +407,16 @@ void SendSessions()
     Send(frame);
 }
 
-// The relay cadence, by role
 void Relay()
 {
     g_lastRelay = GetTickCount64();
-    switch (Role)
+    SendServerTime();
+    if (Role == ROLE_SPAWNER)
+        SendChartStatus();
+    if (Role == ROLE_PUBLISHER)
     {
-    case ROLE_SPAWNER:
-        SendServerTime();
-        break;
-    case ROLE_PUBLISHER:
         SendCommissions();
         SendSessions();
-        break;
     }
 }
 
@@ -337,11 +467,12 @@ void SendChartKept(const ENUM_CHART_ROLE role, const string symbol, const int po
     Send(frame);
 }
 
-// Tells the hub this EA is about to wait on a request for at most `boundSeconds`
-void SendBusy(const ulong requestId, const uint boundSeconds)
+// Tells the hub this EA is about to block for at most `boundSeconds`, which holds every request
+// waiting on it, read or not, until the EA's next frame.
+void SendBusy(const uint boundSeconds)
 {
     BinaryWriter frame;
-    frame.Begin(HUB_FRAME_BUSY, 0, requestId);
+    frame.Begin(HUB_FRAME_BUSY, 0, HUB_EA_BUSY_ID);
     frame.U32(boundSeconds);
     frame.Seal(0);
     Send(frame);
@@ -355,6 +486,7 @@ class RequestArguments
 private:
     bool m_has[HUB_ARGUMENTS_MAX];
     long m_integers[HUB_ARGUMENTS_MAX];
+    double m_doubles[HUB_ARGUMENTS_MAX];
     string m_strings[HUB_ARGUMENTS_MAX];
 
     // A u32 count, then each request id as a u32; a count past the bytes left does not fit.
@@ -371,6 +503,20 @@ private:
         return fits;
     }
 
+    // A u32 count, then each order ticket as a u64; a count past the bytes left does not fit.
+    bool ReadTickets(BinaryReader &reader)
+    {
+        const uint count = reader.U32();
+        const bool fits = !reader.failed && count <= (uint)reader.Remaining() / 8;
+        if (fits)
+        {
+            ArrayResize(tickets, (int)count);
+            for (uint i = 0; i < count; i++)
+                tickets[i] = reader.U64();
+        }
+        return fits;
+    }
+
     bool ReadValue(const ENUM_HUB_ARGUMENT type, const int index, BinaryReader &reader)
     {
         bool fits = true;
@@ -378,16 +524,20 @@ private:
         {
         case HUB_ARGUMENT_INTEGER:
         case HUB_ARGUMENT_EPOCH:
+        case HUB_ARGUMENT_EPOCH_NS:
             m_integers[index] = reader.I64();
             break;
         case HUB_ARGUMENT_STRING:
             m_strings[index] = reader.String();
             break;
-        case HUB_ARGUMENT_TRADE_REQUEST:
-            ReadTradeRequest(reader, request);
+        case HUB_ARGUMENT_DOUBLE:
+            m_doubles[index] = reader.F64();
             break;
         case HUB_ARGUMENT_REQUEST_IDS:
             fits = ReadIds(reader);
+            break;
+        case HUB_ARGUMENT_TICKETS:
+            fits = ReadTickets(reader);
             break;
         default:
             // A type the EA reads no argument of.
@@ -398,8 +548,8 @@ private:
     }
 
 public:
-    MqlTradeRequest request;
     uint ids[];
+    ulong tickets[];
 
     RequestArguments()
     {
@@ -407,9 +557,9 @@ public:
         {
             m_has[i] = false;
             m_integers[i] = 0;
+            m_doubles[i] = 0.0;
             m_strings[i] = "";
         }
-        ZeroMemory(request);
     }
 
     // Reads `count` arguments of the call, each its index, ascending, and its value; false for
@@ -438,6 +588,7 @@ public:
 
     bool Has(const int index) const { return m_has[index]; }
     long Integer(const int index) const { return m_integers[index]; }
+    double Double(const int index) const { return m_doubles[index]; }
     string String(const int index) const { return m_strings[index]; }
 };
 
@@ -523,39 +674,10 @@ void SendError(const ulong requestId, const ENUM_HUB_ERROR kind, const string me
     Send(frame);
 }
 
-// Answers a request once: its records in parts of at most HUB_PART_BYTES result bytes, numbered
-// from 0 and the last flagged, each carrying the MQL5 error the call left; or the error it met.
-void SendAnswer(const ulong requestId, Answer &answer, const int lastError)
+// Answers the hub's cancel of a read, which ends the read at the hub.
+void SendCancelled(const ulong requestId)
 {
-    if (answer.rows.failed)
-        answer.Fail("a record holds a string too long for the protocol", 0);
-    if (answer.failed)
-    {
-        SendError(requestId, HUB_ERROR_EA_ERROR, answer.message, answer.error);
-    }
-    else
-    {
-        const int records = ArraySize(answer.ends);
-        uint part = 0;
-        // The first record of the part being gathered, and its first byte.
-        int first = 0;
-        int start = 0;
-        for (int i = 0; i < records; i++)
-        {
-            if (i > first && answer.ends[i] - start > HUB_PART_BYTES)
-            {
-                SendPart(requestId, part, false, lastError, answer.rows, start,
-                         answer.ends[i - 1], i - first);
-                part++;
-                start = answer.ends[i - 1];
-                first = i;
-            }
-        }
-        int end = 0;
-        if (records > 0)
-            end = answer.ends[records - 1];
-        SendPart(requestId, part, true, lastError, answer.rows, start, end, records - first);
-    }
+    SendError(requestId, HUB_ERROR_CANCELLED, "the read is cancelled", 0);
 }
 
 // ── The spawner's calls: the account ─────────────────────────────────────────────────────────────
@@ -656,11 +778,15 @@ void AnswerHistoryOrders(RequestArguments &arguments, Answer &answer)
     {
         // A ticket the history does not hold answers no record, its error the answer's.
         const ulong ticket = (ulong)arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_TICKET);
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        ResetLastError();
         if (HistoryOrderSelect(ticket))
             AnswerHistoryOrder(answer, ticket);
     }
     else if (arguments.Has(HUB_ARG_HISTORY_ORDERS_GET_POSITION))
     {
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        ResetLastError();
         if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_POSITION)))
             AnswerSelectedOrders(answer);
         else
@@ -668,6 +794,8 @@ void AnswerHistoryOrders(RequestArguments &arguments, Answer &answer)
     }
     else
     {
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        ResetLastError();
         if (HistorySelect((datetime)arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_DATE_FROM),
                           (datetime)arguments.Integer(HUB_ARG_HISTORY_ORDERS_GET_DATE_TO)))
             AnswerSelectedOrders(answer);
@@ -708,11 +836,15 @@ void AnswerHistoryDeals(RequestArguments &arguments, Answer &answer)
     {
         // A ticket the history does not hold answers no record, its error the answer's.
         const ulong ticket = (ulong)arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_TICKET);
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        ResetLastError();
         if (HistoryDealSelect(ticket))
             AnswerDeal(answer, ticket);
     }
     else if (arguments.Has(HUB_ARG_HISTORY_DEALS_GET_POSITION))
     {
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        ResetLastError();
         if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_POSITION)))
             AnswerSelectedDeals(answer);
         else
@@ -720,6 +852,8 @@ void AnswerHistoryDeals(RequestArguments &arguments, Answer &answer)
     }
     else
     {
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        ResetLastError();
         if (HistorySelect((datetime)arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_DATE_FROM),
                           (datetime)arguments.Integer(HUB_ARG_HISTORY_DEALS_GET_DATE_TO)))
             AnswerSelectedDeals(answer);
@@ -793,6 +927,149 @@ void ServeAccount(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer 
     }
 }
 
+// A request answered from the timer, prepared after the drain — an account read, or an outcomes
+// read on the execution EA — or one served at once whose answer runs past its first part; each part
+// after the first goes out once the hub has credited the one before it.
+class QueuedRequest
+{
+public:
+    ulong id;
+    ENUM_HUB_CALL call;
+    RequestArguments arguments;
+    Answer answer;
+    bool prepared;
+    int lastError;
+    uint part;
+    // The first record of the next part, and its first byte.
+    int first;
+    int start;
+    // Whether the part sent last awaits the hub's credit.
+    bool awaiting;
+
+    QueuedRequest(const ulong requestId, const ENUM_HUB_CALL requested)
+        : id(requestId), call(requested), prepared(false), lastError(0), part(0),
+          first(0), start(0), awaiting(false) {}
+};
+QueuedRequest *g_queued[];
+// Where the next pass starts looking for a queued request whose credit stands.
+int g_queuedTurn = 0;
+
+// Takes the answer a handler built, with the MQL5 error it left, as ready to send.
+void Prepared(QueuedRequest *r, const int lastError)
+{
+    r.lastError = lastError;
+    r.prepared = true;
+    if (r.answer.rows.failed)
+        r.answer.Fail("a record holds a string too long for the protocol", 0);
+}
+
+// Sends the request's next answer part: its records in parts of at most HUB_PART_BYTES result
+// bytes, numbered from 0 and the last flagged, each carrying the MQL5 error the call left; or the
+// error it met. True once the last is sent.
+bool SendAnswer(QueuedRequest *r)
+{
+    bool last = r.answer.failed;
+    if (r.answer.failed)
+    {
+        SendError(r.id, HUB_ERROR_EA_ERROR, r.answer.message, r.answer.error);
+    }
+    else
+    {
+        const int records = ArraySize(r.answer.ends);
+        int next = r.first;
+        while (next < records && (next == r.first
+               || r.answer.ends[next] - r.start <= HUB_PART_BYTES))
+            next++;
+        const int end = next == 0 ? 0 : r.answer.ends[next - 1];
+        last = next == records;
+        SendPart(r.id, r.part, last, r.lastError, r.answer.rows, r.start, end, next - r.first);
+        r.part++;
+        r.start = end;
+        r.first = next;
+    }
+    return last;
+}
+
+int QueuedIndex(const ulong requestId)
+{
+    for (int i = 0; i < ArraySize(g_queued); i++)
+        if (g_queued[i].id == requestId)
+            return i;
+    return -1;
+}
+
+void DropQueued(const int index)
+{
+    QueuedRequest *r = g_queued[index];
+    ArrayRemove(g_queued, index, 1);
+    delete r;
+}
+
+void DropAllQueued()
+{
+    for (int i = 0; i < ArraySize(g_queued); i++)
+        delete g_queued[i];
+    ArrayFree(g_queued);
+}
+
+void StartQueued(const ulong requestId, const ENUM_HUB_CALL call, const uint count,
+                 BinaryReader &reader)
+{
+    QueuedRequest *r = new QueuedRequest(requestId, call);
+    if (!r.arguments.Read(call, count, reader))
+    {
+        SendError(requestId, HUB_ERROR_EA_ERROR, "arguments out of the call's layout",
+                  ERR_INVALID_PARAMETER);
+        delete r;
+    }
+    else
+    {
+        const int n = ArraySize(g_queued);
+        ArrayResize(g_queued, n + 1);
+        g_queued[n] = r;
+    }
+}
+
+// Sends one part of the next prepared request in turn whose credit stands, then prepares the oldest
+// request not yet prepared, beside any answer awaiting its credit.
+void ServeQueue()
+{
+    const int queued = ArraySize(g_queued);
+    for (int k = 0; k < queued; k++)
+    {
+        const int i = (g_queuedTurn + k) % queued;
+        QueuedRequest *r = g_queued[i];
+        if (r.prepared && !r.awaiting)
+        {
+            if (SendAnswer(r))
+            {
+                DropQueued(i);
+                g_queuedTurn = i;
+            }
+            else
+            {
+                r.awaiting = true;
+                g_queuedTurn = i + 1;
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < ArraySize(g_queued); i++)
+    {
+        QueuedRequest *r = g_queued[i];
+        if (!r.prepared)
+        {
+            ResetLastError();
+            if (Role == ROLE_EXECUTION)
+                AnswerOutcomes(r.arguments, r.answer);
+            else
+                ServeAccount(r.call, r.arguments, r.answer);
+            Prepared(r, GetLastError());
+            break;
+        }
+    }
+}
+
 // ── The publisher's calls: its symbol ────────────────────────────────────────────────────────────
 
 void AnswerSymbolInfo(RequestArguments &arguments, Answer &answer)
@@ -822,47 +1099,6 @@ void AnswerSymbolInfoTick(RequestArguments &arguments, Answer &answer)
     }
 }
 
-// Sends the request as it came; the answer means sent, and the REQUEST transaction carrying its
-// request_id is the venue's verdict. A request the terminal refuses itself is answered with the
-// result that says why.
-void AnswerOrderSend(RequestArguments &arguments, Answer &answer)
-{
-    MqlTradeResult result;
-    ZeroMemory(result);
-    if (!OrderSendAsync(arguments.request, result))
-        PrintFormat("ticks: '%s' the terminal refused a trade request: error %d", _Symbol,
-                    GetLastError());
-    WriteTradeResult(answer.rows, result);
-    answer.Record();
-}
-
-// The outcome log's slot holding the request id's transaction, or -1.
-int OutcomeSlot(const uint requestId)
-{
-    for (int age = 0; age < g_outcomesHeld; age++)
-    {
-        const int slot = (g_outcomeNext - 1 - age + OUTCOME_RING) % OUTCOME_RING;
-        if (g_outcomes[slot].requestId == requestId)
-            return slot;
-    }
-    return -1;
-}
-
-// Each request id's transaction the outcome log holds, in the order asked; an id it no longer holds
-// answers nothing.
-void AnswerOutcomes(RequestArguments &arguments, Answer &answer)
-{
-    for (int i = 0; i < ArraySize(arguments.ids); i++)
-    {
-        const int slot = OutcomeSlot(arguments.ids[i]);
-        if (slot >= 0)
-        {
-            answer.rows.Bytes(g_outcomes[slot].record, 0, ArraySize(g_outcomes[slot].record));
-            answer.Record();
-        }
-    }
-}
-
 void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &answer)
 {
     switch (call)
@@ -873,39 +1109,382 @@ void ServeSymbol(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &
     case HUB_CALL_SYMBOL_INFO_TICK:
         AnswerSymbolInfoTick(arguments, answer);
         break;
-    case HUB_CALL_ORDER_SEND:
-        AnswerOrderSend(arguments, answer);
-        break;
-    case HUB_CALL_OUTCOMES:
-        AnswerOutcomes(arguments, answer);
+    case HUB_CALL_POSITIONS_GET:
+    case HUB_CALL_ORDERS_GET:
+    case HUB_CALL_SYMBOL_MARGIN_RATE:
+        ServeAccount(call, arguments, answer);
         break;
     default:
         answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
         break;
     }
+}
+
+// ── The execution EA's calls: every symbol's order intents and outcomes ──────────────────────────
+
+// Answers one venue action's row: the request sent or built, MT5's result, and the error a send
+// the terminal refused left.
+void AnswerRow(Answer &answer, const MqlTradeRequest &request, const MqlTradeResult &result,
+               const int error)
+{
+    WriteTradeRequest(answer.rows, request);
+    WriteTradeResult(answer.rows, result);
+    answer.rows.I32(error);
+    answer.Record();
+}
+
+// Sends a request blind; the row it answers means sent, and the REQUEST transaction carrying its
+// request_id is the venue's verdict. A request the terminal refuses itself is answered with the
+// result and the error that say why.
+void SendRow(Answer &answer, MqlTradeRequest &request)
+{
+    MqlTradeResult result;
+    ZeroMemory(result);
+    ResetLastError();
+    const bool sent = OrderSendAsync(request, result);
+    int error = 0;
+    if (!sent)
+    {
+        error = GetLastError();
+        PrintFormat("ticks: '%s' the terminal refused a trade request: retcode %u, error %d",
+                    request.symbol, result.retcode, error);
+    }
+    AnswerRow(answer, request, result, error);
+}
+
+// Answers a request the EA does not send because a translation found nothing, with the venue's own
+// retcode and words for that condition.
+void StateRow(Answer &answer, const MqlTradeRequest &request,
+              const uint retcode, const string comment)
+{
+    MqlTradeResult result;
+    ZeroMemory(result);
+    result.retcode = retcode;
+    result.comment = comment;
+    AnswerRow(answer, request, result, 0);
+}
+
+// The ticket the terminal holds a position under, from the identifier that outlives it: a service
+// operation can re-open a position under a new ticket. 0 when the terminal holds no such position.
+ulong PositionTicket(const ulong identifier)
+{
+    ulong ticket = 0;
+    if (PositionSelectByTicket(identifier)
+        && (ulong)PositionGetInteger(POSITION_IDENTIFIER) == identifier)
+        ticket = identifier;
+    for (int i = 0; i < PositionsTotal() && ticket == 0; i++)
+    {
+        // Selects the position for the identifier's read.
+        const ulong held = PositionGetTicket(i);
+        if (held > 0 && (ulong)PositionGetInteger(POSITION_IDENTIFIER) == identifier)
+            ticket = held;
+    }
+    return ticket;
+}
+
+// The price a market deal of the side trades at: the ask for a buy, the bid for a sell. False while
+// the symbol has no quote: an unselected or closed symbol quotes zeros.
+bool MarketPrice(const string symbol, const ENUM_COMMAND_SIDE side, double &price)
+{
+    MqlTick tick;
+    const bool quoted = SymbolInfoTick(symbol, tick) && tick.time != 0;
+    if (quoted && side == COMMAND_SIDE_BUY)
+        price = tick.ask;
+    else if (quoted)
+        price = tick.bid;
+    return quoted;
+}
+
+// A deal's filling: IOC where the symbol allows it, else FOK, else RETURN. A read that fails leaves
+// the enum's zero, for MT5 to rule on.
+ENUM_ORDER_TYPE_FILLING DealFilling(const string symbol)
+{
+    ENUM_ORDER_TYPE_FILLING filling = (ENUM_ORDER_TYPE_FILLING)0;
+    long allowed = 0;
+    if (SymbolInfoInteger(symbol, SYMBOL_FILLING_MODE, allowed))
+    {
+        if ((allowed & SYMBOL_FILLING_IOC) != 0)
+            filling = ORDER_FILLING_IOC;
+        else if ((allowed & SYMBOL_FILLING_FOK) != 0)
+            filling = ORDER_FILLING_FOK;
+        else
+            filling = ORDER_FILLING_RETURN;
+    }
+    return filling;
+}
+
+// Sends a market deal of the side at its price with the symbol's filling, or states that the symbol
+// has no quote. Instant and request execution need the price; market execution ignores it.
+void SendDeal(Answer &answer, MqlTradeRequest &request, const ENUM_COMMAND_SIDE side)
+{
+    request.action = TRADE_ACTION_DEAL;
+    if (side == COMMAND_SIDE_BUY)
+        request.type = ORDER_TYPE_BUY;
+    else
+        request.type = ORDER_TYPE_SELL;
+    double price = 0.0;
+    if (MarketPrice(request.symbol, side, price))
+    {
+        request.price = price;
+        request.type_filling = DealFilling(request.symbol);
+        SendRow(answer, request);
+    }
+    else
+    {
+        StateRow(answer, request, TRADE_RETCODE_PRICE_OFF,
+                 "There are no quotes to process the request");
+    }
+}
+
+// A pending order's prices as its kind places them: a limit at its price, a stop at its trigger,
+// and a stop-limit at its trigger with its price as the limit.
+void LayOutPrices(MqlTradeRequest &request, const ENUM_COMMAND_KIND kind, const double price,
+                  const double trigger)
+{
+    if (kind == COMMAND_KIND_STOP)
+    {
+        request.price = trigger;
+    }
+    else if (kind == COMMAND_KIND_STOP_LIMIT)
+    {
+        request.price = trigger;
+        request.stoplimit = price;
+    }
+    else
+    {
+        request.price = price;
+    }
+}
+
+// A pending order's lifetime: good till cancelled at 0, else until the broker second.
+void LayOutExpiry(MqlTradeRequest &request, const long expiry)
+{
+    if (expiry == 0)
+    {
+        request.type_time = ORDER_TIME_GTC;
+    }
+    else
+    {
+        request.type_time = ORDER_TIME_SPECIFIED;
+        request.expiration = (datetime)expiry;
+    }
+}
+
+ENUM_ORDER_TYPE PendingType(const ENUM_COMMAND_KIND kind, const ENUM_COMMAND_SIDE side)
+{
+    ENUM_ORDER_TYPE type = ORDER_TYPE_BUY_LIMIT;
+    if (kind == COMMAND_KIND_LIMIT && side == COMMAND_SIDE_SELL)
+        type = ORDER_TYPE_SELL_LIMIT;
+    else if (kind == COMMAND_KIND_STOP && side == COMMAND_SIDE_BUY)
+        type = ORDER_TYPE_BUY_STOP;
+    else if (kind == COMMAND_KIND_STOP)
+        type = ORDER_TYPE_SELL_STOP;
+    else if (kind == COMMAND_KIND_STOP_LIMIT && side == COMMAND_SIDE_BUY)
+        type = ORDER_TYPE_BUY_STOP_LIMIT;
+    else if (kind == COMMAND_KIND_STOP_LIMIT)
+        type = ORDER_TYPE_SELL_STOP_LIMIT;
+    return type;
+}
+
+void ServeSubmit(RequestArguments &arguments, Answer &answer)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.symbol = arguments.String(HUB_ARG_SUBMIT_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_SUBMIT_MAGIC);
+    request.comment = arguments.String(HUB_ARG_SUBMIT_COMMENT);
+    request.volume = arguments.Double(HUB_ARG_SUBMIT_VOLUME);
+    const ENUM_COMMAND_SIDE side = (ENUM_COMMAND_SIDE)arguments.Integer(HUB_ARG_SUBMIT_SIDE);
+    const ENUM_COMMAND_KIND kind = (ENUM_COMMAND_KIND)arguments.Integer(HUB_ARG_SUBMIT_KIND);
+    if (kind == COMMAND_KIND_MARKET)
+    {
+        request.deviation = (ulong)arguments.Integer(HUB_ARG_SUBMIT_DEVIATION);
+        SendDeal(answer, request, side);
+    }
+    else
+    {
+        request.action = TRADE_ACTION_PENDING;
+        request.type = PendingType(kind, side);
+        // Every symbol fills a pending order RETURN.
+        request.type_filling = ORDER_FILLING_RETURN;
+        LayOutPrices(request, kind, arguments.Double(HUB_ARG_SUBMIT_PRICE),
+                     arguments.Double(HUB_ARG_SUBMIT_TRIGGER));
+        LayOutExpiry(request, arguments.Integer(HUB_ARG_SUBMIT_EXPIRY));
+        SendRow(answer, request);
+    }
+}
+
+// A close: a deal of the side against the position's ticket. A position the terminal no longer
+// holds is stated closed: a deal naming no position would open a new one.
+void ServeClose(RequestArguments &arguments, Answer &answer)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.action = TRADE_ACTION_DEAL;
+    request.symbol = arguments.String(HUB_ARG_CLOSE_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_CLOSE_MAGIC);
+    request.comment = arguments.String(HUB_ARG_CLOSE_COMMENT);
+    request.volume = arguments.Double(HUB_ARG_CLOSE_VOLUME);
+    request.deviation = (ulong)arguments.Integer(HUB_ARG_CLOSE_DEVIATION);
+    request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_CLOSE_POSITION));
+    const ENUM_COMMAND_SIDE side = (ENUM_COMMAND_SIDE)arguments.Integer(HUB_ARG_CLOSE_SIDE);
+    if (request.position == 0)
+        StateRow(answer, request, TRADE_RETCODE_POSITION_CLOSED,
+                 "Position with the specified POSITION_IDENTIFIER has already been closed");
+    else
+        SendDeal(answer, request, side);
+}
+
+// A bracket: both levels of the position's stop loss and take profit, 0 clearing one. The exit's
+// slot and generation name it to the client alone: the venue holds one level per slot.
+void ServeBracket(RequestArguments &arguments, Answer &answer)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.action = TRADE_ACTION_SLTP;
+    request.symbol = arguments.String(HUB_ARG_BRACKET_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_BRACKET_MAGIC);
+    request.sl = arguments.Double(HUB_ARG_BRACKET_SL);
+    request.tp = arguments.Double(HUB_ARG_BRACKET_TP);
+    request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_BRACKET_POSITION));
+    if (request.position == 0)
+        StateRow(answer, request, TRADE_RETCODE_POSITION_CLOSED,
+                 "Position with the specified POSITION_IDENTIFIER has already been closed");
+    else
+        SendRow(answer, request);
+}
+
+void ServeModify(RequestArguments &arguments, Answer &answer)
+{
+    MqlTradeRequest request;
+    ZeroMemory(request);
+    request.action = TRADE_ACTION_MODIFY;
+    request.symbol = arguments.String(HUB_ARG_MODIFY_SYMBOL);
+    request.magic = (ulong)arguments.Integer(HUB_ARG_MODIFY_MAGIC);
+    request.order = (ulong)arguments.Integer(HUB_ARG_MODIFY_TICKET);
+    LayOutPrices(request, (ENUM_COMMAND_KIND)arguments.Integer(HUB_ARG_MODIFY_KIND),
+                 arguments.Double(HUB_ARG_MODIFY_PRICE), arguments.Double(HUB_ARG_MODIFY_TRIGGER));
+    LayOutExpiry(request, arguments.Integer(HUB_ARG_MODIFY_EXPIRY));
+    SendRow(answer, request);
+}
+
+// A cancel: one remove per ticket, in the order named, each its own row.
+void ServeCancel(RequestArguments &arguments, Answer &answer)
+{
+    for (int i = 0; i < ArraySize(arguments.tickets); i++)
+    {
+        MqlTradeRequest request;
+        ZeroMemory(request);
+        request.action = TRADE_ACTION_REMOVE;
+        request.symbol = arguments.String(HUB_ARG_CANCEL_SYMBOL);
+        request.magic = (ulong)arguments.Integer(HUB_ARG_CANCEL_MAGIC);
+        request.order = arguments.tickets[i];
+        SendRow(answer, request);
+    }
+}
+
+// Translates an order intent into the venue's requests from the terminal's own memory and sends
+// each blind; no call here waits, so none announces a busy. The symbol and magic go into every
+// request, which keys its outcome.
+void ServeExecution(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &answer)
+{
+    switch (call)
+    {
+    case HUB_CALL_SUBMIT:
+        ServeSubmit(arguments, answer);
+        break;
+    case HUB_CALL_CLOSE:
+        ServeClose(arguments, answer);
+        break;
+    case HUB_CALL_BRACKET:
+        ServeBracket(arguments, answer);
+        break;
+    case HUB_CALL_MODIFY:
+        ServeModify(arguments, answer);
+        break;
+    case HUB_CALL_CANCEL:
+        ServeCancel(arguments, answer);
+        break;
+    default:
+        answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
+        break;
+    }
+}
+
+// The outcome ring of the symbol, or NULL while no REQUEST transaction has named it.
+OutcomeRing *RingOf(const string symbol)
+{
+    for (int i = 0; i < ArraySize(g_outcomeRings); i++)
+        if (g_outcomeRings[i].symbol == symbol)
+            return g_outcomeRings[i];
+    return NULL;
+}
+
+// The ring's slot holding the request id's transaction, or -1.
+int OutcomeSlot(const OutcomeRing *ring, const uint requestId)
+{
+    for (int age = 0; age < ring.held; age++)
+    {
+        const int slot = (ring.next - 1 - age + OUTCOME_RING) % OUTCOME_RING;
+        if (ring.outcomes[slot].requestId == requestId)
+            return slot;
+    }
+    return -1;
+}
+
+// Each request id's transaction the symbol's outcome ring holds, in the order asked; an id it no
+// longer holds answers nothing.
+void AnswerOutcomes(RequestArguments &arguments, Answer &answer)
+{
+    OutcomeRing *ring = RingOf(arguments.String(HUB_ARG_OUTCOMES_SYMBOL));
+    if (ring != NULL)
+    {
+        for (int i = 0; i < ArraySize(arguments.ids); i++)
+        {
+            const int slot = OutcomeSlot(ring, arguments.ids[i]);
+            if (slot >= 0)
+            {
+                answer.rows.Bytes(ring.outcomes[slot].record, 0,
+                                  ArraySize(ring.outcomes[slot].record));
+                answer.Record();
+            }
+        }
+    }
+}
+
+void DropAllOutcomes()
+{
+    for (int i = 0; i < ArraySize(g_outcomeRings); i++)
+        delete g_outcomeRings[i];
+    ArrayFree(g_outcomeRings);
 }
 
 // ── The history EA's calls that answer at once: its symbol's deals ───────────────────────────────
 
 // Every deal of a position on this chart's symbol.
-void AnswerPositionDeals(RequestArguments &arguments, Answer &answer)
+void AnswerPositionDeals(const ulong requestId, RequestArguments &arguments, Answer &answer)
 {
     const string symbol = arguments.String(HUB_ARG_HISTORY_DEALS_RECOVER_SYMBOL);
     if (symbol != _Symbol)
         answer.Fail(StringFormat("the deals of '%s' are not this chart's", symbol),
                     ERR_INVALID_PARAMETER);
-    else if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_DEALS_RECOVER_POSITION)))
-        AnswerSelectedDeals(answer);
     else
-        answer.Fail("HistorySelectByPosition failed", GetLastError());
+    {
+        SendBusy(BUSY_HISTORY_SELECT_S);
+        if (HistorySelectByPosition(arguments.Integer(HUB_ARG_HISTORY_DEALS_RECOVER_POSITION)))
+            AnswerSelectedDeals(answer);
+        else
+            answer.Fail("HistorySelectByPosition failed", GetLastError());
+    }
 }
 
-void ServeDeals(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &answer)
+void ServeDeals(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &arguments,
+                Answer &answer)
 {
     switch (call)
     {
     case HUB_CALL_HISTORY_DEALS_RECOVER:
-        AnswerPositionDeals(arguments, answer);
+        AnswerPositionDeals(requestId, arguments, answer);
         break;
     default:
         answer.Fail("the call is not served by this EA's role", ERR_FUNCTION_NOT_ALLOWED);
@@ -913,28 +1492,42 @@ void ServeDeals(const ENUM_HUB_CALL call, RequestArguments &arguments, Answer &a
     }
 }
 
-// Serves a call that answers at once, by its role.
+// Serves a call that answers at once, by its role: its first part now, and any after it queued for
+// their credits.
 void Serve(const ulong requestId, const ENUM_HUB_CALL call, RequestArguments &arguments)
 {
-    Answer answer;
+    QueuedRequest *r = new QueuedRequest(requestId, call);
     ResetLastError();
     switch (Role)
     {
-    case ROLE_SPAWNER:
-        ServeAccount(call, arguments, answer);
+    case ROLE_ACCOUNT:
+        ServeAccount(call, arguments, r.answer);
         break;
     case ROLE_PUBLISHER:
-        ServeSymbol(call, arguments, answer);
+        ServeSymbol(call, arguments, r.answer);
         break;
     case ROLE_HISTORY:
-        ServeDeals(call, arguments, answer);
+        ServeDeals(requestId, call, arguments, r.answer);
+        break;
+    case ROLE_EXECUTION:
+        ServeExecution(call, arguments, r.answer);
         break;
     }
-    SendAnswer(requestId, answer, GetLastError());
+    Prepared(r, GetLastError());
+    if (SendAnswer(r))
+    {
+        delete r;
+    }
+    else
+    {
+        r.awaiting = true;
+        const int n = ArraySize(g_queued);
+        ArrayResize(g_queued, n + 1);
+        g_queued[n] = r;
+    }
 }
 
-// Serve one request and answer it once: a history request once the symbol is measured and its reads
-// settle, any other call at once
+// Serve a history request after its reads settle, any other call at once.
 void OnRequest(const ulong requestId, const uint count, BinaryReader &reader)
 {
     const ENUM_HUB_CALL call = (ENUM_HUB_CALL)reader.U16();
@@ -945,6 +1538,8 @@ void OnRequest(const ulong requestId, const uint count, BinaryReader &reader)
     else if (!HubServes(Role, call))
         SendError(requestId, HUB_ERROR_EA_ERROR, "the call is not served by this EA's role",
                   ERR_FUNCTION_NOT_ALLOWED);
+    else if (Role == ROLE_ACCOUNT || call == HUB_CALL_OUTCOMES)
+        StartQueued(requestId, call, count, reader);
     else if (!arguments.Read(call, count, reader))
         SendError(requestId, HUB_ERROR_EA_ERROR, "arguments out of the call's layout",
                   ERR_INVALID_PARAMETER);
@@ -955,66 +1550,21 @@ void OnRequest(const ulong requestId, const uint count, BinaryReader &reader)
         Serve(requestId, call, arguments);
 }
 
-// ── History: the symbol measured, then each read settled, answers in parts ───────────────────────
+// ── History: completed closed windows, answered in parts ──────────────────────────────────────
 
-// 1970-01-02 on the broker's clock, before any plausible history: where the deep read and a frame's
-// build read look.
-#define BEFORE_HISTORY_SECONDS 86400
 #define MINUTE_SECONDS 60
 #define MINUTE_MS (MINUTE_SECONDS * 1000)
-// The rows one read of a walk covers: a day of M1 bars.
-#define WALK_ROWS 1440
-// How often a history request's busy is renewed, well within its bound.
-#define HISTORY_BUSY_RENEWAL_S (HUB_HISTORY_BUSY_S / 3)
-// The least time between two calls of one history read, so a call the terminal answers at once with
-// a loading error is not made again in a spin.
-#define HISTORY_CALL_SPACING_MS 1000
-// The turns the store's first date may stand still before it is read deep again, the deep reads
-// without a movement after which the store is taken as stalled, and the polls a frame a stalled
-// store leaves unbuilt gets before it is empty history.
-#define STORE_STILL_TURNS 30
-#define STORE_DEEP_READS 3
-#define STALLED_FRAME_POLLS 90
-// The reads a walk makes again for an anchor a new bar moved.
-#define WALK_RESHIFTS 3
+const long SECOND_NS = 1000000000;
+const long MILLISECOND_NS = 1000000;
+const long MINUTE_NS = 60000000000;
 
-// Where a series' rows begin, in broker seconds. An empty series has no rows to serve; a capped
-// frame's oldest bars are trimmed as new ones form, so its floor is measured at every request.
-struct Floor
-{
-    bool held;
-    long value;
-    bool empty;
-    bool capped;
-};
-
-// What a history EA's call reads: the ticks of a range the request selects, the ticks of every kind
-// in a range, or the first tick of the symbol's history; the bars of a range, or a count of them
-// from a position toward the past.
 enum ENUM_HISTORY_READ
 {
-    READ_TICKS_RANGE,
     READ_EVERY_TICK_RANGE,
     READ_FIRST_TICK,
     READ_BARS_RANGE,
-    READ_BARS_POS
-};
-
-// What a walk forward seeks: the first of two rows one period apart, or a row recording a spread.
-enum ENUM_WALK_TEST
-{
-    WALK_PERIOD_PAIR,
-    WALK_SPREAD
-};
-
-// How a walk forward ended: at a row that passes its test, at the current bar with none, at an
-// anchor the terminal finds no bar at, or with the run stopped.
-enum ENUM_WALK_END
-{
-    WALK_PASSED,
-    WALK_EXHAUSTED,
-    WALK_UNANCHORED,
-    WALK_STOPPED
+    READ_BARS_POSITION,
+    READ_BARS_FLOOR
 };
 
 // How a run of a request ended, or that it goes on: not settled within its bound, which answers
@@ -1036,18 +1586,16 @@ public:
     // A bar read's timeframe and its series' period.
     int timeframe;
     int period;
-    // A read's window in broker seconds, and a tick read's selection.
+    // Exact inclusive broker-nanosecond bounds, and a tick read's selection.
     long from;
     long to;
     uint flags;
-    // The symbol's last quote and the terminal's time as a tick read's reads begin: whether
-    // SymbolInfoTick answered, its time, zero for the zero tick.
-    bool quoteRead;
-    long quoteTime;
+    // One terminal clock sample bounds every chunk of this request.
     long present;
+    long servedThrough;
+    long generatedMinutes[];
+    int generatedCursor;
     bool answering;
-    // When the hub last heard the request is busy, and when its run began, which bounds the run.
-    ulong busyAt;
     ulong startedAt;
     MqlRates rates[];
     MqlTick ticks[];
@@ -1058,29 +1606,38 @@ public:
     int sent;
     uint part;
     int lastError;
+    // Whether the part sent last awaits the hub's credit, and whether the hub cancelled the read.
+    bool awaiting;
+    bool cancelled;
 
     HistoryRequest(const ulong requestId, const ENUM_HUB_CALL requested)
         : id(requestId), call(requested), symbol(""), timeframe(0), period(0), from(0), to(0),
-          flags(0), quoteRead(false), quoteTime(0), present(0), answering(false), busyAt(0),
-          startedAt(0), maxbars(0), sent(0), part(0), lastError(0)
+          flags(0), present(0), servedThrough(0), generatedCursor(0), answering(false),
+          startedAt(0), maxbars(0), sent(0), part(0), lastError(0), awaiting(false),
+          cancelled(false)
     {
     }
 };
 
 HistoryRequest *g_history[];
-// The floors of this EA's series by timeframe, the ticks' under HUB_TICK_TIMEFRAME.
-int g_floorSeries[];
-Floor g_floors[];
-// Whether the symbol is measured, whether its store is settled for this EA's life and whether by a
-// stall, and its spread floor: the first M1 bar from the M1 floor on recording a spread.
-bool g_measured = false;
-bool g_storeSettled = false;
-bool g_storeStalled = false;
-bool g_spreadHeld = false;
-long g_spreadFloor = 0;
+// The request being run, which a cancel read from inside its reads frees once the run unwinds.
+HistoryRequest *g_running = NULL;
+// Where the next pass starts looking for an answering request whose credit stands.
+int g_historyTurn = 0;
+
+// Tells the hub this EA is building rows, before the first row and again once the last build busy
+// falls due.
+void RenewEveryBusy(const ulong now)
+{
+    if (now - g_buildBusyAt >= (ulong)BUSY_BUILD_RENEWAL_S * 1000)
+    {
+        SendBusy(BUSY_BUILD_S);
+        g_buildBusyAt = now;
+    }
+}
 long g_firstTick = 0;
 
-// One run of a request: the symbol's measurement where it is not done, then the request's reads.
+// One bounded run of a history request.
 class HistoryRun
 {
 public:
@@ -1089,10 +1646,10 @@ public:
     int error;
     // The error the latest read left.
     int lastError;
-    // What a syncing answer names beyond the request, empty for all but a frame build's timeout.
-    string told;
+    ENUM_HISTORY_READ lastRead;
 
-    HistoryRun() : state(RUN_GOING), why(""), error(0), lastError(0), told("") {}
+    HistoryRun()
+        : state(RUN_GOING), why(""), error(0), lastError(0), lastRead(READ_EVERY_TICK_RANGE) {}
 
     bool Going() const { return state == RUN_GOING; }
 
@@ -1105,20 +1662,6 @@ public:
             error = mql5Error;
         }
     }
-};
-
-// A walk forward through a frame: the open of the bar it reads from, its latest read and the row of
-// it that passed, how many reads it made, and the error a failed shift left.
-class Walk
-{
-public:
-    long anchor;
-    MqlRates rows[];
-    int k;
-    int reads;
-    int error;
-
-    Walk() : anchor(0), k(-1), reads(0), error(0) {}
 };
 
 bool IsBars(const HistoryRequest *r)
@@ -1171,49 +1714,6 @@ string Described(const HistoryRequest *r)
         return StringFormat("%s %s broker %I64d..%I64d", r.symbol, SeriesName(r), r.from, r.to);
 }
 
-// ── Floors ───────────────────────────────────────────────────────────────────────────────────────
-
-int FloorIndex(const int timeframe)
-{
-    for (int i = 0; i < ArraySize(g_floorSeries); i++)
-        if (g_floorSeries[i] == timeframe)
-            return i;
-    return -1;
-}
-
-bool FloorHeld(const int timeframe)
-{
-    const int index = FloorIndex(timeframe);
-    return index >= 0 && g_floors[index].held;
-}
-
-bool FloorCapped(const int timeframe)
-{
-    const int index = FloorIndex(timeframe);
-    return index >= 0 && g_floors[index].capped;
-}
-
-// Keeps a series' floor as measured; true when it is new or moved.
-bool KeepFloor(const int timeframe, const long value, const bool empty, const bool capped)
-{
-    int index = FloorIndex(timeframe);
-    if (index < 0)
-    {
-        index = ArraySize(g_floorSeries);
-        ArrayResize(g_floorSeries, index + 1);
-        ArrayResize(g_floors, index + 1);
-        g_floorSeries[index] = timeframe;
-        ZeroMemory(g_floors[index]);
-    }
-    const bool moved = !g_floors[index].held || g_floors[index].value != value
-                       || g_floors[index].empty != empty;
-    g_floors[index].held = true;
-    g_floors[index].value = value;
-    g_floors[index].empty = empty;
-    g_floors[index].capped = capped;
-    return moved;
-}
-
 // ── The reads' bounds ────────────────────────────────────────────────────────────────────────────
 
 void KeepRatesWithin(MqlRates &rows[], const long from, const long to)
@@ -1248,8 +1748,10 @@ void KeepTicksWithin(MqlTick &rows[], const long fromMsc, const long toMsc)
 
 bool SelectSymbol(const HistoryRequest *r, HistoryRun &run)
 {
+    SendBusy(BUSY_TERMINAL_CALL_S);
     if (!SymbolSelect(r.symbol, true))
         run.Stop(RUN_FAILED, StringFormat("SymbolSelect '%s' failed", r.symbol), GetLastError());
+    ReadHub();
     return run.Going();
 }
 
@@ -1280,24 +1782,6 @@ bool SpanSeconds(const HistoryRequest *r, HistoryRun &run, const int period, lon
     return run.Going();
 }
 
-// The symbol's last quote and the terminal's time, which bound the minutes a tick read synthesises.
-void Snapshot(HistoryRequest *r)
-{
-    MqlTick tick;
-    ZeroMemory(tick);
-    r.quoteRead = SymbolInfoTick(r.symbol, tick);
-    r.quoteTime = (long)tick.time;
-    r.present = (long)TimeTradeServer();
-}
-
-// The time no bar opens after: the symbol's last quote, or the terminal's time when it has none.
-long Present(const HistoryRequest *r)
-{
-    if (r.quoteRead && r.quoteTime != 0)
-        return r.quoteTime;
-    else
-        return r.present;
-}
 
 long Earliest(const long a, const long b)
 {
@@ -1376,81 +1860,57 @@ long FloorMod(const long value, const long unit)
 
 bool IsBarRead(const ENUM_HISTORY_READ read)
 {
-    return read == READ_BARS_RANGE || read == READ_BARS_POS;
+    return read == READ_BARS_RANGE || read == READ_BARS_POSITION || read == READ_BARS_FLOOR;
 }
 
 // Makes one call of the read, into `ticks` or `rates` by its kind, answering what it copied: a tick
-// read's bounds in broker milliseconds, a bar read's of the timeframe in broker seconds or as a
-// start position and a count.
+// read's bounds in broker milliseconds, a bar read's of the timeframe in broker seconds.
 int CallRead(const HistoryRequest *r, const ENUM_HISTORY_READ read, const int timeframe,
              const long from, const long toOrCount, MqlTick &ticks[], MqlRates &rates[])
 {
     int copied = -1;
+    if (IsBarRead(read))
+        SendBusy(BUSY_COPY_RATES_S);
+    else
+        SendBusy(BUSY_COPY_TICKS_S);
+    ResetLastError();
     switch (read)
     {
-    case READ_TICKS_RANGE:
-        copied = CopyTicksRange(r.symbol, ticks, r.flags, (ulong)from, (ulong)toOrCount);
-        break;
     case READ_EVERY_TICK_RANGE:
+    case READ_FIRST_TICK:
         copied = CopyTicksRange(r.symbol, ticks, (uint)COPY_TICKS_ALL, (ulong)from,
                                 (ulong)toOrCount);
-        break;
-    case READ_FIRST_TICK:
-        // From the first millisecond on, which syncs the whole tick history before it answers.
-        copied = CopyTicks(r.symbol, ticks, (uint)COPY_TICKS_ALL, 1, 1);
         break;
     case READ_BARS_RANGE:
         copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (datetime)from,
                            (datetime)toOrCount, rates);
         break;
-    case READ_BARS_POS:
-        copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (int)from, (int)toOrCount,
-                           rates);
+    case READ_BARS_POSITION:
+        copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (int)from,
+                           (int)toOrCount, rates);
         break;
     }
     return copied;
 }
 
-// Tells the hub again that the request is busy once its last busy falls due.
-void RenewBusy(HistoryRequest *r, const ulong now)
-{
-    if (now - r.busyAt >= (ulong)HISTORY_BUSY_RENEWAL_S * 1000)
-    {
-        SendBusy(r.id, HUB_HISTORY_BUSY_S);
-        r.busyAt = now;
-        PrintFormat("ticks: request %I64u: busy again for %d s", r.id, HUB_HISTORY_BUSY_S);
-    }
-}
-
-void RenewEveryBusy(const ulong now)
-{
-    for (int i = 0; i < ArraySize(g_history); i++)
-        RenewBusy(g_history[i], now);
-}
-
-// Makes the read until the terminal settles its answer, into `ticks` or `rates` by its kind; a bar
-// read's answer stands once an identical call answers it again. False, the run stopped, past its
-// bound, on the chart closing, the program stopping, the connection lost or an answer's error.
+// A loading answer waits within the request lifetime; only a nonnegative error-0 read succeeds.
 bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ read,
             const int timeframe, const long from, const long toOrCount, MqlTick &ticks[],
             MqlRates &rates[])
 {
-    const ulong bound = (ulong)HUB_HISTORY_BUSY_S * 1000;
+    const ulong bound = (ulong)HUB_HISTORY_DEADLINE_S * 1000;
     string unsettled = StringFormat("%s %s: not settled within %d s", r.symbol, EnumToString(read),
-                                    HUB_HISTORY_BUSY_S);
+                                    HUB_HISTORY_DEADLINE_S);
     if (read == READ_FIRST_TICK)
         unsettled = StringFormat("%s: the tick history is still syncing after %d s", r.symbol,
-                                 HUB_HISTORY_BUSY_S);
+                                 HUB_HISTORY_DEADLINE_S);
     const bool bars = IsBarRead(read);
     bool settled = false;
-    // A bar read's answer awaiting the identical call that confirms it: its count and its first and
-    // last opens.
-    bool held = false;
-    int heldCopied = 0;
-    long heldFirst = 0;
-    long heldLast = 0;
     int copied = -1;
     int attempt = 0;
+    ENUM_HISTORY_READ nextRead = read;
+    if (read == READ_BARS_FLOOR)
+        nextRead = READ_BARS_RANGE;
     while (run.Going() && !settled)
     {
         const ulong now = GetTickCount64();
@@ -1470,37 +1930,46 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
         {
             run.Stop(RUN_UNPROVEN, "the hub connection is lost", 0);
         }
+        else if (r.cancelled)
+        {
+            run.Stop(RUN_UNPROVEN, "the read is cancelled", 0);
+        }
         else
         {
-            RenewEveryBusy(now);
             attempt++;
             const ulong started = GetMicrosecondCount();
-            ResetLastError();
-            copied = CallRead(r, read, timeframe, from, toOrCount, ticks, rates);
+            long readFrom = from;
+            long readTo = toOrCount;
+            if (nextRead == READ_BARS_POSITION)
+            {
+                readFrom = r.maxbars - 1;
+                readTo = 1;
+            }
+            copied = CallRead(r, nextRead, timeframe, readFrom, readTo, ticks, rates);
             run.lastError = GetLastError();
+            run.lastRead = nextRead;
             long first = 0;
-            long last = 0;
             if (copied > 0 && bars)
             {
                 first = (long)rates[0].time;
-                last = (long)rates[copied - 1].time;
             }
             else if (copied > 0)
             {
                 first = ticks[0].time_msc;
-                last = ticks[copied - 1].time_msc;
             }
-            // A position read is one of a walk's thousands, never logged on its own.
-            if (!held && read != READ_BARS_POS)
+            const bool emptyFirstTick = read == READ_FIRST_TICK
+                                        && ((copied == 0 && run.lastError == 0)
+                                            || run.lastError == ERR_HISTORY_NOT_FOUND);
+            if (!emptyFirstTick)
                 PrintFormat("ticks: request %I64u reads %s %I64d,%I64d, call %d: %d rows, error %d,"
-                            " first %I64d, in %.3f s", r.id, EnumToString(read), from, toOrCount,
+                            " first %I64d, in %.3f s", r.id, EnumToString(nextRead), readFrom, readTo,
                             attempt, copied, run.lastError, first,
                             (double)(GetMicrosecondCount() - started) / 1000000.0);
             const bool loading = run.lastError == ERR_HISTORY_NOT_FOUND
                                  || run.lastError == ERR_HISTORY_TIMEOUT
-                                 || (copied < 0 && run.lastError == 0);
-            const bool agreed = held && copied == heldCopied && first == heldFirst
-                                && last == heldLast;
+                                 || (copied < 0 && run.lastError == 0)
+                                 || (nextRead == READ_BARS_POSITION && copied == 0
+                                     && run.lastError == 0);
             // A call that returns past the bound answers nothing, whatever it read.
             if (GetTickCount64() - r.startedAt >= bound)
             {
@@ -1508,18 +1977,22 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
             }
             else if (loading)
             {
-                held = false;
+                // Neither an unreachable server head nor an impossible position can starve
+                // the other read.
+                if (read == READ_BARS_FLOOR)
+                {
+                    if (nextRead == READ_BARS_RANGE)
+                        nextRead = READ_BARS_POSITION;
+                    else
+                        nextRead = READ_BARS_RANGE;
+                }
                 const long left = HISTORY_CALL_SPACING_MS
                                   - (long)((GetMicrosecondCount() - started) / 1000);
                 if (left > 0)
+                {
+                    SendBusy(BUSY_PAUSE_S);
                     Sleep((int)left);
-            }
-            else if (bars && run.lastError == 0 && copied >= 0 && !agreed)
-            {
-                held = true;
-                heldCopied = copied;
-                heldFirst = first;
-                heldLast = last;
+                }
             }
             else
             {
@@ -1534,10 +2007,7 @@ bool Settle(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_READ re
         const string failed = StringFormat("%s %s %I64d,%I64d: %d rows, last_error %d", r.symbol,
                                            EnumToString(read), from, toOrCount, copied,
                                            run.lastError);
-        if (bars)
-            run.Stop(RUN_FAILED, failed, run.lastError);
-        else
-            run.Stop(RUN_UNPROVEN, failed, run.lastError);
+        run.Stop(RUN_FAILED, failed, run.lastError);
     }
     return succeeded;
 }
@@ -1556,636 +2026,58 @@ bool SettleBars(const HistoryRequest *r, HistoryRun &run, const ENUM_HISTORY_REA
     return Settle(r, run, read, timeframe, from, toOrCount, none, rows);
 }
 
-// Renews every busy that falls due and answers whether the wait goes on: false, the run stopped, on
-// the chart closing, the program stopping, the connection lost or the run past its bound, `late`
-// then the reason.
-bool KeepWaiting(const HistoryRequest *r, HistoryRun &run, const string late)
+// The server's M1 start bounds the generator's direction lookback.
+bool HistoryStart(const HistoryRequest *r, HistoryRun &run, long &first)
 {
-    const ulong now = GetTickCount64();
-    if (g_closing)
-        run.Stop(RUN_UNPROVEN, "the chart is closing", 0);
-    else if (IsStopped())
-        run.Stop(RUN_UNPROVEN, "the program is stopping", 0);
-    else if (!wss.isConnected())
-        run.Stop(RUN_UNPROVEN, "the hub connection is lost", 0);
-    else if (now - r.startedAt >= (ulong)HUB_HISTORY_BUSY_S * 1000)
-        run.Stop(RUN_UNPROVEN, late, ERR_HISTORY_TIMEOUT);
-    else
-        RenewEveryBusy(now);
+    ResetLastError();
+    if (!SeriesInfoInteger(r.symbol, PERIOD_M1, SERIES_SERVER_FIRSTDATE, first) || first <= 0)
+        run.Stop(RUN_UNPROVEN, "the history store's first date is unavailable", GetLastError());
     return run.Going();
 }
 
-// A second's sleep, then the hub's frames read.
-void Pause()
+long ClosedOpen(const long now, const int period)
 {
-    Sleep(1000);
-    ReadHub();
-}
-
-// ── The measurement ──────────────────────────────────────────────────────────────────────────────
-
-// The two facts of the symbol's history store, its server's first date and how far the store
-// reaches back; false for a not-yet answer, a false or a zero.
-bool StoreFacts(const string symbol, long &serverFirst, long &terminalFirst)
-{
-    ResetLastError();
-    const bool server = SeriesInfoInteger(symbol, PERIOD_M1, SERIES_SERVER_FIRSTDATE, serverFirst);
-    ResetLastError();
-    const bool terminal = SeriesInfoInteger(symbol, PERIOD_M1, SERIES_TERMINAL_FIRSTDATE,
-                                            terminalFirst);
-    return server && terminal && serverFirst > 0 && terminalFirst > 0;
-}
-
-// The blocking read of a window before any history, which starts the store's backfill; what it
-// answers proves nothing, so it is logged and never judged.
-void DeepRead(const HistoryRequest *r)
-{
-    MqlRates rows[];
-    const ulong started = GetMicrosecondCount();
-    ResetLastError();
-    const int copied = CopyRates(r.symbol, PERIOD_M1, (datetime)BEFORE_HISTORY_SECONDS,
-                                 (datetime)(BEFORE_HISTORY_SECONDS + MINUTE_SECONDS), rows);
-    const int error = GetLastError();
-    PrintFormat("ticks: %s: the deep read answered %d rows, error %d, in %.3f s", r.symbol, copied,
-                error, (double)(GetMicrosecondCount() - started) / 1000000.0);
-    ReadHub();
-}
-
-// Brings the symbol's bar store to its server's first date, or measures it from where it stopped
-// once three deep reads leave it standing; either way it stays settled for this EA's life.
-void AwaitStore(const HistoryRequest *r, HistoryRun &run)
-{
-    long serverFirst = 0;
-    long terminalFirst = 0;
-    bool known = StoreFacts(r.symbol, serverFirst, terminalFirst);
-    if (known && terminalFirst <= serverFirst)
-    {
-        g_storeSettled = true;
-    }
-    else
-    {
-        DeepRead(r);
-        // The store's first date as last read, consecutive turns it stood still since the last deep
-        // read or movement, and the deep reads since the last movement.
-        bool watching = known;
-        long watched = terminalFirst;
-        int still = 0;
-        int idleReads = 1;
-        while (!g_storeSettled
-               && KeepWaiting(r, run,
-                              StringFormat("%s: the history store is still loading after %d s: "
-                                           "terminal first broker %I64d, "
-                                           "server first broker %I64d",
-                                           r.symbol, HUB_HISTORY_BUSY_S, terminalFirst,
-                                           serverFirst)))
-        {
-            known = StoreFacts(r.symbol, serverFirst, terminalFirst);
-            if (known && terminalFirst <= serverFirst)
-            {
-                g_storeSettled = true;
-            }
-            else
-            {
-                // A turn whose facts are not yet known counts nothing.
-                if (known && watching && terminalFirst != watched)
-                {
-                    still = 0;
-                    idleReads = 0;
-                }
-                else if (known && watching)
-                {
-                    still++;
-                }
-                if (known)
-                {
-                    watching = true;
-                    watched = terminalFirst;
-                }
-                WatchStill(r, still, idleReads, terminalFirst, serverFirst);
-                if (!g_storeSettled)
-                    Pause();
-            }
-        }
-    }
-}
-
-// The progress watch's verdict once the store's first date has stood still STORE_STILL_TURNS turns:
-// settled by a stall after STORE_DEEP_READS deep reads without a movement, else read deep again.
-void WatchStill(const HistoryRequest *r, int &still, int &idleReads, const long terminalFirst,
-                const long serverFirst)
-{
-    if (still == STORE_STILL_TURNS && idleReads == STORE_DEEP_READS)
-    {
-        PrintFormat("ticks: warning: %s: the history store stopped at terminal first broker %I64d,"
-                    " server first broker %I64d after three deep reads; measuring from there",
-                    r.symbol, terminalFirst, serverFirst);
-        g_storeStalled = true;
-        g_storeSettled = true;
-    }
-    else if (still == STORE_STILL_TURNS)
-    {
-        DeepRead(r);
-        idleReads++;
-        still = 0;
-    }
-}
-
-bool FirstDate(const string symbol, const int timeframe, long &first)
-{
-    ResetLastError();
-    return SeriesInfoInteger(symbol, (ENUM_TIMEFRAMES)timeframe, SERIES_FIRSTDATE, first)
-           && first > 0;
-}
-
-// How far the symbol's bar store reaches back; false for a not-yet answer or a zero.
-bool StoreFirst(const string symbol, long &storeFirst)
-{
-    ResetLastError();
-    return SeriesInfoInteger(symbol, PERIOD_M1, SERIES_TERMINAL_FIRSTDATE, storeFirst)
-           && storeFirst > 0;
-}
-
-// Whether the frame is built: capped, or holding the period of the store's first row. A frame's
-// cache can stop short of the store it was built from, and is then built again.
-bool FrameBuilt(const int bars, const long maxbars, const bool known, const long frameFirst,
-                const long storeFirst)
-{
-    return bars >= maxbars || (bars > 0 && known && frameFirst <= storeFirst);
-}
-
-// The blocking read of the frame's window before any history, which builds the frame from the
-// store; what it answers proves nothing, so it is logged and never judged.
-void BuildRead(const HistoryRequest *r, const int timeframe, const int period, const string name)
-{
-    MqlRates rows[];
-    ResetLastError();
-    const int copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe,
-                                 (datetime)BEFORE_HISTORY_SECONDS,
-                                 (datetime)(BEFORE_HISTORY_SECONDS + period), rows);
-    const int error = GetLastError();
-    PrintFormat("ticks: %s %s: the build read answered %d rows, error %d", r.symbol, name, copied,
-                error);
-    ReadHub();
-}
-
-// The bound's reason for a frame not yet built, naming its first date, the store's and the build
-// reads.
-string FrameLate(const HistoryRequest *r, const string name, const long frameFirst,
-                 const long storeFirst, const int reads)
-{
-    return StringFormat("%s %s: the frame is not built within %d s: the frame stops at broker "
-                        "%I64d, the store reaches broker %I64d, after %d build reads", r.symbol,
-                        name, HUB_HISTORY_BUSY_S, frameFirst, storeFirst, reads);
-}
-
-// Whether the request goes on while a frame is built; its bound passing here stops it with the
-// frame's facts, which its syncing answer names.
-bool KeepBuilding(const HistoryRequest *r, HistoryRun &run, const string name,
-                  const long frameFirst, const long storeFirst, const int reads)
-{
-    const bool was = run.Going();
-    const bool going = KeepWaiting(r, run, FrameLate(r, name, frameFirst, storeFirst, reads));
-    if (was && !going && run.error == ERR_HISTORY_TIMEOUT)
-        run.told = run.why;
-    return going;
-}
-
-// The frame's bar count once it is built, a frame short of the store built by a read before any
-// history and polled; its first date standing still 30 turns is read again, and three build reads
-// without a movement fail the run. Every build read and the return wait on the request's bound.
-// 0, the run going, for a frame a stalled store leaves unbuilt after its polls.
-int BuiltBars(const HistoryRequest *r, HistoryRun &run, const int timeframe, const int period,
-              const string name, const long maxbars)
-{
-    long storeFirst = 0;
-    const string unknown = StringFormat("%s: the history store's first date is not known within "
-                                        "%d s", r.symbol, HUB_HISTORY_BUSY_S);
-    while (!StoreFirst(r.symbol, storeFirst) && KeepWaiting(r, run, unknown))
-        Pause();
-    int bars = Bars(r.symbol, (ENUM_TIMEFRAMES)timeframe);
-    long frameFirst = 0;
-    bool known = FirstDate(r.symbol, timeframe, frameFirst);
-    int reads = 0;
-    if (run.Going() && !FrameBuilt(bars, maxbars, known, frameFirst, storeFirst)
-        && KeepBuilding(r, run, name, frameFirst, storeFirst, reads))
-    {
-        BuildRead(r, timeframe, period, name);
-        // The frame's first date as last read, consecutive turns it stood still since the last
-        // build read or movement, the build reads since the last movement, and all of them.
-        bool watching = known;
-        long watched = frameFirst;
-        int still = 0;
-        int idleReads = 1;
-        reads = 1;
-        int polls = 0;
-        bool built = false;
-        while (!built && !(bars == 0 && g_storeStalled && polls >= STALLED_FRAME_POLLS)
-               && KeepBuilding(r, run, name, frameFirst, storeFirst, reads))
-        {
-            Pause();
-            polls++;
-            bars = Bars(r.symbol, (ENUM_TIMEFRAMES)timeframe);
-            known = FirstDate(r.symbol, timeframe, frameFirst);
-            built = FrameBuilt(bars, maxbars, known, frameFirst, storeFirst);
-            // A pause can cross the bound, which answers syncing before any verdict or read.
-            if (!built && KeepBuilding(r, run, name, frameFirst, storeFirst, reads))
-            {
-                // A turn whose first date is not yet known counts nothing.
-                if (known && watching && frameFirst != watched)
-                {
-                    still = 0;
-                    idleReads = 0;
-                }
-                else if (known && watching)
-                {
-                    still++;
-                }
-                if (known)
-                {
-                    watching = true;
-                    watched = frameFirst;
-                }
-                if (still == STORE_STILL_TURNS && idleReads == STORE_DEEP_READS)
-                {
-                    run.Stop(RUN_FAILED, StringFormat("%s %s: the frame stops at broker %I64d, "
-                                                      "the store reaches broker %I64d, after %d "
-                                                      "build reads", r.symbol, name, frameFirst,
-                                                      storeFirst, reads),
-                             0);
-                }
-                else if (still == STORE_STILL_TURNS)
-                {
-                    BuildRead(r, timeframe, period, name);
-                    idleReads++;
-                    reads++;
-                    still = 0;
-                }
-            }
-        }
-    }
-    // A frame built while a wait crossed the bound answers syncing like one still short.
-    if (run.Going())
-        KeepBuilding(r, run, name, frameFirst, storeFirst, reads);
-    return bars;
-}
-
-// The open of the frame's first available row: once the frame holds more bars than the terminal's
-// MaxBars, the bar at the last position a read may start from, else the frame's first date.
-bool FirstRow(const HistoryRequest *r, HistoryRun &run, const int timeframe, const string name,
-              const int bars, const long maxbars, long &first)
-{
-    if (bars > maxbars)
-    {
-        MqlRates rows[];
-        ResetLastError();
-        const int copied = CopyRates(r.symbol, (ENUM_TIMEFRAMES)timeframe, (int)(maxbars - 1), 1,
-                                     rows);
-        const int error = GetLastError();
-        ReadHub();
-        if (copied == 1)
-            first = (long)rows[0].time;
-        else
-            run.Stop(RUN_FAILED, StringFormat("%s %s: the bar at position %I64d: %d rows, "
-                                              "last_error %d", r.symbol, name, maxbars - 1,
-                                              copied, error),
-                     error);
-    }
-    else
-    {
-        const string late = StringFormat("%s %s: the first row is not known within %d s", r.symbol,
-                                         name, HUB_HISTORY_BUSY_S);
-        while (!FirstDate(r.symbol, timeframe, first) && KeepWaiting(r, run, late))
-            Pause();
-    }
-    return run.Going();
-}
-
-// The index in a read of a walk of its first row that passes the test, or -1: the first of two rows
-// one period apart, or a row recording a spread, the current bar never tested for one, since a
-// forming bar's spread is not final.
-int Passing(const MqlRates &rows[], const ENUM_WALK_TEST test, const int period,
-            const bool current)
-{
-    int passing = -1;
-    int tested = ArraySize(rows);
-    if (current)
-        tested = ArraySize(rows) - 1;
-    if (test == WALK_PERIOD_PAIR)
-    {
-        for (int k = 0; k + 1 < ArraySize(rows) && passing < 0; k++)
-        {
-            RenewEveryBusy(GetTickCount64());
-            if ((long)rows[k + 1].time - (long)rows[k].time == period)
-                passing = k;
-        }
-    }
-    else
-    {
-        for (int k = 0; k < tested && passing < 0; k++)
-        {
-            RenewEveryBusy(GetTickCount64());
-            if (rows[k].spread > 0)
-                passing = k;
-        }
-    }
-    return passing;
-}
-
-// Walks the frame forward from the bar opened at walk.anchor, WALK_ROWS by position per read, each
-// read anchored by time, since a bar's position grows as bars form, to the first row that passes
-// the test, walk.rows[walk.k]; a read reaching the current bar with none ends it exhausted.
-ENUM_WALK_END WalkForward(const HistoryRequest *r, HistoryRun &run, const int timeframe,
-                          const int period, const ENUM_WALK_TEST test, Walk &walk)
-{
-    string name = "";
-    int unused = 0;
-    HubSeries(timeframe, name, unused);
-    ENUM_WALK_END end = WALK_STOPPED;
-    bool walking = true;
-    int reshifts = 0;
-    while (walking && run.Going())
-    {
-        ResetLastError();
-        const int i = iBarShift(r.symbol, (ENUM_TIMEFRAMES)timeframe, (datetime)walk.anchor, true);
-        walk.error = GetLastError();
-        const int start = (int)Latest(i - (WALK_ROWS - 1), 0);
-        const int count = i - start + 1;
-        if (i < 0)
-        {
-            end = WALK_UNANCHORED;
-            walking = false;
-        }
-        else if (SettleBars(r, run, READ_BARS_POS, timeframe, start, count, walk.rows))
-        {
-            walk.reads++;
-            const int n = ArraySize(walk.rows);
-            if (n != count)
-            {
-                run.Stop(RUN_FAILED, StringFormat("%s %s: the walk asked %d rows from position %d "
-                                                  "and got %d", r.symbol, name, count, start, n),
-                         0);
-            }
-            else if ((long)walk.rows[0].time != walk.anchor)
-            {
-                reshifts++;
-                if (reshifts > WALK_RESHIFTS)
-                    run.Stop(RUN_FAILED,
-                             StringFormat("%s %s: the walk's anchor moved", r.symbol, name), 0);
-            }
-            else
-            {
-                reshifts = 0;
-                walk.k = Passing(walk.rows, test, period, start == 0);
-                if (walk.k >= 0)
-                {
-                    end = WALK_PASSED;
-                    walking = false;
-                }
-                else if (start > 0)
-                {
-                    walk.anchor = (long)walk.rows[n - 1].time;
-                }
-                else
-                {
-                    end = WALK_EXHAUSTED;
-                    walking = false;
-                }
-            }
-        }
-    }
-    return end;
-}
-
-// Measures a built frame's floor from its first available row: that row for a daily or coarser
-// frame, else the walk's first pair one period apart, or empty history when the walk finds none.
-ENUM_WALK_END MeasureFrom(const HistoryRequest *r, HistoryRun &run, const int timeframe,
-                          const int period, const string name, const int bars, const long maxbars,
-                          Walk &walk)
-{
-    const bool capped = bars >= maxbars;
-    ENUM_WALK_END end = WALK_STOPPED;
-    long first = 0;
-    if (FirstRow(r, run, timeframe, name, bars, maxbars, first))
-    {
-        walk.anchor = first;
-        if (period >= DAY_SECONDS)
-        {
-            end = WALK_PASSED;
-            if (KeepFloor(timeframe, first, false, capped))
-                PrintFormat("ticks: %s %s: floor broker %I64d after %d reads", r.symbol, name,
-                            first, walk.reads);
-        }
-        else
-        {
-            end = WalkForward(r, run, timeframe, period, WALK_PERIOD_PAIR, walk);
-            KeepWalkedFloor(r, timeframe, period, name, capped, end, walk);
-        }
-    }
-    return end;
-}
-
-// Keeps the floor a walk for a pair ended on: the pair's first row, or, past the current bar with
-// none, empty history from the period after it.
-void KeepWalkedFloor(const HistoryRequest *r, const int timeframe, const int period,
-                     const string name, const bool capped, const ENUM_WALK_END end,
-                     const Walk &walk)
-{
-    if (end == WALK_PASSED)
-    {
-        const long floor = (long)walk.rows[walk.k].time;
-        if (KeepFloor(timeframe, floor, false, capped))
-            PrintFormat("ticks: %s %s: floor broker %I64d after %d reads", r.symbol, name, floor,
-                        walk.reads);
-    }
-    else if (end == WALK_EXHAUSTED)
-    {
-        const long after = (long)walk.rows[ArraySize(walk.rows) - 1].time + period;
-        if (KeepFloor(timeframe, after, true, capped))
-            PrintFormat("ticks: %s %s: empty history after %d reads", r.symbol, name, walk.reads);
-    }
-}
-
-// Measures the frame's floor: the first of its first two rows one period apart, or a daily or
-// coarser frame's first row; a frame holding no such pair, or one a stalled store leaves unbuilt,
-// is empty history.
-void MeasureFrame(const HistoryRequest *r, HistoryRun &run, const int timeframe, const int period)
-{
-    string name = "";
-    int unused = 0;
-    HubSeries(timeframe, name, unused);
-    long maxbars = 0;
-    int bars = 0;
-    if (ReadMaxbars(r, run, maxbars))
-        bars = BuiltBars(r, run, timeframe, period, name, maxbars);
-    if (run.Going() && bars == 0)
-    {
-        if (KeepFloor(timeframe, (long)TimeTradeServer(), true, false))
-            PrintFormat("ticks: %s %s: empty history: the stalled store built no frame", r.symbol,
-                        name);
-    }
-    else if (run.Going())
-    {
-        Walk walk;
-        ENUM_WALK_END end = MeasureFrom(r, run, timeframe, period, name, bars, maxbars, walk);
-        // A first row the frame no longer holds is taken afresh, once.
-        if (end == WALK_UNANCHORED)
-            end = MeasureFrom(r, run, timeframe, period, name,
-                              Bars(r.symbol, (ENUM_TIMEFRAMES)timeframe), maxbars, walk);
-        if (end == WALK_UNANCHORED)
-            run.Stop(RUN_FAILED, StringFormat("%s %s: the first row broker %I64d is not loaded: "
-                                              "error %d", r.symbol, name, walk.anchor, walk.error),
-                     walk.error);
-    }
-}
-
-// The first M1 bar from the M1 floor on that records a spread; false, the run going, when none
-// does.
-bool SpreadFloor(const HistoryRequest *r, HistoryRun &run, long &spreadFloor)
-{
-    const Floor m1 = g_floors[FloorIndex((int)PERIOD_M1)];
-    bool found = false;
-    if (!m1.empty)
-    {
-        Walk walk;
-        walk.anchor = m1.value;
-        ENUM_WALK_END end = WalkForward(r, run, (int)PERIOD_M1, MINUTE_SECONDS, WALK_SPREAD, walk);
-        // A row the frame no longer holds restarts the walk at the M1 floor measured afresh, once.
-        if (end == WALK_UNANCHORED)
-            end = WalkSpreadAfresh(r, run, walk);
-        if (end == WALK_UNANCHORED)
-            run.Stop(RUN_FAILED, StringFormat("%s M1: the spread walk's row broker %I64d is not "
-                                              "loaded: error %d", r.symbol, walk.anchor,
-                                              walk.error),
-                     walk.error);
-        found = end == WALK_PASSED;
-        if (found)
-            spreadFloor = (long)walk.rows[walk.k].time;
-        PrintFormat("ticks: %s M1: spread floor broker %I64d after %d reads", r.symbol,
-                    spreadFloor, walk.reads);
-    }
-    return found;
-}
-
-// Measures the M1 frame afresh and walks it for a spread again from its floor; a frame then of
-// empty history holds none.
-ENUM_WALK_END WalkSpreadAfresh(const HistoryRequest *r, HistoryRun &run, Walk &walk)
-{
-    ENUM_WALK_END end = WALK_STOPPED;
-    MeasureFrame(r, run, (int)PERIOD_M1, MINUTE_SECONDS);
-    const Floor m1 = g_floors[FloorIndex((int)PERIOD_M1)];
-    if (run.Going() && m1.empty)
-    {
-        end = WALK_EXHAUSTED;
-    }
-    else if (run.Going())
-    {
-        walk.anchor = m1.value;
-        end = WalkForward(r, run, (int)PERIOD_M1, MINUTE_SECONDS, WALK_SPREAD, walk);
-    }
-    return end;
-}
-
-// Measures the quote floor: the earlier of the first real tick, read once the whole tick history is
-// synced, and the spread floor; both absent, the ticks are empty history.
-void MeasureTicks(const HistoryRequest *r, HistoryRun &run)
-{
-    MqlTick first[];
-    long firstTick = 0;
-    long spreadFloor = 0;
-    bool ticked = false;
-    bool spread = false;
-    if (SettleTicks(r, run, READ_FIRST_TICK, 1, 1, first))
-    {
-        ticked = ArraySize(first) > 0;
-        if (ticked)
-            firstTick = first[0].time_msc / 1000;
-        spread = SpreadFloor(r, run, spreadFloor);
-    }
-    if (run.Going())
-    {
-        long quote = 0;
-        if (ticked && spread)
-            quote = Earliest(firstTick, spreadFloor);
-        else if (ticked)
-            quote = firstTick;
-        else if (spread)
-            quote = spreadFloor;
-        KeepFloor(HUB_TICK_TIMEFRAME, quote, !ticked && !spread, false);
-        g_spreadHeld = spread;
-        g_spreadFloor = spreadFloor;
-        g_firstTick = firstTick;
-        g_measured = true;
-        PrintFormat("ticks: %s ticks: first tick broker %I64d, spread floor broker %I64d, quote "
-                    "floor broker %I64d", r.symbol, firstTick, spreadFloor, quote);
-    }
-}
-
-// Brings the terminal to the symbol's full picture before its first answer, each part once: the
-// store settled, every frame's floor, the whole tick history and the quote floor; measured, it
-// measures again only the capped frames, whose oldest bars are trimmed as new ones form.
-void MeasureSymbol(const HistoryRequest *r, HistoryRun &run)
-{
-    if (!g_storeSettled)
-        AwaitStore(r, run);
-    for (int s = 0; s < ArraySize(HUB_SERIES) && run.Going(); s++)
-    {
-        string name = "";
-        int period = 0;
-        HubSeries(HUB_SERIES[s], name, period);
-        if (!FloorHeld(HUB_SERIES[s]) || FloorCapped(HUB_SERIES[s]))
-            MeasureFrame(r, run, HUB_SERIES[s], period);
-    }
-    if (run.Going() && !g_measured)
-        MeasureTicks(r, run);
+    const long origin = period == 7 * DAY_SECONDS ? 3 * DAY_SECONDS : 0;
+    return now - FloorMod(now - origin, period) - period;
 }
 
 // ── Bars ─────────────────────────────────────────────────────────────────────────────────────────
 
-// The bars opened in [lo, the request's end], read chunk by chunk, on the series' grid and from its
-// floor on, into the request's rates; a chunk answering no rows is a hole.
-void ReadBars(HistoryRequest *r, HistoryRun &run, const long lo, const long span, const long floor)
-{
-    long los[];
-    long his[];
-    Chunks(lo, r.to, span, los, his);
-    MqlRates rows[];
-    for (int i = 0; i < ArraySize(los) && run.Going(); i++)
-    {
-        MqlRates part[];
-        if (SettleBars(r, run, READ_BARS_RANGE, r.timeframe, los[i], his[i], part))
-        {
-            KeepRatesWithin(part, los[i], his[i]);
-            const int at = ArraySize(rows);
-            ArrayResize(rows, at + ArraySize(part));
-            ArrayCopy(rows, part, at, 0, ArraySize(part));
-        }
-    }
-    int offGrid = -1;
-    if (run.Going())
-        offGrid = FirstOffGrid(rows, r.period);
-    if (offGrid >= 0)
-    {
-        run.Stop(RUN_FAILED, StringFormat("%s %s: row broker %I64d is off the grid", r.symbol,
-                                          SeriesName(r), (long)rows[offGrid].time),
-                 0);
-    }
-    else if (run.Going())
-    {
-        KeepRatesWithin(rows, floor, r.to);
-        ArraySwap(r.rates, rows);
-    }
-}
-
 void RunBars(HistoryRequest *r, HistoryRun &run)
 {
-    if (SelectSymbol(r, run))
+    const long lastOpen = ClosedOpen(r.present, r.period);
+    r.servedThrough = Earliest(r.to, (lastOpen + r.period) * SECOND_NS);
+    long span = 0;
+    if (r.from <= r.servedThrough && SpanSeconds(r, run, r.period, span))
     {
-        const Floor floor = g_floors[FloorIndex(r.timeframe)];
-        long span = 0;
-        if (floor.empty || r.to < floor.value)
-            ArrayFree(r.rates);
-        else if (SpanSeconds(r, run, r.period, span))
-            ReadBars(r, run, Latest(r.from, floor.value), span, floor.value);
+        long los[];
+        long his[];
+        Chunks(r.from / SECOND_NS - 2 * r.period,
+               Earliest(r.to / SECOND_NS + (r.to % SECOND_NS != 0 ? 1 : 0) - 1, lastOpen), span, los, his);
+        for (int i = 0; i < ArraySize(los) && run.Going(); i++)
+        {
+            MqlRates part[];
+            if (SettleBars(r, run, READ_BARS_RANGE, r.timeframe, los[i], his[i], part))
+            {
+                KeepRatesWithin(part, los[i], his[i]);
+                const int at = ArraySize(r.rates);
+                ArrayResize(r.rates, at + ArraySize(part));
+                ArrayCopy(r.rates, part, at, 0, ArraySize(part));
+            }
+        }
+        int kept = 0;
+        for (int i = 0; i < ArraySize(r.rates); i++)
+        {
+            RenewEveryBusy(GetTickCount64());
+            const long close = ((long)r.rates[i].time + r.period) * SECOND_NS;
+            if (close >= r.from && close <= r.servedThrough)
+                r.rates[kept++] = r.rates[i];
+        }
+        ArrayResize(r.rates, kept);
+        const int offGrid = FirstOffGrid(r.rates, r.period);
+        if (run.Going() && offGrid >= 0)
+            run.Stop(RUN_FAILED, StringFormat("%s %s: row broker %I64d is off the grid", r.symbol,
+                                             SeriesName(r), (long)r.rates[offGrid].time), 0);
     }
 }
 
@@ -2258,7 +2150,8 @@ long SignOf(const long value)
 
 void Push(long &values[], const long value)
 {
-    RenewEveryBusy(GetTickCount64());
+    if (g_buildBusyAt != 0)
+        RenewEveryBusy(GetTickCount64());
     const int n = ArraySize(values);
     ArrayResize(values, n + 1, 64);
     values[n] = value;
@@ -2595,14 +2488,14 @@ void AppendBarTicks(const MqlRates &bar, const long d, const double point, const
 }
 
 // The direction of the last M1 bar opened before `before` whose close differs from its open, read
-// back to the M1 floor; 0 when none does. False, the run stopped, for a read that fails or a row
+// back through available M1 history; 0 when none does. False for a failed read or a row
 // off the grid.
 bool LastDirection(const HistoryRequest *r, HistoryRun &run, const long before, const double point,
                    long &direction)
 {
-    const long floor = g_floors[FloorIndex((int)PERIOD_M1)].value;
+    long floor = 0;
     long span = 0;
-    bool read = SpanSeconds(r, run, MINUTE_SECONDS, span);
+    bool read = HistoryStart(r, run, floor) && SpanSeconds(r, run, MINUTE_SECONDS, span);
     const long step = Earliest(LOOKBACK_SECONDS, span);
     bool found = false;
     long hi = before - 1;
@@ -2644,129 +2537,26 @@ bool LastDirection(const HistoryRequest *r, HistoryRun &run, const long before, 
     return read;
 }
 
-// Clears the mark of each bar whose minute holds one of the ticks, which lie in time order.
-void UnmarkTicked(const MqlRates &bars[], const MqlTick &ticks[], bool &tickless[])
+bool FitsMinute(const MqlRates &bar, const MqlTick &ticks[], const int first, const int last)
 {
-    int next = 0;
-    for (int i = 0; i < ArraySize(bars); i++)
+    if (first == last)
+        return false;
+    long bids = 0;
+    for (int i = first; i < last; i++)
     {
         RenewEveryBusy(GetTickCount64());
-        const long open = (long)bars[i].time * 1000;
-        while (next < ArraySize(ticks) && ticks[next].time_msc < open)
-        {
-            RenewEveryBusy(GetTickCount64());
-            next++;
-        }
-        if (next < ArraySize(ticks) && ticks[next].time_msc < open + MINUTE_MS)
-            tickless[i] = false;
+        if (!(ticks[i].bid >= bar.low && ticks[i].bid <= bar.high))
+            return false;
+        if ((ticks[i].flags & TICK_FLAG_BID) != 0)
+            bids++;
     }
-}
-
-// Marks each bar whose minute holds no real tick of any kind: the request's selection of ticks
-// first, then, where it selects fewer than every kind and a bar is left marked, every tick of the
-// marked bars' minutes, read once.
-void MarkTickless(const HistoryRequest *r, HistoryRun &run, const MqlRates &bars[],
-                  const MqlTick &real[], bool &tickless[])
-{
-    ArrayResize(tickless, ArraySize(bars));
-    for (int i = 0; i < ArraySize(bars); i++)
-    {
-        RenewEveryBusy(GetTickCount64());
-        tickless[i] = true;
-    }
-    UnmarkTicked(bars, real, tickless);
-    int first = -1;
-    int last = -1;
-    for (int i = 0; i < ArraySize(bars); i++)
-    {
-        RenewEveryBusy(GetTickCount64());
-        if (tickless[i] && first < 0)
-            first = i;
-        if (tickless[i])
-            last = i;
-    }
-    MqlTick every[];
-    if (first >= 0 && r.flags != (uint)COPY_TICKS_ALL
-        && SettleTicks(r, run, READ_EVERY_TICK_RANGE, (long)bars[first].time * 1000,
-                       (long)bars[last].time * 1000 + MINUTE_MS - 1, every))
-    {
-        const int decrease = FirstDecrease(every);
-        if (decrease >= 0)
-            run.Stop(RUN_FAILED, StringFormat("%s ticks: row broker msc %I64d is out of order",
-                                              r.symbol, every[decrease].time_msc),
-                     0);
-        else
-            UnmarkTicked(bars, every, tickless);
-    }
-}
-
-// A positive-volume bar inside the tick era must hold a real tick of some kind.
-void CheckTickEra(const HistoryRequest *r, HistoryRun &run, const long lo, const long hi,
-                  const MqlTick &real[])
-{
-    if (g_firstTick == 0)
-        return;
-    const long from = Latest(lo, Latest(g_firstTick - g_firstTick % MINUTE_SECONDS,
-                                        g_floors[FloorIndex((int)PERIOD_M1)].value));
-    const long through = Earliest(hi, Present(r));
-    MqlRates bars[];
-    if (from <= through && ReadM1(r, run, from, through, bars))
-    {
-        KeepRatesWithin(bars, from, through);
-        const int offGrid = FirstOffGrid(bars, MINUTE_SECONDS);
-        if (offGrid >= 0)
-            run.Stop(RUN_FAILED, StringFormat("%s %s: row broker %I64d is off the grid", r.symbol,
-                                              EnumToString(PERIOD_M1), (long)bars[offGrid].time),
-                     0);
-    }
-    bool tickless[];
-    if (run.Going())
-        MarkTickless(r, run, bars, real, tickless);
-    for (int i = 0; i < ArraySize(bars) && run.Going(); i++)
-    {
-        RenewEveryBusy(GetTickCount64());
-        if (tickless[i] && bars[i].tick_volume > 0)
-            run.Stop(RUN_FAILED,
-                     StringFormat("%s ticks: minute broker %I64d holds a bar and no tick",
-                                  r.symbol, (long)bars[i].time),
-                     0);
-    }
-}
-
-// The generator's ticks of each M1 bar opened in [from, hi] whose minute holds no real tick, in time
-// order, each with its bar's own spread. A bar opened after the time no bar opens after may be
-// forming, its ticks unread, and yields none.
-void SynthesiseBars(const HistoryRequest *r, HistoryRun &run, const long from, const long hi,
-                    const MqlTick &real[], MqlTick &rows[])
-{
-    MqlRates bars[];
-    if (ReadM1(r, run, from, hi, bars))
-    {
-        KeepRatesWithin(bars, from, Earliest(hi, Present(r)));
-        const int offGrid = FirstOffGrid(bars, MINUTE_SECONDS);
-        if (offGrid >= 0)
-            run.Stop(RUN_FAILED, StringFormat("%s %s: row broker %I64d is off the grid", r.symbol,
-                                              EnumToString(PERIOD_M1), (long)bars[offGrid].time),
-                     0);
-    }
-    bool tickless[];
-    if (run.Going())
-        MarkTickless(r, run, bars, real, tickless);
-    long digits = 0;
-    if (run.Going() && ArraySize(bars) > 0)
-    {
-        ResetLastError();
-        if (!SymbolInfoInteger(r.symbol, SYMBOL_DIGITS, digits))
-            run.Stop(RUN_FAILED, StringFormat("SYMBOL_DIGITS of '%s' could not be read", r.symbol),
-                     GetLastError());
-    }
-    if (run.Going() && ArraySize(bars) > 0)
-        AppendTickless(r, run, bars, tickless, (int)digits, rows);
+    return ticks[first].bid == bar.open && ticks[last - 1].bid == bar.close
+           && bids == bar.tick_volume;
 }
 
 // Appends the generator's ticks of each marked bar, in order: a doji goes opposite the last bar at
 // or before it whose close differs from its open, read back past the first bar where none of the
-// bars before it does, and rises when none lies above the M1 floor. A bar recording no tick volume
+// bars before it does, and rises when none exists. A bar recording no tick volume
 // yields no tick.
 void AppendTickless(const HistoryRequest *r, HistoryRun &run, const MqlRates &bars[],
                     const bool &tickless[], const int digits, MqlTick &rows[])
@@ -2808,120 +2598,259 @@ void AppendTickless(const HistoryRequest *r, HistoryRun &run, const MqlRates &ba
     }
 }
 
-// The window's generated ticks from the spread floor on and before the first real tick's minute,
-// bounded by the M1 floor where a capped frame has trimmed older bars.
-void Synthesise(const HistoryRequest *r, HistoryRun &run, const long lo, const long hi,
-                const MqlTick &real[], MqlTick &rows[])
-{
-    if (g_spreadHeld)
-    {
-        const long m1lo = Latest(lo, Latest(g_floors[FloorIndex((int)PERIOD_M1)].value,
-                                            g_spreadFloor));
-        long m1hi = hi;
-        if (g_firstTick != 0)
-            m1hi = Earliest(hi, g_firstTick - g_firstTick % MINUTE_SECONDS - 1);
-        if (m1lo <= m1hi)
-            SynthesiseBars(r, run, m1lo, m1hi, real, rows);
-    }
-}
-
-// The two runs of ticks, each in time order, merged in time order.
-void Merge(const MqlTick &a[], const MqlTick &b[], MqlTick &rows[])
-{
-    const int na = ArraySize(a);
-    const int nb = ArraySize(b);
-    ArrayResize(rows, na + nb);
-    int i = 0;
-    int j = 0;
-    for (int k = 0; k < na + nb; k++)
-    {
-        RenewEveryBusy(GetTickCount64());
-        if (j >= nb || (i < na && a[i].time_msc <= b[j].time_msc))
-        {
-            rows[k] = a[i];
-            i++;
-        }
-        else
-        {
-            rows[k] = b[j];
-            j++;
-        }
-    }
-}
-
-// The request's ticks of [lo, hi] in time order, cut to its window: the real ticks of the minutes,
-// read first and checked against their bars inside the tick era, merged with generated ticks before
-// that era; a minute the window cuts is read whole.
 void ReadTickWindow(HistoryRequest *r, HistoryRun &run, const long lo, const long hi)
 {
+    MqlRates bars[];
     MqlTick real[];
-    if (SettleTicks(r, run, READ_TICKS_RANGE, lo * 1000, hi * 1000 + 999, real))
+    if (ReadM1(r, run, lo, hi, bars)
+        && SettleTicks(r, run, READ_EVERY_TICK_RANGE, lo * 1000, hi * 1000 + 999, real))
     {
         KeepTicksWithin(real, lo * 1000, hi * 1000 + 999);
+        const int offGrid = FirstOffGrid(bars, MINUTE_SECONDS);
         const int decrease = FirstDecrease(real);
-        if (decrease >= 0)
-            run.Stop(RUN_FAILED, StringFormat("%s ticks: row broker msc %I64d is out of order",
-                                              r.symbol, real[decrease].time_msc),
-                     0);
-        if (run.Going())
-            CheckTickEra(r, run, lo, hi, real);
-        MqlTick synthesised[];
-        // Synthesised ticks are quote ticks, which a selection of trade ticks holds none of.
-        if (run.Going() && (r.flags & (uint)COPY_TICKS_INFO) == (uint)COPY_TICKS_INFO)
-            Synthesise(r, run, lo, hi, real, synthesised);
+        if (offGrid >= 0)
+            run.Stop(RUN_FAILED, "M1 rows are off the grid", 0);
+        else if (decrease >= 0)
+            run.Stop(RUN_FAILED, "tick rows are out of order", 0);
+        bool generate[];
+        ArrayResize(generate, ArraySize(bars));
+        MqlTick admitted[];
+        int next = 0;
+        for (int i = 0; i < ArraySize(bars) && run.Going(); i++)
+        {
+            const long open = (long)bars[i].time * 1000;
+            while (next < ArraySize(real) && real[next].time_msc < open)
+            {
+                RenewEveryBusy(GetTickCount64());
+                next++;
+            }
+            const int first = next;
+            while (next < ArraySize(real) && real[next].time_msc < open + MINUTE_MS)
+            {
+                RenewEveryBusy(GetTickCount64());
+                next++;
+            }
+            generate[i] = !FitsMinute(bars[i], real, first, next);
+            if (!generate[i] && next > first)
+            {
+                const int n = ArraySize(admitted);
+                ArrayResize(admitted, n + next - first);
+                ArrayCopy(admitted, real, n, first, next - first);
+            }
+        }
+        long digits = 0;
         if (run.Going())
         {
-            MqlTick rows[];
-            Merge(real, synthesised, rows);
-            KeepTicksWithin(rows, r.from * 1000, r.to * 1000 + 999);
+            ResetLastError();
+            if (!SymbolInfoInteger(r.symbol, SYMBOL_DIGITS, digits))
+                run.Stop(RUN_FAILED, "SYMBOL_DIGITS could not be read", GetLastError());
+        }
+        MqlTick generated[];
+        if (run.Going())
+            AppendTickless(r, run, bars, generate, (int)digits, generated);
+        if (run.Going())
+        {
             PrintFormat("ticks: request %I64u: %d real ticks in its minutes, %d synthesised", r.id,
-                        ArraySize(real), ArraySize(synthesised));
-            ArraySwap(r.ticks, rows);
+                        ArraySize(admitted), ArraySize(generated));
+            int a = 0;
+            int b = 0;
+            while (a < ArraySize(admitted) || b < ArraySize(generated))
+            {
+                RenewEveryBusy(GetTickCount64());
+                MqlTick tick;
+                bool generatedTick;
+                if (b >= ArraySize(generated)
+                    || (a < ArraySize(admitted) && admitted[a].time_msc <= generated[b].time_msc))
+                {
+                    tick = admitted[a++];
+                    generatedTick = false;
+                }
+                else
+                {
+                    tick = generated[b++];
+                    generatedTick = true;
+                }
+                const bool selected = r.flags == (uint)COPY_TICKS_ALL
+                    || (r.flags == (uint)COPY_TICKS_INFO
+                        && (tick.flags & (TICK_FLAG_BID | TICK_FLAG_ASK)) != 0)
+                    || (r.flags == (uint)COPY_TICKS_TRADE
+                        && (tick.flags & (TICK_FLAG_LAST | TICK_FLAG_VOLUME)) != 0);
+                if (selected && tick.time_msc * MILLISECOND_NS >= r.from
+                    && tick.time_msc * MILLISECOND_NS <= r.servedThrough)
+                {
+                    const int n = ArraySize(r.ticks);
+                    ArrayResize(r.ticks, n + 1, n + 4096);
+                    r.ticks[n] = tick;
+                    const long minute = tick.time_msc / MINUTE_MS * MINUTE_SECONDS;
+                    const int marked = ArraySize(r.generatedMinutes);
+                    if (generatedTick && (marked == 0 || r.generatedMinutes[marked - 1] != minute))
+                    {
+                        ArrayResize(r.generatedMinutes, marked + 1);
+                        r.generatedMinutes[marked] = minute;
+                    }
+                }
+            }
         }
     }
 }
 
 void RunTicks(HistoryRequest *r, HistoryRun &run)
 {
-    if (SelectSymbol(r, run))
+    // The Python package encodes ALL as -1; MQL's native constant is 3.
+    if (r.flags == (uint)-1)
+        r.flags = (uint)COPY_TICKS_ALL;
+    else if (r.flags != (uint)COPY_TICKS_ALL && r.flags != (uint)COPY_TICKS_INFO
+             && r.flags != (uint)COPY_TICKS_TRADE)
+    {
+        run.Stop(RUN_FAILED, StringFormat("unsupported tick selection %u", r.flags), 0);
+        return;
+    }
+    r.servedThrough = Earliest(r.to,
+                              (r.present - FloorMod(r.present, MINUTE_SECONDS)) * SECOND_NS - 1);
+    if (r.from <= r.servedThrough)
     {
         long lo = 0;
         long hi = 0;
-        Containing(r.from, r.to, MINUTE_SECONDS, 0, lo, hi);
-        const Floor floor = g_floors[FloorIndex(HUB_TICK_TIMEFRAME)];
-        if (floor.empty || hi < floor.value)
+        Containing(r.from, r.servedThrough, MINUTE_NS, 0, lo, hi);
+        lo /= SECOND_NS;
+        hi /= SECOND_NS;
+        long span = 0;
+        if (SpanSeconds(r, run, MINUTE_SECONDS, span))
         {
-            ArrayFree(r.ticks);
-        }
-        else
-        {
-            Snapshot(r);
-            ReadTickWindow(r, run, Latest(lo, floor.value), hi);
+            for (long from = lo; from <= hi && run.Going(); from += span)
+                ReadTickWindow(r, run, from, Earliest(hi, from + span - 1));
         }
     }
 }
 
 // ── Ranges ───────────────────────────────────────────────────────────────────────────────────────
 
-// The terminal's MaxBars and every held floor of a series with rows, in broker seconds.
+void AddFloor(HistoryRequest *r, const int timeframe, const long floor)
+{
+    const int n = ArraySize(r.rangeFloors);
+    ArrayResize(r.rangeTimeframes, n + 1);
+    ArrayResize(r.rangeFloors, n + 1);
+    r.rangeTimeframes[n] = timeframe;
+    r.rangeFloors[n] = floor;
+}
+
+bool DiscoverTickMinute(const HistoryRequest *r, HistoryRun &run, const MqlRates &bar)
+{
+    if (bar.tick_volume > 0)
+        return true;
+    const long from = (long)bar.time * 1000;
+    MqlTick ticks[];
+    if (SettleTicks(r, run, READ_EVERY_TICK_RANGE, from, from + MINUTE_MS - 1, ticks))
+    {
+        KeepTicksWithin(ticks, from, from + MINUTE_MS - 1);
+        if (FirstDecrease(ticks) >= 0)
+            run.Stop(RUN_FAILED, "tick rows are out of order", 0);
+        else
+            return FitsMinute(bar, ticks, 0, ArraySize(ticks));
+    }
+    return false;
+}
+
 void RunRanges(HistoryRequest *r, HistoryRun &run)
 {
-    long maxbars = 0;
-    if (ReadMaxbars(r, run, maxbars))
+    long first = 0;
+    if (!ReadMaxbars(r, run, r.maxbars) || !HistoryStart(r, run, first))
+        return;
+    for (int s = 0; s < ArraySize(HUB_SERIES) && run.Going(); s++)
     {
-        r.maxbars = maxbars;
-        ArrayFree(r.rangeTimeframes);
-        ArrayFree(r.rangeFloors);
-        for (int i = 0; i < ArraySize(g_floors); i++)
+        string name = "";
+        int period = 0;
+        HubSeries(HUB_SERIES[s], name, period);
+        long span = 0;
+        if (!SpanSeconds(r, run, period, span))
+            break;
+        const long cap = ClosedOpen(r.present, period);
+        long countFrom = first;
+        if (HUB_SERIES[s] == (int)PERIOD_W1)
+            countFrom -= FloorMod(countFrom - 3 * DAY_SECONDS, period);
+        const long possible = (r.present - countFrom + period - 1) / period + 1;
+        long from = first;
+        bool found = false;
+        bool quotes = HUB_SERIES[s] != (int)PERIOD_M1;
+        while (from <= cap && run.Going() && (!found || !quotes))
         {
-            if (g_floors[i].held && !g_floors[i].empty)
+            const long through = Earliest(cap, from + span - 1);
+            MqlRates rows[];
+            ENUM_HISTORY_READ read = READ_BARS_RANGE;
+            if (!found && r.maxbars < possible)
+                read = READ_BARS_FLOOR;
+            if (SettleBars(r, run, read, HUB_SERIES[s], from, through, rows))
             {
-                const int n = ArraySize(r.rangeFloors);
-                ArrayResize(r.rangeTimeframes, n + 1);
-                ArrayResize(r.rangeFloors, n + 1);
-                r.rangeTimeframes[n] = g_floorSeries[i];
-                r.rangeFloors[n] = g_floors[i].value;
+                if (run.lastRead == READ_BARS_POSITION)
+                {
+                    long builtFirst = 0;
+                    ResetLastError();
+                    if (!SeriesInfoInteger(r.symbol, (ENUM_TIMEFRAMES)HUB_SERIES[s],
+                                           SERIES_FIRSTDATE, builtFirst) || builtFirst <= 0)
+                    {
+                        run.Stop(RUN_UNPROVEN, "the frame's first date is unavailable",
+                                 GetLastError());
+                        break;
+                    }
+                    // A frame can retain dated-readable bars beyond its last permitted position.
+                    if (!SettleBars(r, run, READ_BARS_RANGE, HUB_SERIES[s], builtFirst,
+                                    builtFirst + period - 1, rows))
+                        break;
+                    if (ArraySize(rows) == 0)
+                    {
+                        run.Stop(RUN_UNPROVEN, "the frame's first bar is unavailable", 0);
+                        break;
+                    }
+                }
+                KeepRatesWithin(rows, first, cap);
+                if (FirstOffGrid(rows, period) >= 0)
+                    run.Stop(RUN_FAILED, "discovery rows are off the grid", 0);
+                if (!found && ArraySize(rows) > 0)
+                {
+                    AddFloor(r, HUB_SERIES[s], (long)rows[0].time);
+                    found = true;
+                }
+                for (int i = 0; i < ArraySize(rows) && !quotes; i++)
+                {
+                    RenewEveryBusy(GetTickCount64());
+                    if (DiscoverTickMinute(r, run, rows[i]))
+                    {
+                        AddFloor(r, HUB_TICK_TIMEFRAME, (long)rows[i].time);
+                        quotes = true;
+                    }
+                }
+                if (ArraySize(rows) > 0)
+                    from = (long)rows[ArraySize(rows) - 1].time + period;
+                else
+                    from = through + 1;
             }
+        }
+    }
+    MqlDateTime month;
+    if (run.Going() && !TimeToStruct((datetime)first, month))
+        run.Stop(RUN_FAILED, "the history store's first date is invalid", GetLastError());
+    if (run.Going())
+    {
+        month.day = 1;
+        month.hour = 0;
+        month.min = 0;
+        month.sec = 0;
+        long from = (long)StructToTime(month);
+        const long cap = r.present - FloorMod(r.present, MINUTE_SECONDS);
+        while (from < cap && run.Going() && g_firstTick == 0)
+        {
+            month.mon++;
+            if (month.mon == 13)
+            {
+                month.mon = 1;
+                month.year++;
+            }
+            const long next = (long)StructToTime(month);
+            MqlTick ticks[];
+            if (SettleTicks(r, run, READ_FIRST_TICK, from * 1000,
+                            Earliest(next, cap) * 1000 - 1, ticks) && ArraySize(ticks) > 0)
+                g_firstTick = ticks[0].time_msc / 1000;
+            from = next;
         }
     }
 }
@@ -2951,13 +2880,10 @@ void DropAllHistory()
         DropHistory(g_history[i]);
 }
 
-void AnswerSyncing(HistoryRequest *r, const string reason, const string told, const int error)
+void AnswerSyncing(HistoryRequest *r, const string reason, const int error)
 {
     PrintFormat("ticks: request %I64u, %s: syncing: %s", r.id, Described(r), reason);
-    if (told == "")
-        SendError(r.id, HUB_ERROR_SYNCING, Described(r) + ": syncing", error);
-    else
-        SendError(r.id, HUB_ERROR_SYNCING, Described(r) + ": syncing: " + told, error);
+    SendError(r.id, HUB_ERROR_SYNCING, Described(r) + ": syncing", error);
     DropHistory(r);
 }
 
@@ -2982,13 +2908,39 @@ bool SendRowsPart(HistoryRequest *r)
     switch (r.call)
     {
     case HUB_CALL_COPY_RATES_RANGE:
-        count = (int)Earliest(HUB_PART_BYTES / HUB_RATES_SIZE, rows - r.sent);
+        body.I64(r.present);
+        body.I64(r.servedThrough);
+        body.U32(0);
+        count = (int)Earliest((HUB_PART_BYTES - 20) / HUB_RATES_SIZE, rows - r.sent);
         body.Rows(r.rates, r.sent, count);
         break;
     case HUB_CALL_COPY_TICKS_RANGE:
-        count = (int)Earliest(HUB_PART_BYTES / HUB_TICK_SIZE, rows - r.sent);
+    {
+        count = (int)Earliest((HUB_PART_BYTES - 20) / (HUB_TICK_SIZE + 8), rows - r.sent);
+        long minutes[];
+        for (int i = r.sent; i < r.sent + count; i++)
+        {
+            const long minute = r.ticks[i].time_msc / MINUTE_MS * MINUTE_SECONDS;
+            while (r.generatedCursor < ArraySize(r.generatedMinutes)
+                   && r.generatedMinutes[r.generatedCursor] < minute)
+                r.generatedCursor++;
+            const int n = ArraySize(minutes);
+            if (r.generatedCursor < ArraySize(r.generatedMinutes)
+                && r.generatedMinutes[r.generatedCursor] == minute
+                && (n == 0 || minutes[n - 1] != minute))
+            {
+                ArrayResize(minutes, n + 1);
+                minutes[n] = minute;
+            }
+        }
+        body.I64(r.present);
+        body.I64(r.servedThrough);
+        body.U32((uint)ArraySize(minutes));
+        for (int i = 0; i < ArraySize(minutes); i++)
+            body.I64(minutes[i]);
         body.Rows(r.ticks, r.sent, count);
         break;
+    }
     case HUB_CALL_RANGES:
         count = rows;
         WriteRanges(body, r);
@@ -3012,24 +2964,20 @@ bool SendRowsPart(HistoryRequest *r)
     return last;
 }
 
-// Starts the request's answer: its first part now, and any after it one per timer pass, so no pass
-// waits on them.
+// Starts the request's answer: the read credits its first part, which a timer pass sends.
 void StartAnswer(HistoryRequest *r, const HistoryRun &run)
 {
     r.answering = true;
     r.lastError = run.lastError;
     PrintFormat("ticks: request %I64u, %s: %d rows", r.id, Described(r), RowCount(r));
-    if (SendRowsPart(r))
-        DropHistory(r);
 }
 
-// Runs the request — the symbol's measurement first, then its reads — and acts on where the run
-// ends: answers syncing or the failure, or starts the answer.
+// Completes every eligible chunk before publishing the first answer part.
 void Evaluate(HistoryRequest *r)
 {
     HistoryRun run;
-    MeasureSymbol(r, run);
-    if (run.Going())
+    r.present = (long)TimeCurrent();
+    if (SelectSymbol(r, run))
     {
         switch (r.call)
         {
@@ -3044,19 +2992,28 @@ void Evaluate(HistoryRequest *r)
             break;
         }
     }
-    switch (run.state)
+    if (r.cancelled)
     {
-    case RUN_UNPROVEN:
-        AnswerSyncing(r, run.why, run.told, run.error);
-        break;
-    case RUN_FAILED:
-        PrintFormat("ticks: request %I64u, %s: %s", r.id, Described(r), run.why);
-        SendError(r.id, HUB_ERROR_EA_ERROR, run.why, run.error);
+        PrintFormat("ticks: request %I64u, %s: cancelled", r.id, Described(r));
+        SendCancelled(r.id);
         DropHistory(r);
-        break;
-    case RUN_GOING:
-        StartAnswer(r, run);
-        break;
+    }
+    else
+    {
+        switch (run.state)
+        {
+        case RUN_UNPROVEN:
+            AnswerSyncing(r, run.why, run.error);
+            break;
+        case RUN_FAILED:
+            PrintFormat("ticks: request %I64u, %s: %s", r.id, Described(r), run.why);
+            SendError(r.id, HUB_ERROR_EA_ERROR, run.why, run.error);
+            DropHistory(r);
+            break;
+        case RUN_GOING:
+            StartAnswer(r, run);
+            break;
+        }
     }
 }
 
@@ -3083,7 +3040,7 @@ void StartHistory(const ulong requestId, const ENUM_HUB_CALL call, RequestArgume
         r.symbol = arguments.String(HUB_ARG_RANGES_SYMBOL);
         break;
     }
-    const long now = (long)TimeTradeServer();
+    const long now = (long)TimeTradeServer() * SECOND_NS;
     string series = "";
     // A ranges request has no window: its zero bounds pass the window's checks.
     if (r.symbol != _Symbol)
@@ -3118,59 +3075,116 @@ void StartHistory(const ulong requestId, const ENUM_HUB_CALL call, RequestArgume
         const int n = ArraySize(g_history);
         ArrayResize(g_history, n + 1);
         g_history[n] = r;
-        r.busyAt = GetTickCount64();
-        SendBusy(r.id, HUB_HISTORY_BUSY_S);
-        PrintFormat("ticks: request %I64u, %s: busy for %d s", r.id, Described(r),
-                    HUB_HISTORY_BUSY_S);
+        PrintFormat("ticks: request %I64u, %s: queued", r.id, Described(r));
     }
 }
 
-// Sends each answering request's next part; once none is answering, runs the oldest request not yet
-// run, which may hold this pass for minutes; then renews every busy that falls due.
+// Sends one part of the next answering request in turn whose credit stands, then runs the oldest
+// request not yet run, beside any answer awaiting its credit; a run may hold this pass for minutes
+// under its per-call busies.
 void ServeHistory()
 {
-    for (int i = ArraySize(g_history) - 1; i >= 0; i--)
+    const int requests = ArraySize(g_history);
+    for (int k = 0; k < requests; k++)
     {
+        const int i = (g_historyTurn + k) % requests;
         HistoryRequest *r = g_history[i];
-        if (r.answering && SendRowsPart(r))
-            DropHistory(r);
+        if (r.answering && !r.awaiting)
+        {
+            if (SendRowsPart(r))
+            {
+                DropHistory(r);
+                g_historyTurn = i;
+            }
+            else
+            {
+                r.awaiting = true;
+                g_historyTurn = i + 1;
+            }
+            break;
+        }
     }
-    bool answering = false;
     HistoryRequest *next = NULL;
-    for (int i = 0; i < ArraySize(g_history); i++)
-    {
-        if (g_history[i].answering)
-            answering = true;
-        else if (next == NULL)
+    for (int i = 0; i < ArraySize(g_history) && next == NULL; i++)
+        if (!g_history[i].answering)
             next = g_history[i];
-    }
-    if (!answering && next != NULL)
+    if (next != NULL)
     {
         next.startedAt = GetTickCount64();
+        g_running = next;
         Evaluate(next);
+        g_running = NULL;
     }
-    RenewEveryBusy(GetTickCount64());
+}
+
+// Takes the hub's credit for the part after the one its consumer confirmed.
+void OnReceipt(const ulong requestId, BinaryReader &reader)
+{
+    const uint part = reader.U32();
+    const int queued = QueuedIndex(requestId);
+    HistoryRequest *history = NULL;
+    for (int i = 0; i < ArraySize(g_history) && history == NULL; i++)
+        if (g_history[i].id == requestId)
+            history = g_history[i];
+    if (!reader.Done())
+        Print("ticks: a receipt frame out of its layout");
+    else if (queued >= 0 && g_queued[queued].awaiting && part + 1 == g_queued[queued].part)
+        g_queued[queued].awaiting = false;
+    else if (history != NULL && history.awaiting && part + 1 == history.part)
+        history.awaiting = false;
+    else
+        PrintFormat("ticks: a credit for part %u of request %I64u, which awaits none", part,
+                    requestId);
+}
+
+// Frees a cancelled request and answers the cancel: at once, or for the one running once its run
+// unwinds. A request already answered in full is no longer held, and its cancel goes unanswered.
+void OnCancel(const ulong requestId, BinaryReader &reader)
+{
+    const int queued = QueuedIndex(requestId);
+    HistoryRequest *history = NULL;
+    for (int i = 0; i < ArraySize(g_history) && history == NULL; i++)
+        if (g_history[i].id == requestId)
+            history = g_history[i];
+    if (!reader.Done())
+    {
+        Print("ticks: a cancel frame out of its layout");
+    }
+    else if (queued >= 0)
+    {
+        DropQueued(queued);
+        SendCancelled(requestId);
+    }
+    else if (history != NULL && history == g_running)
+    {
+        history.cancelled = true;
+    }
+    else if (history != NULL)
+    {
+        DropHistory(history);
+        SendCancelled(requestId);
+    }
 }
 
 // ── Transactions, as the trade_transaction frame and an outcome carry them ───────────────────────
 
-// The symbol a transaction is of: its request's for a request transaction, whose own symbol MQL5
-// leaves unfilled.
-string TransactionSymbol(const MqlTradeTransaction &trans, const MqlTradeRequest &request)
+// Keeps a REQUEST transaction in its symbol's outcome ring, which it starts when it is the first to
+// name the symbol.
+void RecordOutcome(const string symbol, const uint requestId, BinaryWriter &frame)
 {
-    if (trans.type == TRADE_TRANSACTION_REQUEST)
-        return request.symbol;
-    else
-        return trans.symbol;
-}
-
-void RecordOutcome(const uint requestId, BinaryWriter &frame)
-{
-    g_outcomes[g_outcomeNext].requestId = requestId;
-    frame.Slice(HUB_HEADER_SIZE, frame.Size() - HUB_HEADER_SIZE, g_outcomes[g_outcomeNext].record);
-    g_outcomeNext = (g_outcomeNext + 1) % OUTCOME_RING;
-    if (g_outcomesHeld < OUTCOME_RING)
-        g_outcomesHeld++;
+    OutcomeRing *ring = RingOf(symbol);
+    if (ring == NULL)
+    {
+        ring = new OutcomeRing(symbol);
+        const int n = ArraySize(g_outcomeRings);
+        ArrayResize(g_outcomeRings, n + 1, 64);
+        g_outcomeRings[n] = ring;
+    }
+    ring.outcomes[ring.next].requestId = requestId;
+    frame.Slice(HUB_HEADER_SIZE, frame.Size() - HUB_HEADER_SIZE, ring.outcomes[ring.next].record);
+    ring.next = (ring.next + 1) % OUTCOME_RING;
+    if (ring.held < OUTCOME_RING)
+        ring.held++;
 }
 
 // ── The wanted streams ───────────────────────────────────────────────────────────────────────────
@@ -3194,6 +3208,7 @@ void ClearWanted()
 ENUM_TICK_CURSOR_STATE CountCursor(const long cursorMsc, int &cursorCount)
 {
     MqlTick ticks[];
+    SendBusy(BUSY_COPY_TICKS_S);
     ResetLastError();
     const int copied = CopyTicksRange(_Symbol, ticks, COPY_TICKS_INFO, (ulong)cursorMsc,
                                       (ulong)cursorMsc);
@@ -3220,10 +3235,7 @@ void StartCursor()
     else
         g_tickCursorMsc = (long)TimeTradeServer() * 1000;
     g_tickCursorCount = 0;
-    g_tickCursorState = CountCursor(g_tickCursorMsc, g_tickCursorCount);
-    if (g_tickCursorState == CURSOR_COUNT_PENDING)
-        PrintFormat("ticks: '%s' count pending at %I64d: error %d; publication paused", _Symbol,
-                    g_tickCursorMsc, GetLastError());
+    g_tickCursorState = CURSOR_COUNT_PENDING;
 }
 
 // Take the hub's wanted streams for the symbol: start the tick cursor when its ticks become wanted,
@@ -3244,9 +3256,14 @@ void ApplyWanted(const bool wantTicks, const ENUM_TIMEFRAMES &timeframes[])
         ArrayResize(barOpens, n + 1);
         barTimeframes[n] = timeframes[i];
         if (known >= 0)
+        {
             barOpens[n] = g_barOpens[known];
+        }
         else
+        {
+            SendBusy(BUSY_COPY_RATES_S);
             barOpens[n] = iTime(_Symbol, timeframes[i], 0);
+        }
     }
     ArraySwap(g_barTimeframes, barTimeframes);
     ArraySwap(g_barOpens, barOpens);
@@ -3256,10 +3273,43 @@ void ApplyWanted(const bool wantTicks, const ENUM_TIMEFRAMES &timeframes[])
 
 // ── The spawner's charts ─────────────────────────────────────────────────────────────────────────
 
-// The comment an EA sets on its chart, by which the spawner finds the chart of a role and symbol.
+// The chart comment is for the terminal GUI; identification reads terminal globals.
 string Marker(const ENUM_CHART_ROLE role)
 {
     return MQLInfoString(MQL_PROGRAM_NAME) + " " + ChartRoleName(role);
+}
+
+void ReadChartMarkers()
+{
+    ArrayResize(g_chartMarkers, 0);
+    const int total = GlobalVariablesTotal();
+    for (int i = 0; i < total; i++)
+    {
+        const string name = GlobalVariableName(i);
+        if (StringFind(name, "mt5c|") != 0)
+            continue;
+        const int separator = StringFind(name, "|", 5);
+        if (separator < 0)
+            continue;
+        double role;
+        if (GlobalVariableGet(name, role))
+        {
+            const int n = ArraySize(g_chartMarkers);
+            ArrayResize(g_chartMarkers, n + 1);
+            g_chartMarkers[n].chart = StringToInteger(StringSubstr(name, 5, separator - 5));
+            g_chartMarkers[n].role = (ENUM_CHART_ROLE)(int)role;
+            g_chartMarkers[n].symbol = StringSubstr(name, separator + 1);
+            g_chartMarkers[n].name = name;
+        }
+    }
+}
+
+int ChartMarkerIndex(const long chart)
+{
+    for (int i = 0; i < ArraySize(g_chartMarkers); i++)
+        if (g_chartMarkers[i].chart == chart)
+            return i;
+    return -1;
 }
 
 // The open positions and pending orders the account holds on the symbol.
@@ -3275,28 +3325,6 @@ void CountHoldings(const string symbol, int &positions, int &orders)
             orders++;
 }
 
-// The chart of the symbol whose comment marks the role, its EA running or gone, other than one the
-// spawner closed; -1 when none.
-long MarkedChart(const ENUM_CHART_ROLE role, const string symbol)
-{
-    long chart = ChartFirst();
-    while (chart != -1)
-    {
-        if (!IsClosing(chart) && ChartSymbol(chart) == symbol
-            && ChartGetString(chart, CHART_COMMENT) == Marker(role))
-            return chart;
-        chart = ChartNext(chart);
-    }
-    return -1;
-}
-
-bool RunsThisEa(const long chart)
-{
-    string expert;
-    return ChartGetString(chart, CHART_EXPERT_NAME, expert)
-           && expert == MQLInfoString(MQL_PROGRAM_NAME);
-}
-
 // The index of the chart the spawner opened for the role and symbol, or -1.
 int OpenedIndex(const ENUM_CHART_ROLE role, const string symbol)
 {
@@ -3306,15 +3334,62 @@ int OpenedIndex(const ENUM_CHART_ROLE role, const string symbol)
     return -1;
 }
 
-void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string symbol)
+void RememberKnownChart(const long chart, const string symbol)
 {
+    for (int i = 0; i < ArraySize(g_knownCharts); i++)
+    {
+        if (g_knownCharts[i] == chart)
+        {
+            g_knownSymbols[i] = symbol;
+            return;
+        }
+    }
+    Push(g_knownCharts, chart);
+    Push(g_knownSymbols, symbol);
+}
+
+void ForgetKnownChart(const long chart)
+{
+    ForgetOpened(chart);
+    for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
+        if (g_strayCharts[i] == chart)
+            ArrayRemove(g_strayCharts, i, 1);
+    for (int i = ArraySize(g_knownCharts) - 1; i >= 0; i--)
+    {
+        if (g_knownCharts[i] == chart)
+        {
+            ArrayRemove(g_knownCharts, i, 1);
+            ArrayRemove(g_knownSymbols, i, 1);
+        }
+    }
+}
+
+void RememberOpened(const long chart, const ENUM_CHART_ROLE role, const string symbol,
+                    const ulong templateRound = 0, const ulong templateAt = 0)
+{
+    RememberKnownChart(chart, symbol);
+    if (g_cleanupPhase == CLEANUP_CHARTS)
+        Push(g_listedThisRound, chart);
+    for (int i = 0; i < ArraySize(g_openedCharts); i++)
+    {
+        if (g_openedCharts[i] == chart)
+        {
+            g_openedTemplateRounds[i] = templateRound;
+            g_openedTemplateAt[i] = templateAt;
+            return;
+        }
+    }
     const int n = ArraySize(g_openedCharts);
     ArrayResize(g_openedCharts, n + 1);
     ArrayResize(g_openedRoles, n + 1);
     ArrayResize(g_openedSymbols, n + 1);
+    ArrayResize(g_openedTemplateRounds, n + 1);
+    ArrayResize(g_openedTemplateAt, n + 1);
     g_openedCharts[n] = chart;
     g_openedRoles[n] = role;
     g_openedSymbols[n] = symbol;
+    g_openedTemplateRounds[n] = templateRound;
+    g_openedTemplateAt[n] = templateAt;
 }
 
 void ForgetOpened(const long chart)
@@ -3326,33 +3401,25 @@ void ForgetOpened(const long chart)
             ArrayRemove(g_openedCharts, i, 1);
             ArrayRemove(g_openedRoles, i, 1);
             ArrayRemove(g_openedSymbols, i, 1);
+            ArrayRemove(g_openedTemplateRounds, i, 1);
+            ArrayRemove(g_openedTemplateAt, i, 1);
         }
     }
 }
 
-// Forgets the charts the spawner opened that are closed: a closed chart's symbol reads empty.
-void ForgetClosedCharts()
-{
-    for (int i = ArraySize(g_openedCharts) - 1; i >= 0; i--)
-    {
-        if (ChartSymbol(g_openedCharts[i]) != g_openedSymbols[i])
-        {
-            ArrayRemove(g_openedCharts, i, 1);
-            ArrayRemove(g_openedRoles, i, 1);
-            ArrayRemove(g_openedSymbols, i, 1);
-        }
-    }
-}
-
-void RememberClosing(const long chart, const string symbol)
+void RememberClosing(const long chart, const string symbol, const int role = -1)
 {
     const int n = ArraySize(g_closingCharts);
     ArrayResize(g_closingCharts, n + 1);
+    ArrayResize(g_closingRoles, n + 1);
     ArrayResize(g_closingSymbols, n + 1);
     ArrayResize(g_closingSince, n + 1);
+    ArrayResize(g_closingGateReleased, n + 1);
     g_closingCharts[n] = chart;
+    g_closingRoles[n] = role;
     g_closingSymbols[n] = symbol;
     g_closingSince[n] = GetTickCount64();
+    g_closingGateReleased[n] = false;
 }
 
 bool IsClosing(const long chart)
@@ -3367,7 +3434,7 @@ bool IsClosing(const long chart)
 bool HasClosingChart(const string symbol)
 {
     for (int i = 0; i < ArraySize(g_closingSymbols); i++)
-        if (g_closingSymbols[i] == symbol)
+        if (g_closingSymbols[i] == symbol && !g_closingGateReleased[i])
             return true;
     return false;
 }
@@ -3387,12 +3454,13 @@ bool Listed(const long chart)
 void ForgetClosing(const int index)
 {
     ArrayRemove(g_closingCharts, index, 1);
+    ArrayRemove(g_closingRoles, index, 1);
     ArrayRemove(g_closingSymbols, index, 1);
     ArrayRemove(g_closingSince, index, 1);
+    ArrayRemove(g_closingGateReleased, index, 1);
 }
 
-// Forget each chart the spawner closed once the terminal no longer lists it, or, still listed,
-// CHART_CLOSE_GONE_SECONDS after its close
+// A slow teardown releases its symbol's open gate without making the chart inspectable.
 void ForgetGoneClosing()
 {
     const ulong now = GetTickCount64();
@@ -3400,13 +3468,17 @@ void ForgetGoneClosing()
     {
         if (!Listed(g_closingCharts[i]))
         {
+            ForgetKnownChart(g_closingCharts[i]);
+            if (!Holds(g_goneSymbols, g_closingSymbols[i]))
+                Push(g_goneSymbols, g_closingSymbols[i]);
             ForgetClosing(i);
         }
-        else if (now - g_closingSince[i] >= (ulong)CHART_CLOSE_GONE_SECONDS * 1000)
+        else if (!g_closingGateReleased[i]
+                 && now - g_closingSince[i] >= (ulong)CHART_CLOSE_GONE_SECONDS * 1000)
         {
             PrintFormat("ticks: chart %I64d of '%s' is still listed %d s after its close",
                         g_closingCharts[i], g_closingSymbols[i], CHART_CLOSE_GONE_SECONDS);
-            ForgetClosing(i);
+            g_closingGateReleased[i] = true;
         }
     }
 }
@@ -3420,11 +3492,49 @@ bool OpenedChart(const long chart)
     return false;
 }
 
-// Whether the connector holds the chart: the spawner's own, one it opened for the hub and has not
-// closed, or one running the EA, whose idleness the hub judges.
+// Ownership is recorded at template submission or by the cursor's marker identification.
 bool Allocated(const long chart)
 {
-    return chart == ChartID() || OpenedChart(chart) || RunsThisEa(chart);
+    return chart == ChartID() || OpenedChart(chart);
+}
+
+bool KnownStray(const long chart)
+{
+    for (int i = 0; i < ArraySize(g_strayCharts); i++)
+        if (g_strayCharts[i] == chart)
+            return true;
+    return false;
+}
+
+long UnallocatedChart(const string symbol)
+{
+    for (int i = 0; i < ArraySize(g_strayCharts); i++)
+    {
+        const long chart = g_strayCharts[i];
+        bool templateFailed = false;
+        for (int j = 0; j < ArraySize(g_templateFailedCharts) && !templateFailed; j++)
+            templateFailed = g_templateFailedCharts[j] == chart;
+        if (!templateFailed && !Allocated(chart) && !IsClosing(chart) && !Swept(chart))
+            for (int j = 0; j < ArraySize(g_knownCharts); j++)
+                if (g_knownCharts[j] == chart && g_knownSymbols[j] == symbol && Listed(chart))
+                    return chart;
+    }
+    return -1;
+}
+
+bool IdentifyChart(const long chart, const string symbol)
+{
+    const int marker = ChartMarkerIndex(chart);
+    if (marker >= 0)
+    {
+        RememberOpened(chart, g_chartMarkers[marker].role, g_chartMarkers[marker].symbol);
+        PrintFormat("ticks: chart %I64d identified as the %s chart of '%s'", chart,
+                    ChartRoleName(g_chartMarkers[marker].role), g_chartMarkers[marker].symbol);
+        return true;
+    }
+    Push(g_strayCharts, chart);
+    PrintFormat("ticks: chart %I64d identified as the unallocated chart of '%s'", chart, symbol);
+    return true;
 }
 
 bool Seen(const long chart)
@@ -3461,6 +3571,14 @@ void Push(string &values[], const string value)
 // Forgets the swept charts the terminal no longer lists, since it may reuse an id.
 void KeepListed(const long &listed[])
 {
+    for (int i = 0; i < ArraySize(g_chartMarkers); i++)
+    {
+        bool found = false;
+        for (int j = 0; j < ArraySize(listed) && !found; j++)
+            found = listed[j] == g_chartMarkers[i].chart;
+        if (!found)
+            GlobalVariableDel(g_chartMarkers[i].name);
+    }
     for (int i = ArraySize(g_sweptCharts) - 1; i >= 0; i--)
     {
         bool found = false;
@@ -3469,20 +3587,27 @@ void KeepListed(const long &listed[])
         if (!found)
             ArrayRemove(g_sweptCharts, i, 1);
     }
+    for (int i = ArraySize(g_knownCharts) - 1; i >= 0; i--)
+    {
+        bool found = false;
+        for (int j = 0; j < ArraySize(listed) && !found; j++)
+            found = listed[j] == g_knownCharts[i];
+        if (!found)
+            ForgetKnownChart(g_knownCharts[i]);
+    }
 }
 
 void CloseUnallocated(const long chart, const string symbol)
 {
+    g_chartCloseUsed = true;
     Push(g_sweptCharts, chart);
-    // Read ahead of the close: a synchronous chart call on a chart being torn down blocks the EA.
-    string expert;
-    ChartGetString(chart, CHART_EXPERT_NAME, expert);
-    const ENUM_TIMEFRAMES period = ChartPeriod(chart);
+    PrintFormat("ticks: closing the unallocated chart of '%s' (chart %I64d)", symbol, chart);
+    SendBusy(BUSY_TERMINAL_CALL_S);
     if (ChartClose(chart))
     {
         RememberClosing(chart, symbol);
-        PrintFormat("ticks: closed chart %I64d of '%s' %s, which the connector has not allocated "
-                    "(expert '%s')", chart, symbol, EnumToString(period), expert);
+        PrintFormat("ticks: closed chart %I64d of '%s', which the connector has not allocated",
+                    chart, symbol);
     }
     else
     {
@@ -3491,132 +3616,318 @@ void CloseUnallocated(const long chart, const string symbol)
     }
 }
 
-// Closes every listed chart the connector has not allocated, each once and only when an earlier
-// sighting pass found it so; a sighting pass also records what it found unallocated. Leaves the
-// symbols of the allocated charts in allocated[]. A chart being torn down, or closed by the sweep
-// and still listed, is passed over before any read of it.
-void SweepCharts(string &allocated[], const bool sighting)
+bool WaitingOpen(const string symbol)
 {
-    ForgetClosedCharts();
-    long listed[];
-    long unallocated[];
-    long chart = ChartFirst();
-    while (chart != -1)
-    {
-        Push(listed, chart);
-        if (!IsClosing(chart) && !Swept(chart))
-        {
-            const string symbol = ChartSymbol(chart);
-            if (symbol == "")
-            {
-                // A chart that no longer exists answers an empty symbol.
-            }
-            else if (Allocated(chart))
-            {
-                Push(allocated, symbol);
-            }
-            else
-            {
-                Push(unallocated, chart);
-                if (Seen(chart))
-                    CloseUnallocated(chart, symbol);
-            }
-        }
-        chart = ChartNext(chart);
-    }
-    if (sighting)
-        ArraySwap(g_unallocatedSeen, unallocated);
-    KeepListed(listed);
+    for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+        if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && g_chartFrameSymbols[i] == symbol)
+            return true;
+    return false;
 }
 
-// Takes out of Market Watch every visible symbol no allocated chart has, when the terminal lets it:
-// a symbol with open positions or pending orders, and one whose chart is still being torn down,
-// stay and are reported once per spell.
-void SweepMarketWatch(const string &allocated[])
+void ForgetReported(string &values[], const string symbol)
 {
-    string held[];
-    string refused[];
-    for (int i = SymbolsTotal(true) - 1; i >= 0; i--)
+    for (int i = ArraySize(values) - 1; i >= 0; i--)
+        if (values[i] == symbol)
+            ArrayRemove(values, i, 1);
+}
+
+void CleanupSymbol(const string symbol)
+{
+    if (SymbolInfoInteger(symbol, SYMBOL_VISIBLE) == 0)
+        return;
+    if (HasClosingChart(symbol) || WaitingOpen(symbol) || Holds(g_knownSymbols, symbol))
+        return;
+    int positions = 0;
+    int orders = 0;
+    CountHoldings(symbol, positions, orders);
+    if (positions > 0 || orders > 0)
     {
-        const string symbol = SymbolName(i, true);
-        if (Holds(allocated, symbol) || HasClosingChart(symbol)
-            || SymbolInfoInteger(symbol, SYMBOL_VISIBLE) == 0)
-            continue;
-        int positions = 0;
-        int orders = 0;
-        CountHoldings(symbol, positions, orders);
-        if (positions > 0 || orders > 0)
+        Push(g_heldThisRound, symbol);
+        if (!Holds(g_heldReported, symbol))
         {
-            Push(held, symbol);
-            if (!Holds(g_heldReported, symbol))
-                PrintFormat("ticks: '%s' stays in Market Watch: %d open positions, %d pending "
-                            "orders", symbol, positions, orders);
+            Push(g_heldReported, symbol);
+            PrintFormat("ticks: '%s' stays in Market Watch: %d open positions, %d pending "
+                        "orders", symbol, positions, orders);
         }
-        else if (SymbolSelect(symbol, false))
+    }
+    else if (!g_deselectUsed)
+    {
+        g_deselectUsed = true;
+        ForgetReported(g_heldReported, symbol);
+        SendBusy(BUSY_TERMINAL_CALL_S);
+        if (SymbolSelect(symbol, false))
         {
+            ForgetReported(g_refusedReported, symbol);
             PrintFormat("ticks: took '%s' out of Market Watch", symbol);
         }
         else
         {
-            Push(refused, symbol);
+            Push(g_refusedThisRound, symbol);
             if (!Holds(g_refusedReported, symbol))
+            {
+                Push(g_refusedReported, symbol);
                 PrintFormat("ticks: '%s' stays in Market Watch: SymbolSelect refused it: %d",
                             symbol, GetLastError());
+            }
         }
     }
-    ArraySwap(g_heldReported, held);
-    ArraySwap(g_refusedReported, refused);
 }
 
-// Charts first: the terminal refuses to take a symbol out of Market Watch while its chart is open.
+// An absent marker warrants retry only after startup and a full round begun after the apply.
+int CursorTemplateRetry()
+{
+    if (g_cleanupPhase != CLEANUP_CHARTS || !g_cleanupStarted || g_cleanupChart == -1
+        || IsClosing(g_cleanupChart) || Swept(g_cleanupChart))
+        return -1;
+    for (int i = 0; i < ArraySize(g_openedCharts); i++)
+    {
+        if (g_openedCharts[i] == g_cleanupChart
+            && g_openedRoles[i] != ROLE_SPAWNER
+            && g_openedTemplateRounds[i] + 1 < g_cleanupRound
+            && GetTickCount64() - g_openedTemplateAt[i] >= (ulong)CHART_EA_STARTUP_S * 1000)
+        {
+            if (ChartMarkerIndex(g_cleanupChart) < 0)
+                return i;
+        }
+    }
+    return -1;
+}
+
+bool InspectChart(const long chart)
+{
+    if (IsClosing(chart) || Swept(chart) || Allocated(chart))
+        return true;
+    for (int i = 0; i < ArraySize(g_unreadCharts); i++)
+        if (g_unreadCharts[i] == chart)
+            return true;
+    g_cleanupReportRound = true;
+    int known = -1;
+    for (int i = 0; i < ArraySize(g_knownCharts); i++)
+        if (g_knownCharts[i] == chart)
+            known = i;
+    bool identified = KnownStray(chart);
+    if (!identified)
+    {
+        if (known < 0)
+        {
+            SendBusy(BUSY_TERMINAL_CALL_S);
+            ResetLastError();
+            const string symbol = ChartSymbol(chart);
+            if (symbol != "")
+            {
+                PrintFormat("ticks: chart %I64d reads as '%s'", chart, symbol);
+                RememberKnownChart(chart, symbol);
+                return false;
+            }
+        }
+        else
+        {
+            identified = IdentifyChart(chart, g_knownSymbols[known]);
+        }
+        if (!identified)
+        {
+            g_identifyFailures++;
+            if (g_identifyFailures == 3)
+            {
+                Push(g_unreadCharts, chart);
+                PrintFormat("ticks: leaving chart %I64d unread after three failed reads: %d",
+                            chart, GetLastError());
+                return true;
+            }
+            return false;
+        }
+    }
+    if (KnownStray(chart))
+    {
+        Push(g_unallocatedThisRound, chart);
+        if (Seen(chart) && !g_chartCloseUsed && !WaitingOpen(g_knownSymbols[known]))
+            CloseUnallocated(chart, g_knownSymbols[known]);
+    }
+    return true;
+}
+
+// One terminal item per pass; a close and a deselect have independent budgets.
 void Sweep()
 {
-    string allocated[];
-    SweepCharts(allocated, true);
-    SweepMarketWatch(allocated);
+    if (ArraySize(g_goneSymbols) > 0)
+    {
+        const string symbol = g_goneSymbols[0];
+        ArrayRemove(g_goneSymbols, 0, 1);
+        CleanupSymbol(symbol);
+    }
+    if (g_cleanupPhase == CLEANUP_CHARTS)
+    {
+        if (!g_cleanupStarted)
+        {
+            g_cleanupRound++;
+            ReadChartMarkers();
+            g_cleanupChart = ChartFirst();
+            g_cleanupStarted = true;
+            g_cleanupListed = 0;
+            if (ArraySize(g_strayCharts) > 0)
+                g_cleanupReportRound = true;
+        }
+        if (g_cleanupChart == -1)
+        {
+            for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+            {
+                if (g_chartFrameRounds[i] > 1)
+                    g_chartFrameRounds[i]--;
+                else if (g_chartFrameRounds[i] == 1)
+                    g_chartFrameRounds[i] = -1;
+            }
+            ArraySwap(g_unallocatedSeen, g_unallocatedThisRound);
+            ArrayResize(g_unallocatedThisRound, 0);
+            ArrayResize(g_unreadCharts, 0);
+            KeepListed(g_listedThisRound);
+            ArrayResize(g_listedThisRound, 0);
+            g_cleanupPhase = CLEANUP_SYMBOLS;
+            g_cleanupSymbol = SymbolsTotal(true) - 1;
+            ArrayResize(g_heldThisRound, 0);
+            ArrayResize(g_refusedThisRound, 0);
+        }
+        else
+        {
+            const long chart = g_cleanupChart;
+            if (InspectChart(chart))
+            {
+                g_cleanupListed++;
+                g_cleanupChart = ChartNext(chart);
+                Push(g_listedThisRound, chart);
+                g_identifyFailures = 0;
+            }
+        }
+    }
+    else if (g_cleanupSymbol >= 0)
+    {
+        const string symbol = SymbolName(g_cleanupSymbol, true);
+        g_cleanupSymbol--;
+        if (symbol != "")
+            CleanupSymbol(symbol);
+    }
+    else
+    {
+        ArraySwap(g_heldReported, g_heldThisRound);
+        ArraySwap(g_refusedReported, g_refusedThisRound);
+        if (g_cleanupReportRound)
+            PrintFormat("ticks: cursor round complete: %d charts listed", g_cleanupListed);
+        g_cleanupReportRound = false;
+        g_cleanupPhase = CLEANUP_CHARTS;
+        g_cleanupStarted = false;
+    }
 }
 
 // The template that attaches the EA in the role.
 string TemplateOf(const ENUM_CHART_ROLE role)
 {
-    if (role == ROLE_HISTORY)
+    if (role == ROLE_ACCOUNT)
+        return AccountTemplate;
+    else if (role == ROLE_HISTORY)
         return HistoryTemplate;
+    else if (role == ROLE_EXECUTION)
+        return ExecutionTemplate;
     else
         return ChartTemplate;
 }
 
-// Have a chart of the role and symbol open, and tell the hub whether one is: a chart whose EA is
-// gone takes its template again, and a chart the spawner opened is loading its EA, so the open is
-// idempotent
-void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
+bool ApplyChartTemplate(const long chart, const ENUM_CHART_ROLE role, const string symbol,
+                        int &error)
 {
-    ForgetClosedCharts();
-    const long marked = MarkedChart(role, symbol);
-    // The MQL5 call that failed, empty while a chart of the role and symbol is open, and its error.
-    string failing = "";
-    int error = 0;
-    if (marked >= 0 && RunsThisEa(marked))
+    ResetLastError();
+    const ulong templateAt = GetTickCount64();
+    const bool applied = ChartApplyTemplate(chart, TemplateOf(role));
+    error = GetLastError();
+    ObserveStep(PASS_TEMPLATE_APPLY, templateAt);
+    if (!applied)
     {
-        PrintFormat("ticks: the %s chart of '%s' already runs", ChartRoleName(role), symbol);
+        ForgetOpened(chart);
+        Push(g_templateFailedCharts, chart);
+        Push(g_templateFailedSymbols, symbol);
+        RememberKnownChart(chart, symbol);
+        if (!KnownStray(chart))
+            Push(g_strayCharts, chart);
+        g_cleanupReportRound = true;
     }
-    else if (marked >= 0)
+    else
     {
-        ResetLastError();
-        if (ChartApplyTemplate(marked, TemplateOf(role)))
+        RememberOpened(chart, role, symbol, g_cleanupRound, GetTickCount64());
+        for (int i = ArraySize(g_strayCharts) - 1; i >= 0; i--)
+            if (g_strayCharts[i] == chart)
+                ArrayRemove(g_strayCharts, i, 1);
+    }
+    return applied;
+}
+
+bool CreateChart(const ENUM_CHART_ROLE role, const string symbol, const long unallocated,
+                 ENUM_CHART_OPEN_CALL &failing, int &error)
+{
+    long chart = unallocated;
+    if (chart < 0)
+    {
+        if (role == ROLE_HISTORY)
         {
-            RememberOpened(marked, role, symbol);
-            PrintFormat("ticks: the %s chart of '%s' takes its template again", ChartRoleName(role),
-                        symbol);
+            // Blocking preparation may have left a publisher or withdrawal unread.
+            ReadHub();
+            const int selected = NextChartOpen();
+            if (selected < 0 || g_chartFrameRoles[selected] != role
+                || g_chartFrameSymbols[selected] != symbol)
+                return false;
+        }
+        SendBusy(BUSY_TERMINAL_CALL_S);
+        ResetLastError();
+        const ulong openedAt = GetTickCount64();
+        chart = ChartOpen(symbol, PERIOD_M1);
+        error = GetLastError();
+        ObserveStep(PASS_CHART_OPEN, openedAt);
+    }
+    if (chart == 0)
+    {
+        failing = OPEN_CALL_CHART_OPEN;
+    }
+    else
+    {
+        if (unallocated < 0)
+            g_limitRefusedAt = 0;
+        if (!ApplyChartTemplate(chart, role, symbol, error))
+        {
+            failing = OPEN_CALL_TEMPLATE;
         }
         else
         {
-            failing = "ChartApplyTemplate";
-            error = GetLastError();
+            if (unallocated >= 0)
+                PrintFormat("ticks: adopted chart %I64d as the %s chart of '%s'", chart,
+                            ChartRoleName(role), symbol);
+            else
+                PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
         }
     }
-    else if (OpenedIndex(role, symbol) >= 0)
+    return true;
+}
+
+bool OpenChart(const ENUM_CHART_ROLE role, const string symbol, int &rounds)
+{
+    int opened = OpenedIndex(role, symbol);
+    if (opened >= 0 && !Listed(g_openedCharts[opened]))
+    {
+        ForgetKnownChart(g_openedCharts[opened]);
+        opened = -1;
+    }
+    const uint count = ChartCount();
+    ENUM_CHART_OPEN_CALL failing = OPEN_CALL_NONE;
+    int error = 0;
+    long unallocated = -1;
+    if (opened < 0)
+        unallocated = UnallocatedChart(symbol);
+    if (rounds > 0 && opened < 0 && unallocated < 0)
+        return false;
+    if (opened >= 0)
     {
         PrintFormat("ticks: the %s chart of '%s' is loading its EA", ChartRoleName(role), symbol);
+    }
+    else if (unallocated < 0 && count >= CHARTS_MAX)
+    {
+        failing = OPEN_CALL_LIMIT;
+        error = ERR_CHART_CANNOT_OPEN;
     }
     else
     {
@@ -3624,49 +3935,70 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
         ResetLastError();
         if (!SymbolExist(symbol, custom))
         {
-            failing = "SymbolExist";
+            failing = OPEN_CALL_SYMBOL_EXIST;
             error = ERR_MARKET_UNKNOWN_SYMBOL;
-        }
-        else if (!SymbolSelect(symbol, true))
-        {
-            failing = "SymbolSelect";
-            error = GetLastError();
         }
         else
         {
-            const long chart = ChartOpen(symbol, PERIOD_M1);
-            if (chart == 0)
+            SendBusy(BUSY_TERMINAL_CALL_S);
+            ResetLastError();
+            const ulong selectedAt = GetTickCount64();
+            const bool selected = SymbolSelect(symbol, true);
+            error = GetLastError();
+            ObserveStep(PASS_SYMBOL_SELECT, selectedAt);
+            if (!selected)
             {
-                failing = "ChartOpen";
-                error = GetLastError();
-            }
-            else if (!ChartApplyTemplate(chart, TemplateOf(role)))
-            {
-                failing = "ChartApplyTemplate";
-                error = GetLastError();
-                if (ChartClose(chart))
-                    RememberClosing(chart, symbol);
-                else
-                    PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d",
-                                ChartRoleName(role), symbol, GetLastError());
+                failing = OPEN_CALL_SYMBOL_SELECT;
             }
             else
             {
-                RememberOpened(chart, role, symbol);
-                PrintFormat("ticks: opened the %s chart of '%s'", ChartRoleName(role), symbol);
+                if (rounds == -1 && unallocated < 0)
+                    PrintFormat("ticks: retrying the %s chart open of '%s' after a cursor round",
+                                ChartRoleName(role), symbol);
+                if (!CreateChart(role, symbol, unallocated, failing, error))
+                    return false;
+                if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_CANNOT_OPEN)
+                    g_limitRefusedAt = count;
             }
         }
     }
-    if (failing == "")
+    if (failing == OPEN_CALL_NONE)
     {
         SendChartOpened(role, symbol);
     }
+    else if (failing == OPEN_CALL_CHART_OPEN && error == ERR_CHART_NO_REPLY)
+    {
+        // A round already in progress cannot establish that this open made no chart.
+        rounds = g_cleanupPhase == CLEANUP_CHARTS && g_cleanupStarted ? 2 : 1;
+        PrintFormat("ticks: holding the %s chart open of '%s' after ChartOpen error %d",
+                    ChartRoleName(role), symbol, error);
+        SendChartStatus();
+        return false;
+    }
     else
     {
-        PrintFormat("ticks: cannot open the %s chart of '%s': %s failed with error %d",
-                    ChartRoleName(role), symbol, failing, error);
+        if (failing == OPEN_CALL_LIMIT)
+            PrintFormat("ticks: cannot open '%s': chart capacity is %u "
+                        "(the terminal's chart limit is %d)", symbol, count, CHARTS_MAX);
+        else if (failing == OPEN_CALL_CHART_OPEN)
+            PrintFormat("ticks: cannot open '%s': ChartOpen failed: %d "
+                        "(the terminal's chart limit is %d)", symbol, error, CHARTS_MAX);
+        else
+        {
+            string callName = "";
+            switch (failing)
+            {
+            case OPEN_CALL_SYMBOL_EXIST: callName = "SymbolExist"; break;
+            case OPEN_CALL_SYMBOL_SELECT: callName = "SymbolSelect"; break;
+            case OPEN_CALL_TEMPLATE: callName = "ChartApplyTemplate"; break;
+            }
+            PrintFormat("ticks: cannot open the %s chart of '%s': %s failed with error %d",
+                        ChartRoleName(role), symbol, callName, error);
+        }
         SendChartFailed(role, symbol, error);
     }
+    SendChartStatus();
+    return true;
 }
 
 // Close the chart of the role and symbol; while the account holds positions or pending orders on
@@ -3674,36 +4006,56 @@ void OpenChart(const ENUM_CHART_ROLE role, const string symbol)
 // releases the chart: the hub no longer wants it.
 void CloseChart(const ENUM_CHART_ROLE role, const string symbol)
 {
-    ForgetClosedCharts();
+    g_chartCloseUsed = true;
+    const int opened = OpenedIndex(role, symbol);
+    for (int i = 0; opened < 0 && i < ArraySize(g_closingCharts); i++)
+    {
+        if (g_closingRoles[i] == role && g_closingSymbols[i] == symbol
+            && Listed(g_closingCharts[i]))
+        {
+            PrintFormat("ticks: closing the %s chart of '%s' (chart %I64d) again, still listed "
+                        "%I64u s after its close", ChartRoleName(role), symbol,
+                        g_closingCharts[i], (GetTickCount64() - g_closingSince[i]) / 1000);
+            SendBusy(BUSY_TERMINAL_CALL_S);
+            if (!ChartClose(g_closingCharts[i]))
+                PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d",
+                            ChartRoleName(role), symbol, GetLastError());
+            return;
+        }
+    }
     int positions = 0;
     int orders = 0;
     CountHoldings(symbol, positions, orders);
-    // The chart the spawner opened for the role and symbol, or one that predates it.
-    long chart = MarkedChart(role, symbol);
-    const int opened = OpenedIndex(role, symbol);
+    long chart = -1;
     if (opened >= 0)
         chart = g_openedCharts[opened];
     if (role == ROLE_PUBLISHER && (positions > 0 || orders > 0))
     {
-        PrintFormat("ticks: keeping the %s chart of '%s' open: %d open positions, %d pending "
-                    "orders", ChartRoleName(role), symbol, positions, orders);
+        PrintFormat("ticks: kept the %s chart of '%s' (chart %I64d): %d positions, %d pending "
+                    "orders", ChartRoleName(role), symbol, chart, positions, orders);
         SendChartKept(role, symbol, positions, orders);
     }
     else if (chart < 0)
     {
         PrintFormat("ticks: no %s chart of '%s' is open", ChartRoleName(role), symbol);
     }
-    else if (!ChartClose(chart))
-    {
-        PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d", ChartRoleName(role),
-                    symbol, GetLastError());
-        ForgetOpened(chart);
-    }
     else
     {
-        ForgetOpened(chart);
-        RememberClosing(chart, symbol);
-        PrintFormat("ticks: closed the %s chart of '%s'", ChartRoleName(role), symbol);
+        PrintFormat("ticks: closing the %s chart of '%s' (chart %I64d)", ChartRoleName(role),
+                    symbol, chart);
+        SendBusy(BUSY_TERMINAL_CALL_S);
+        if (!ChartClose(chart))
+        {
+            PrintFormat("ticks: ChartClose of the %s chart of '%s' failed: %d", ChartRoleName(role),
+                        symbol, GetLastError());
+            ForgetOpened(chart);
+        }
+        else
+        {
+            ForgetOpened(chart);
+            RememberClosing(chart, symbol, role);
+            PrintFormat("ticks: closed the %s chart of '%s'", ChartRoleName(role), symbol);
+        }
     }
 }
 
@@ -3712,6 +4064,7 @@ void CloseOwnChart()
 {
     PrintFormat("ticks: another EA serves the %s of '%s'; closing this chart", ChartRoleName(Role),
                 _Symbol);
+    SendBusy(BUSY_TERMINAL_CALL_S);
     if (ChartClose(0))
         g_closing = true;
     else
@@ -3781,45 +4134,166 @@ void OnChartFrame(const ENUM_HUB_FRAME kind, BinaryReader &reader)
         QueueChartFrame(kind, role, symbol);
 }
 
+// One open is queued per role and symbol: a repeat joins it, keeping a held open's wait, and a
+// close removes it.
 void QueueChartFrame(const ENUM_HUB_FRAME kind, const ENUM_CHART_ROLE role, const string symbol)
 {
+    for (int i = ArraySize(g_chartFrameKinds) - 1; i >= 0; i--)
+    {
+        if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && g_chartFrameRoles[i] == role
+            && g_chartFrameSymbols[i] == symbol)
+        {
+            if (kind == HUB_FRAME_OPEN_CHART)
+                return;
+            else
+                ForgetChartFrame(i);
+        }
+    }
     const int n = ArraySize(g_chartFrameKinds);
     ArrayResize(g_chartFrameKinds, n + 1);
     ArrayResize(g_chartFrameRoles, n + 1);
     ArrayResize(g_chartFrameSymbols, n + 1);
+    ArrayResize(g_chartFrameRounds, n + 1);
     g_chartFrameKinds[n] = kind;
     g_chartFrameRoles[n] = role;
     g_chartFrameSymbols[n] = symbol;
+    g_chartFrameRounds[n] = 0;
 }
 
-// Serve the oldest chart frame while the hub takes this EA's frames, so its answer reaches the
-// hub, unless a chart of its symbol the spawner closed is still listed; then it waits, and every
-// frame behind it
+void ForgetChartFrame(const int i)
+{
+    ArrayRemove(g_chartFrameKinds, i, 1);
+    ArrayRemove(g_chartFrameRoles, i, 1);
+    ArrayRemove(g_chartFrameSymbols, i, 1);
+    ArrayRemove(g_chartFrameRounds, i, 1);
+}
+
+// A fresh open waits only on its own symbol's teardown.
+bool PrepareOpen(const int i)
+{
+    return !HasClosingChart(g_chartFrameSymbols[i])
+           && (g_chartFrameRounds[i] <= 0
+               || OpenedIndex(g_chartFrameRoles[i], g_chartFrameSymbols[i]) >= 0
+               || UnallocatedChart(g_chartFrameSymbols[i]) >= 0);
+}
+
+int NextChartOpen()
+{
+    int nextOpen = -1;
+    // Only a history open yields its place to the first eligible publisher open.
+    for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+    {
+        bool priorClose = false;
+        for (int j = 0; j < i && !priorClose; j++)
+            priorClose = g_chartFrameKinds[j] == HUB_FRAME_CLOSE_CHART
+                         && g_chartFrameSymbols[j] == g_chartFrameSymbols[i];
+        if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && !priorClose
+            && PrepareOpen(i))
+        {
+            if (nextOpen < 0)
+                nextOpen = i;
+            if (g_chartFrameRoles[nextOpen] != ROLE_HISTORY)
+                break;
+            if (g_chartFrameRoles[i] == ROLE_PUBLISHER)
+            {
+                nextOpen = i;
+                break;
+            }
+        }
+    }
+    return nextOpen;
+}
+
 void ServeChartFrame()
 {
+    if (Role != ROLE_SPAWNER || !wss.isConnected() || g_refused)
+        return;
+    g_chartCloseUsed = false;
+    g_deselectUsed = false;
     ForgetGoneClosing();
-    if (wss.isConnected() && !g_refused && ArraySize(g_chartFrameKinds) > 0
-        && !HasClosingChart(g_chartFrameSymbols[0]))
+    const ulong inspectedAt = GetTickCount64();
+    const int retry = CursorTemplateRetry();
+    ObserveStep(PASS_CURSOR, inspectedAt);
+    const ulong openedAt = GetTickCount64();
+    int nextOpen = NextChartOpen();
+    bool closingAtLimit = false;
+    if (nextOpen >= 0 && ArraySize(g_closingCharts) > 0
+        && OpenedIndex(g_chartFrameRoles[nextOpen], g_chartFrameSymbols[nextOpen]) < 0
+        && UnallocatedChart(g_chartFrameSymbols[nextOpen]) < 0)
     {
-        if (g_chartFrameKinds[0] == HUB_FRAME_OPEN_CHART)
-        {
-            // Charts the connector has not allocated go before a fresh one of the symbol opens.
-            string allocated[];
-            SweepCharts(allocated, false);
-            if (HasClosingChart(g_chartFrameSymbols[0]))
-                return;
-        }
-        const ENUM_HUB_FRAME kind = g_chartFrameKinds[0];
-        const ENUM_CHART_ROLE role = g_chartFrameRoles[0];
-        const string symbol = g_chartFrameSymbols[0];
-        ArrayRemove(g_chartFrameKinds, 0, 1);
-        ArrayRemove(g_chartFrameRoles, 0, 1);
-        ArrayRemove(g_chartFrameSymbols, 0, 1);
-        if (kind == HUB_FRAME_OPEN_CHART)
-            OpenChart(role, symbol);
-        else
-            CloseChart(role, symbol);
+        closingAtLimit = ChartCount() >= CHARTS_MAX;
     }
+    ObserveStep(PASS_OPEN, openedAt);
+    if (retry >= 0
+        && (nextOpen < 0 || closingAtLimit || g_openedRoles[retry] != ROLE_HISTORY
+            || g_chartFrameRoles[nextOpen] != ROLE_PUBLISHER))
+    {
+        const long chart = g_openedCharts[retry];
+        const ENUM_CHART_ROLE role = g_openedRoles[retry];
+        const string symbol = g_openedSymbols[retry];
+        int error = 0;
+        if (ApplyChartTemplate(chart, role, symbol, error))
+        {
+            PrintFormat("ticks: applied the %s template again to chart %I64d of '%s': "
+                        "no EA loaded", ChartRoleName(role), chart, symbol);
+            SendChartOpened(role, symbol);
+        }
+        else
+        {
+            PrintFormat("ticks: cannot open the %s chart of '%s': ChartApplyTemplate "
+                        "failed with error %d", ChartRoleName(role), symbol, error);
+            SendChartFailed(role, symbol, error);
+        }
+        SendChartStatus();
+    }
+    else if (nextOpen >= 0 && !closingAtLimit)
+    {
+        const ENUM_CHART_ROLE role = g_chartFrameRoles[nextOpen];
+        const string symbol = g_chartFrameSymbols[nextOpen];
+        int rounds = g_chartFrameRounds[nextOpen];
+        nextOpen = -1;
+        const bool finished = OpenChart(role, symbol, rounds);
+        // The pre-open drain can remove an entry or resize every queue array.
+        for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+        {
+            if (g_chartFrameKinds[i] == HUB_FRAME_OPEN_CHART && g_chartFrameRoles[i] == role
+                && g_chartFrameSymbols[i] == symbol)
+            {
+                if (finished)
+                    ForgetChartFrame(i);
+                else if (rounds > 0)
+                    g_chartFrameRounds[i] = rounds;
+                break;
+            }
+        }
+    }
+    const ulong closedAt = GetTickCount64();
+    if (!g_chartCloseUsed)
+    {
+        for (int i = 0; i < ArraySize(g_chartFrameKinds); i++)
+        {
+            if (g_chartFrameKinds[i] == HUB_FRAME_CLOSE_CHART
+                && !HasClosingChart(g_chartFrameSymbols[i]))
+            {
+                CloseChart(g_chartFrameRoles[i], g_chartFrameSymbols[i]);
+                ForgetChartFrame(i);
+                break;
+            }
+        }
+        if (!g_chartCloseUsed && ArraySize(g_templateFailedCharts) > 0)
+        {
+            const long chart = g_templateFailedCharts[0];
+            const string symbol = g_templateFailedSymbols[0];
+            ArrayRemove(g_templateFailedCharts, 0, 1);
+            ArrayRemove(g_templateFailedSymbols, 0, 1);
+            if (Listed(chart) && !IsClosing(chart) && !Allocated(chart))
+                CloseUnallocated(chart, symbol);
+        }
+    }
+    ObserveStep(PASS_CLOSE, closedAt);
+    const ulong cursorAt = GetTickCount64();
+    Sweep();
+    ObserveStep(PASS_CURSOR, cursorAt);
 }
 
 void OnDuplicateFrame(BinaryReader &reader)
@@ -3850,6 +4324,12 @@ void OnHubFrame(const uchar &data[])
         {
         case HUB_FRAME_REQUEST:
             OnRequest(header.correlation, header.count, reader);
+            break;
+        case HUB_FRAME_RECEIPT:
+            OnReceipt(header.correlation, reader);
+            break;
+        case HUB_FRAME_CANCEL:
+            OnCancel(header.correlation, reader);
             break;
         case HUB_FRAME_WANTED:
             OnWanted(header.count, reader);
@@ -3893,6 +4373,7 @@ void PublishCursorTicks()
     // The read starts at the cursor's millisecond, so it takes the ticks of it already consumed on
     // top of a batch of new ones.
     MqlTick ticks[];
+    SendBusy(BUSY_COPY_TICKS_S);
     const int copied = CopyTicks(_Symbol, ticks, COPY_TICKS_INFO, (ulong)g_tickCursorMsc,
                                  (uint)(g_tickCursorCount + TICK_BATCH));
     if (copied < 0)
@@ -3950,6 +4431,7 @@ void PublishBars()
 {
     for (int b = 0; b < ArraySize(g_barTimeframes); b++)
     {
+        SendBusy(BUSY_COPY_RATES_S);
         const datetime open = iTime(_Symbol, g_barTimeframes[b], 0);
         if (open != 0 && open != g_barOpens[b])
         {
@@ -3960,6 +4442,7 @@ void PublishBars()
             else
             {
                 MqlRates rates[];
+                SendBusy(BUSY_COPY_RATES_S);
                 if (CopyRates(_Symbol, g_barTimeframes[b], 1, 1, rates) == 1)
                 {
                     SendBar(g_barTimeframes[b], rates[0]);
@@ -3987,8 +4470,6 @@ void Reconnect()
     g_helloSent = false;
     g_refused = false;
     ClearWanted();
-    // The hub answered every request of the connection that left.
-    DropAllHistory();
     Print("Reconnecting");
     if (!wss.open())
         Print("Failed to reconnect to server");
@@ -4038,8 +4519,23 @@ int OnInit()
     }
     if (!PodsPackToTheProtocol())
         return INIT_FAILED;
+    g_chartMarker = "mt5c|" + (string)ChartID() + "|" + _Symbol;
+    if (StringLen(g_chartMarker) > 63)
+    {
+        PrintFormat("ticks: terminal-global chart marker exceeds 63 characters: %d",
+                    StringLen(g_chartMarker));
+        return INIT_FAILED;
+    }
+    ResetLastError();
+    if (!GlobalVariableTemp(g_chartMarker) || GlobalVariableSet(g_chartMarker, (double)Role) == 0)
+    {
+        PrintFormat("ticks: terminal-global chart marker is not set: %d", GetLastError());
+        return INIT_FAILED;
+    }
     if (!ChartSetString(0, CHART_COMMENT, Marker(Role)))
         PrintFormat("ticks: the chart's role marker is not set: %d", GetLastError());
+    if (Role == ROLE_SPAWNER)
+        RememberKnownChart(ChartID(), _Symbol);
     // The timer fires whether or not the market ticks, so the EA reconnects, reads the hub and
     // relays while the market is closed too.
     if (!EventSetMillisecondTimer(PollMilliseconds))
@@ -4064,8 +4560,12 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+    if (g_chartMarker != "")
+        GlobalVariableDel(g_chartMarker);
     EventKillTimer();
     DropAllHistory();
+    DropAllQueued();
+    DropAllOutcomes();
     if (wss != NULL)
     {
         wss.close();
@@ -4080,57 +4580,81 @@ void OnTimer()
 {
     if (g_closing)
         return;
+    const ulong started = GetTickCount64();
+    g_longestStepMs = 0;
     ReadHub();
+    ObserveStep(PASS_DRAIN, started);
     if (!g_closing)
         ServeChartFrame();
     // TimeLocal, not TimeCurrent: the time of the last quote stands still while the market is
     // closed.
     if (!g_closing && !wss.isConnected() && TimeLocal() - g_lastReconnect >= ReconnectIntervalSec)
+    {
+        const ulong reconnectAt = GetTickCount64();
         Reconnect();
+        ObserveStep(PASS_RECONNECT, reconnectAt);
+    }
     if (!g_closing && wss.isConnected())
     {
         // The terminal queues no tick event while one is queued or handled, so a tick that arrives
         // then is read from the cursor here, at the latest one poll interval on.
         if (Role == ROLE_PUBLISHER)
         {
+            const ulong ticksAt = GetTickCount64();
             PublishTicks();
+            ObserveStep(PASS_TICKS, ticksAt);
+            const ulong barsAt = GetTickCount64();
             PublishBars();
+            ObserveStep(PASS_BARS, barsAt);
         }
+        // Every role queues the parts of an answer past its first.
+        const ulong queueAt = GetTickCount64();
+        ServeQueue();
+        ObserveStep(PASS_QUEUE, queueAt);
         if (Role == ROLE_HISTORY)
+        {
+            const ulong historyAt = GetTickCount64();
             ServeHistory();
+            ObserveStep(PASS_HISTORY, historyAt);
+        }
         if (GetTickCount64() - g_lastRelay >= (ulong)RelaySeconds * 1000)
         {
+            const ulong relayAt = GetTickCount64();
             Relay();
-            if (Role == ROLE_SPAWNER && !g_refused)
-                Sweep();
+            ObserveStep(PASS_RELAY, relayAt);
         }
     }
+    FinishPass(started);
 }
 
 void OnTick()
 {
     if (g_closing)
         return;
+    const ulong started = GetTickCount64();
+    g_longestStepMs = 0;
     ReadHub();
+    ObserveStep(PASS_DRAIN, started);
     if (!g_closing && wss.isConnected() && Role == ROLE_PUBLISHER)
     {
+        const ulong ticksAt = GetTickCount64();
         PublishTicks();
+        ObserveStep(PASS_TICKS, ticksAt);
+        const ulong barsAt = GetTickCount64();
         PublishBars();
+        ObserveStep(PASS_BARS, barsAt);
     }
+    FinishPass(started);
 }
 
-// Every trade transaction of the publisher's symbol, as it arrives, a REQUEST transaction also into
-// the outcome log; the spawner's every one that names no symbol
+// The execution EA's: every trade transaction of the account, as it arrives, a REQUEST transaction
+// also into its symbol's outcome ring. Every EA receives the account's whole stream; it alone
+// publishes it, so each transaction is published once.
 void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest &request,
                         const MqlTradeResult &result)
 {
-    // Every EA receives the account's whole stream; the symbol filter publishes each transaction
-    // once.
-    const string symbol = TransactionSymbol(trans, request);
-    const bool publisher = Role == ROLE_PUBLISHER && symbol == _Symbol;
-    const bool spawner = Role == ROLE_SPAWNER && symbol == "";
-    if (!g_closing && (publisher || spawner))
+    if (!g_closing && Role == ROLE_EXECUTION)
     {
         BinaryWriter frame;
         frame.Begin(HUB_FRAME_TRADE_TRANSACTION, 0, 0);
@@ -4138,8 +4662,9 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
         WriteTradeRequest(frame, request);
         WriteTradeResult(frame, result);
         frame.Seal(0);
-        if (publisher && trans.type == TRADE_TRANSACTION_REQUEST)
-            RecordOutcome(result.request_id, frame);
+        // MQL5 fills only a request transaction's type; its request names the symbol.
+        if (trans.type == TRADE_TRANSACTION_REQUEST)
+            RecordOutcome(request.symbol, result.request_id, frame);
         Send(frame);
     }
 }

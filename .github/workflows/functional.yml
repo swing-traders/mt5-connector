@@ -2,8 +2,15 @@ name: functional
 
 on:
   workflow_dispatch:
+    inputs:
+      categories:
+        description: Category names, comma-separated; empty runs every category
+        type: string
+        default: ""
   issue_comment:
     types: [created]
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -13,7 +20,7 @@ jobs:
     name: head commit
     runs-on: ubuntu-24.04
     if: >-
-      ${{ github.event_name == 'workflow_dispatch'
+      ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'issue_comment' && github.event.issue.pull_request
       && (github.event.comment.body == '/functional'
       || startsWith(github.event.comment.body, format('/functional{0}', fromJSON('"\n"')))
@@ -23,8 +30,11 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      statuses: write
     outputs:
       sha: ${{ steps.head.outputs.sha }}
+      categories: ${{ steps.categories.outputs.selected }}
+      all_categories: ${{ steps.categories.outputs.all }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,18 +48,71 @@ jobs:
             const approvedHead = require(`${process.env.GITHUB_WORKSPACE}/.github/functional-head.cjs`);
             core.setOutput("sha", await approvedHead(github, context));
 
+      - name: Mark the tested commit pending
+        uses: actions/github-script@v9
+        env:
+          SHA: ${{ steps.head.outputs.sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: process.env.SHA,
+              state: "pending", context: "functional",
+              description: "category certification started",
+              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+            });
+
+      - name: Re-check approval before collecting candidate declarations
+        uses: actions/github-script@v9
+        env:
+          SHA: ${{ steps.head.outputs.sha }}
+        with:
+          script: |
+            const approvedHead = require(`${process.env.GITHUB_WORKSPACE}/.github/functional-head.cjs`);
+            await approvedHead(github, context, process.env.SHA);
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.head.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: candidate/environment.yml
+
+      - name: Layer the dev tooling and the server
+        shell: bash -el {0}
+        working-directory: candidate
+        run: micromamba env update -n mt5-connector -f environment.dev.yml --yes
+
+      - name: Derive the matrix from the tests
+        id: categories
+        shell: bash -el {0}
+        working-directory: candidate
+        env:
+          SELECTED_CATEGORIES: ${{ inputs.categories }}
+        run: |
+          echo "all=$(python -m functional categories --json)" >> "$GITHUB_OUTPUT"
+          echo "selected=$(python -m functional categories --json --select "$SELECTED_CATEGORIES")" >> "$GITHUB_OUTPUT"
+
   certify:
-    name: functional certification
+    name: functional (${{ matrix.category }})
     needs: head
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        category: ${{ fromJSON(needs.head.outputs.categories) }}
     concurrency:
       group: functional-demo-login
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: read
-      statuses: write
     defaults:
       run:
         shell: bash -el {0}
@@ -58,19 +121,9 @@ jobs:
       MT5_SPAWNER_SYMBOL: BTCUSD.a
       MT5_LIVE_HUB_SYMBOL: BTCUSD.a
     steps:
-      - name: Mark the tested commit pending
-        uses: actions/github-script@v9
-        env:
-          SHA: ${{ needs.head.outputs.sha }}
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            await github.rest.repos.createCommitStatus({
-              owner, repo, sha: process.env.SHA,
-              state: "pending", context: "functional",
-              description: "certification started",
-              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
-            });
+      - name: Record the category job start
+        working-directory: ${{ github.workspace }}
+        run: echo "MT5_FUNCTIONAL_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Check out the trusted workflow controls
         uses: actions/checkout@v7
@@ -131,25 +184,82 @@ jobs:
             > "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
 
       - name: Build and certify the image
-        run: just functional "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
+        env:
+          CATEGORY: ${{ matrix.category }}
+        run: just functional-category "$CATEGORY" "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
+
+      - name: Save every remaining terminal container log
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env" ]; then
+            python -m functional logs "scripts/mt5-functional-timeout-${{ github.run_id }}" \
+              --env-file "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
+          fi
+
+      - name: Redact certification evidence
+        id: redact
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env" ]; then
+            for directory in scripts/mt5-functional-*; do
+              [ -d "$directory" ] || continue
+              python -m functional redact "$directory" --env-file "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
+            done
+          fi
+
+      - name: Upload category evidence
+        if: always() && steps.redact.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: functional-${{ matrix.category }}-${{ github.run_attempt }}
+          path: candidate/scripts/mt5-functional-*
+          retention-days: 7
 
       - name: Remove the private connection environment
         if: always()
         run: rm -f "$RUNNER_TEMP/mt5-functional-${{ github.run_id }}.env"
 
-      - name: Mark the tested commit's result
-        if: always()
+  result:
+    name: functional result
+    needs: [head, certify]
+    if: always() && needs.head.outputs.sha != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
+    outputs:
+      passed: ${{ steps.result.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Mark the tested commit's aggregate result
+        id: result
         uses: actions/github-script@v9
         env:
           SHA: ${{ needs.head.outputs.sha }}
-          RESULT: ${{ job.status }}
+          RESULT: ${{ needs.certify.result }}
+          CATEGORIES: ${{ needs.head.outputs.categories }}
+          ALL_CATEGORIES: ${{ needs.head.outputs.all_categories }}
         with:
           script: |
-            const { owner, repo } = context.repo;
-            const passed = process.env.RESULT === "success";
-            await github.rest.repos.createCommitStatus({
-              owner, repo, sha: process.env.SHA,
-              state: passed ? "success" : "failure", context: "functional",
-              description: passed ? "certification passed" : "certification failed or cancelled",
-              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
-            });
+            const { postResult } = require(`${process.env.GITHUB_WORKSPACE}/.github/functional-head.cjs`);
+            await postResult(github, context, core);
+
+  publish:
+    needs: [head, result]
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      && needs.result.outputs.passed == 'true'
+    permissions:
+      contents: write
+      packages: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/build-wheel.yml
+    with:
+      ref: ${{ needs.head.outputs.sha }}
+      publish: true

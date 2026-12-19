@@ -7,6 +7,8 @@ import struct
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag, StrEnum
 
+import numpy as np
+
 from . import mirror
 from .history_wire import BARS, Series
 from .push_wire import (
@@ -25,8 +27,8 @@ from .push_wire import (
     Subscription,
 )
 
-# The header's one accepted version; neither it nor any header byte can open a JSON text.
-VERSION = 2
+# History window metadata is part of the binary contract; peers must share this version.
+VERSION = 4
 # version, kind, flags, correlation id, count, payload length
 HEADER = struct.Struct("<BBHQII")
 
@@ -46,6 +48,7 @@ def _pod(array: mirror.Array) -> struct.Struct:
 
 
 TICK = _pod(mirror.TICKS)
+_TICKS = np.dtype(list(mirror.TICKS.dtype))
 RATES = _pod(mirror.RATES)
 # A bar as the hub sends it to a consumer: its MqlRates, then its close.
 BAR = _pod(BARS)
@@ -78,6 +81,9 @@ class FrameKind(IntEnum):
     REQUEST = 19
     ANSWER = 20
     BUSY = 21
+    CHART_STATUS = 22
+    RECEIPT = 23
+    CANCEL = 24
 
 
 class ErrorKind(IntEnum):
@@ -91,12 +97,17 @@ class ErrorKind(IntEnum):
     EA_GONE = 6
     TIMEOUT = 7
     EA_ERROR = 8
+    NOT_SERVED = 9
+    # An EA's answer to the hub's cancel of a read, which reaches no consumer.
+    CANCELLED = 10
 
 
 # The kinds that defer a request: each carries the delay before asking again.
 DEFERRING = frozenset({ErrorKind.SYNCING, ErrorKind.NOT_READY, ErrorKind.NO_PUBLISHER})
 # The kinds an EA answers; the hub originates the others.
-EA_ERRORS = frozenset({ErrorKind.SYNCING, ErrorKind.INVALID_WINDOW, ErrorKind.EA_ERROR})
+EA_ERRORS = frozenset(
+    {ErrorKind.SYNCING, ErrorKind.INVALID_WINDOW, ErrorKind.EA_ERROR, ErrorKind.CANCELLED}
+)
 
 
 class Flag(IntFlag):
@@ -276,10 +287,10 @@ class Duplicate:
 
 @dataclass(frozen=True)
 class Ticks:
-    """A symbol's ticks, each its MqlTick's fields."""
+    """A symbol's ticks as a structured array of MqlTick records."""
 
     symbol: str
-    ticks: tuple[dict[str, object], ...]
+    ticks: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -310,6 +321,16 @@ class TradeTransaction:
 
 
 @dataclass(frozen=True)
+class CommandResult:
+    """One venue action of an order intent: the MqlTradeRequest the EA sent or built, MT5's
+    MqlTradeResult, and the MQL5 error the send left, 0 when sent."""
+
+    request: dict[str, object]
+    result: dict[str, object]
+    error: int
+
+
+@dataclass(frozen=True)
 class ServerTime:
     """The trade server's time as an EA reads it, on the broker's clock."""
 
@@ -318,6 +339,16 @@ class ServerTime:
     current: int
     gmt: int
     connected: bool
+
+
+@dataclass(frozen=True)
+class ChartStatus:
+    """The spawner's chart count, capacity, and the count at the terminal's last 4105 refusal, 0
+    once cleared."""
+
+    count: int
+    capacity: int
+    refused_at: int
 
 
 @dataclass(frozen=True)
@@ -377,6 +408,23 @@ class Busy:
     bound_s: int
 
 
+@dataclass(frozen=True)
+class Receipt:
+    """A consumer's confirmation that it took an answer part; relayed by the hub to the EA under
+    its own request id, it is the credit for the next part."""
+
+    request_id: int
+    part: int
+
+
+@dataclass(frozen=True)
+class Cancel:
+    """A consumer's withdrawal of a read it asked; relayed by the hub to the EA under its own
+    request id."""
+
+    request_id: int
+
+
 Frame = (
     AdapterHello
     | EaHello
@@ -396,11 +444,14 @@ Frame = (
     | Bar
     | TradeTransaction
     | ServerTime
+    | ChartStatus
     | Commissions
     | Sessions
     | Request
     | Answer
     | Busy
+    | Receipt
+    | Cancel
 )
 
 # The kinds the hub and its consumers decode, by who sends them: an EA alone reads the frames the
@@ -416,6 +467,7 @@ _SENT_BY: dict[Sender, frozenset[FrameKind]] = {
             FrameKind.BAR,
             FrameKind.TRADE_TRANSACTION,
             FrameKind.SERVER_TIME,
+            FrameKind.CHART_STATUS,
             FrameKind.COMMISSIONS,
             FrameKind.SESSIONS,
             FrameKind.ANSWER,
@@ -423,7 +475,14 @@ _SENT_BY: dict[Sender, frozenset[FrameKind]] = {
         }
     ),
     Sender.ADAPTER: frozenset(
-        {FrameKind.HELLO, FrameKind.SUBSCRIBE, FrameKind.UNSUBSCRIBE, FrameKind.REQUEST}
+        {
+            FrameKind.HELLO,
+            FrameKind.SUBSCRIBE,
+            FrameKind.UNSUBSCRIBE,
+            FrameKind.REQUEST,
+            FrameKind.RECEIPT,
+            FrameKind.CANCEL,
+        }
     ),
     Sender.HUB: frozenset(
         {
@@ -625,6 +684,20 @@ def read_transaction(reader: Reader) -> TradeTransaction:
     )
 
 
+def write_command_result(writer: Writer, row: CommandResult) -> None:
+    write_record(writer, TRADE_REQUEST, row.request)
+    write_record(writer, TRADE_RESULT, row.result)
+    writer.i32(row.error)
+
+
+def read_command_result(reader: Reader) -> CommandResult:
+    return CommandResult(
+        read_record(reader, TRADE_REQUEST),
+        read_record(reader, TRADE_RESULT),
+        reader.i32("error"),
+    )
+
+
 # ── The commission and sessions bodies ───────────────────────────────────────
 
 _RULE_NAMES = (
@@ -758,8 +831,7 @@ def encode(frame: Frame) -> bytes:
         kind = FrameKind.TICK
         count = len(frame.ticks)
         writer.string(frame.symbol)
-        for tick in frame.ticks:
-            write_pod(writer, TICK, mirror.TICKS, tick)
+        writer.raw(frame.ticks.tobytes())
     elif isinstance(frame, Bar):
         kind = FrameKind.BAR
         writer.string(frame.symbol)
@@ -791,6 +863,13 @@ def encode(frame: Frame) -> bytes:
         kind = FrameKind.BUSY
         correlation = frame.request_id
         writer.u32(frame.bound_s)
+    elif isinstance(frame, Receipt):
+        kind = FrameKind.RECEIPT
+        correlation = frame.request_id
+        writer.u32(frame.part)
+    elif isinstance(frame, Cancel):
+        kind = FrameKind.CANCEL
+        correlation = frame.request_id
     else:
         raise TypeError(f"not a frame: {frame!r}")
     payload = writer.payload()
@@ -871,7 +950,9 @@ def _payload(
         frame = ChartKept(*_read_chart(reader), reader.i32("positions"), reader.i32("orders"))
     elif kind is FrameKind.TICK:
         symbol = _symbol(reader)
-        frame = Ticks(symbol, tuple(read_pod(reader, TICK, mirror.TICKS) for _ in range(count)))
+        frame = Ticks(
+            symbol, np.frombuffer(reader.raw(count * _TICKS.itemsize, mirror.TICKS.name), _TICKS)
+        )
     elif kind is FrameKind.BAR and sender is Sender.EA:
         symbol = _symbol(reader)
         timeframe = reader.i32("timeframe")
@@ -894,12 +975,20 @@ def _payload(
         )
     elif kind is FrameKind.COMMISSIONS:
         frame = Commissions(_symbol(reader), read_schedule(reader))
+    elif kind is FrameKind.CHART_STATUS:
+        frame = ChartStatus(reader.u32("count"), reader.u32("capacity"), reader.u32("refused_at"))
+        if frame.capacity == 0:
+            raise CodecError("the terminal's chart capacity is zero")
     elif kind is FrameKind.SESSIONS:
         frame = Sessions(_symbol(reader), read_sessions(reader))
     elif kind is FrameKind.REQUEST:
         frame = Request(correlation, reader.u16("call"), count, reader.rest())
     elif kind is FrameKind.ANSWER:
         frame = _answer(reader, flags, correlation, count, sender)
+    elif kind is FrameKind.RECEIPT:
+        frame = Receipt(correlation, reader.u32("part"))
+    elif kind is FrameKind.CANCEL:
+        frame = Cancel(correlation)
     else:
         # BUSY, the one kind of any sender's left.
         frame = Busy(correlation, reader.u32("bound_s"))

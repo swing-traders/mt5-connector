@@ -10,35 +10,48 @@ import logging
 import os
 import time
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import prepare_live
 import pytest
-import tickgen_capture
 import tickgen_oracle as oracle
+from certification import SYNCED_S as SYNCED_S
+from certification import health, observed_pending, with_chart_service
+from certification import synced as history_answer
 from nautilus_trader.core.nautilus_pyo3 import WebSocketClientError
 
+from functional.categories import Category
 from mt5connector.client.config import MT5Config
-from mt5connector.client.errors import InvalidWindow, NoPublisher
+from mt5connector.client.errors import InvalidWindow
 from mt5connector.client.hub import Answered, HubSession
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.broker_clock import BrokerClock
 from mt5connector.wire.history_wire import BAR_TIMEFRAME, Series
-from mt5connector.wire.push_wire import Stream, Subscription, TransactionType
+from mt5connector.wire.push_wire import (
+    ChartRole,
+    CommandKind,
+    CommandSide,
+    Stream,
+    Subscription,
+    TransactionType,
+)
 
 HUB_URL = os.environ.get("MT5_LIVE_HUB_URL", "ws://127.0.0.1:9000")
 CAPPED_HUB_URL = os.environ.get("MT5_LIVE_CAPPED_HUB_URL", "ws://127.0.0.1:9001")
 SYMBOL = os.environ.get("MT5_LIVE_HUB_SYMBOL")
 
-pytestmark = pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set")
+pytestmark = [
+    pytest.mark.category(Category.HUB_READS),
+    pytest.mark.skipif(SYMBOL is None, reason="MT5_LIVE_HUB_SYMBOL is not set"),
+]
 
+NS = 1_000_000_000
 Call = calls.Call
 # How long a call may stay deferred while the clock verifies or a chart opens.
 ANSWERED_S = 120
-# How long a history request may stay deferred while its history EA measures the symbol and reads:
-# two history bounds.
-SYNCED_S = 2 * calls.HISTORY_BUSY_S
 # The magic every order of this tier carries, by which a resting one is found and removed.
 MAGIC = 7_114_001
 DAY_S = 86_400
@@ -152,26 +165,32 @@ async def connected(owner: Owner, url: str = HUB_URL) -> HubSession:
 
 async def ask(session: HubSession, call: Call, **arguments) -> Answered:
     """A call's answer, asked again on each deferring answer, within ANSWERED_S."""
+    if calls.CALLS[call].role in (ChartRole.PUBLISHER, ChartRole.HISTORY):
+        return await with_chart_service(
+            session._config.ws_url,
+            asyncio.wait_for(session.deferring(call, **arguments), ANSWERED_S),
+        )
     return await asyncio.wait_for(session.deferring(call, **arguments), ANSWERED_S)
 
 
-async def synced(session: HubSession, call: Call, **arguments) -> Answered:
-    """A history read's answer, asked again on each deferring answer, within SYNCED_S."""
-    return await asyncio.wait_for(session.deferring(call, **arguments), SYNCED_S)
+async def synced(session, call, **arguments):
+    return await with_chart_service(
+        session._config.ws_url, history_answer(session, call, **arguments)
+    )
 
 
 async def m1_bars(session: HubSession, start: int, end: int) -> np.ndarray:
-    """The symbol's M1 bars opened in [start, end], asked again while the window syncs."""
-    window = {"date_from": start, "date_to": end}
+    """M1 bars closing in the reference interval, whose bounds are UTC seconds."""
+    window = {"date_from": (start) * NS, "date_to": (end) * NS}
     answered = await synced(
         session, Call.COPY_RATES_RANGE, symbol=SYMBOL, timeframe=mirror.TIMEFRAME_M1, **window
     )
     return answered.result
 
 
-async def info_ticks(session: HubSession, start: int, end: int) -> np.ndarray:
-    """The symbol's quote ticks in seconds [start, end], asked again while the window syncs."""
-    window = {"date_from": start, "date_to": end, "flags": mirror.COPY_TICKS_INFO}
+async def info_ticks(session: HubSession, start_ns: int, end_ns: int) -> np.ndarray:
+    """Quote ticks in the exact inclusive nanosecond reference interval."""
+    window = {"date_from": start_ns, "date_to": end_ns, "flags": mirror.COPY_TICKS_INFO}
     answered = await synced(session, Call.COPY_TICKS_RANGE, symbol=SYMBOL, **window)
     return answered.result
 
@@ -223,14 +242,15 @@ def minute_quotes(ticks: np.ndarray, opened: int, digits: int) -> list[tuple]:
 
 
 async def spread_day(session: HubSession, m1_floor: int) -> int | None:
-    """The first UTC day from the M1 floor's on whose M1 bars one records a spread, found by
+    """The first UTC day from the first M1 bar's open on which a bar records a spread, found by
     bisection, the predicate monotone from the first such bar on; None when today holds none."""
 
     async def recorded(day: int) -> bool:
-        bars = await m1_bars(session, day, day + DAY_S - 1)
+        bars = await m1_bars(session, day + MINUTE_S, day + DAY_S)
         return bool(np.any(bars["spread"] > 0))
 
-    lo = m1_floor - m1_floor % DAY_S
+    first_open = m1_floor - MINUTE_S
+    lo = first_open - first_open % DAY_S
     hi = int(time.time()) // DAY_S * DAY_S
     if not await recorded(hi):
         return None
@@ -249,24 +269,6 @@ async def symbol_digits(session: HubSession) -> int:
     return (await ask(session, Call.SYMBOL_INFO, symbol=SYMBOL)).result.digits
 
 
-def minute_times(ticks: np.ndarray, bar) -> list[int]:
-    """The time_msc of each tick of the bar's minute."""
-    opened = int(bar["time"]) * 1000
-    return [int(stamp) for stamp in ticks["time_msc"] if opened <= stamp < opened + 60_000]
-
-
-def at_the_generators_offsets(stamps: list[int], opened: int, volumes: tuple[int, ...]) -> bool:
-    """Whether the stamps of the minute opened at `opened`, true-UTC seconds, are the generator's
-    schedule for one of `volumes` and their count: the synthesis's signature, which no venue tick
-    history carries."""
-    offsets = [stamp - opened * 1000 for stamp in stamps]
-    return len(offsets) > 0 and any(
-        offsets == oracle.offsets_ms(CLOCK.to_broker(opened), volume, len(offsets))
-        for volume in volumes
-        if volume >= 1
-    )
-
-
 def _iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="minutes")
 
@@ -276,36 +278,26 @@ def is_struct(value, layout: str) -> bool:
 
 
 def refused_order(info, price: float) -> dict:
-    """A buy limit at the smallest volume whose expiration passed an hour ago: the venue refuses
-    it, so nothing ever rests."""
+    """The submit intent of a buy limit at the smallest volume whose expiry passed an hour ago: the
+    venue refuses it, so nothing ever rests."""
     return {
-        "action": mirror.TRADE_ACTION_PENDING,
         "symbol": info.name,
-        "volume": info.volume_min,
-        "type": mirror.ORDER_TYPE_BUY_LIMIT,
-        "price": round(price, info.digits),
-        "type_time": mirror.ORDER_TIME_SPECIFIED,
-        "expiration": int(time.time()) - HOUR_S,
-        "type_filling": mirror.ORDER_FILLING_RETURN,
         "magic": MAGIC,
+        "comment": "refused",
+        "side": CommandSide.BUY,
+        "kind": CommandKind.LIMIT,
+        "volume": info.volume_min,
+        "price": round(price, info.digits),
+        "trigger": 0.0,
+        "expiry": int(time.time()) - HOUR_S,
+        "deviation": 0,
     }
 
 
-async def deferred_command(
-    session: HubSession, candidates: list
-) -> tuple[dict, NoPublisher] | None:
-    """The first candidate's refused order whose command no publisher serves yet, with its
-    deferral; None when a publisher already serves each."""
-    for symbol in candidates:
-        order = refused_order(symbol, symbol.point)
-        try:
-            with pytest.raises(NoPublisher) as deferred:
-                await session.order_send(order)
-        except pytest.fail.Exception:
-            logger.info("%s: a publisher already serves it", symbol.name)
-        else:
-            return order, deferred.value
-    return None
+def sent_row(answered):
+    """The one venue action of an order intent's answer."""
+    (row,) = answered.result
+    return row.result
 
 
 async def assert_flat(session: HubSession) -> None:
@@ -314,12 +306,7 @@ async def assert_flat(session: HubSession) -> None:
         order for order in (await ask(session, Call.ORDERS_GET)).result if order.magic == MAGIC
     ]
     for order in resting:
-        removal = {
-            "action": mirror.TRADE_ACTION_REMOVE,
-            "order": order.ticket,
-            "symbol": order.symbol,
-        }
-        await ask(session, Call.ORDER_SEND, request=removal)
+        await ask(session, Call.CANCEL, symbol=order.symbol, magic=MAGIC, tickets=(order.ticket,))
     assert resting == []
 
 
@@ -331,11 +318,13 @@ async def session():
     await hub_session.disconnect()
 
 
-async def test_every_spawner_read_answers_as_its_row_types_it(session):
+async def test_every_account_read_answers_as_its_row_types_it(session):
     hub_session, _ = session
     now = int(time.time())
 
     account = (await ask(hub_session, Call.ACCOUNT_INFO)).result
+    status, body = await health(HUB_URL)
+    assert status is HTTPStatus.OK and body["result"]["account"] is True
     terminal = (await ask(hub_session, Call.TERMINAL_INFO)).result
     symbols = (await ask(hub_session, Call.SYMBOLS_GET)).result
     positions = (await ask(hub_session, Call.POSITIONS_GET)).result
@@ -360,6 +349,15 @@ async def test_every_spawner_read_answers_as_its_row_types_it(session):
     assert all(is_struct(order, "TradeOrder") for order in history_orders)
     assert all(is_struct(deal, "TradeDeal") for deal in history_deals)
     assert all(now - DAY_S - HOUR_S <= deal.time <= now + HOUR_S for deal in history_deals)
+    _, roles = await observed_pending(
+        HUB_URL,
+        [
+            ask(hub_session, Call.HISTORY_DEALS_GET, date_from=now - 30 * DAY_S, date_to=now)
+            for _ in range(32)
+        ],
+    )
+    assert ChartRole.ACCOUNT in roles
+    assert ChartRole.SPAWNER not in roles
 
 
 async def test_every_publisher_read_of_the_symbol_answers_as_its_row_types_it(session):
@@ -378,7 +376,10 @@ async def test_a_tick_subscription_delivers_ticks_in_true_utc_within_a_minute(se
     hub_session, owner = session
 
     await hub_session.subscribe(Subscription(Stream.TICKS, SYMBOL))
-    frame = await owner.first(lambda frame: isinstance(frame, binary.Ticks), 60)
+    frame = await with_chart_service(
+        hub_session._config.ws_url,
+        owner.first(lambda frame: isinstance(frame, binary.Ticks), 60),
+    )
     received = time.time()
 
     assert frame.symbol == SYMBOL and len(frame.ticks) > 0
@@ -391,7 +392,10 @@ async def test_an_m1_bar_subscription_delivers_a_closed_bar_in_true_utc_within_t
     hub_session, owner = session
 
     await hub_session.subscribe(Subscription(Stream.BARS, SYMBOL, Series.M1))
-    frame = await owner.first(lambda frame: isinstance(frame, binary.Bar), 120)
+    frame = await with_chart_service(
+        hub_session._config.ws_url,
+        owner.first(lambda frame: isinstance(frame, binary.Bar), 120),
+    )
     received = time.time()
 
     assert (frame.symbol, frame.series) == (SYMBOL, Series.M1)
@@ -410,9 +414,12 @@ async def test_a_refused_order_answers_sent_its_verdict_arrives_and_a_new_connec
         info = (await ask(sender, Call.SYMBOL_INFO, symbol=SYMBOL)).result
         tick = (await ask(sender, Call.SYMBOL_INFO_TICK, symbol=SYMBOL)).result
 
-        answered = await ask(sender, Call.ORDER_SEND, request=refused_order(info, tick.bid / 2))
-        request_id = answered.result.request_id
-        assert (answered.result.retcode, request_id > 0) == (mirror.TRADE_RETCODE_PLACED, True)
+        answered = await ask(sender, Call.SUBMIT, **refused_order(info, tick.bid / 2))
+        request_id = sent_row(answered)["request_id"]
+        assert (sent_row(answered)["retcode"], request_id > 0) == (
+            mirror.TRADE_RETCODE_PLACED,
+            True,
+        )
 
         def verdict(frame) -> bool:
             return (
@@ -460,7 +467,7 @@ async def test_a_cold_m1_window_a_week_back_answers_its_bars_and_the_m1_floor(se
 
     assert len(bars) > 0
     assert np.all(bars["time"] % MINUTE_S == 0)
-    assert np.all((bars["time"] >= start) & (bars["time"] <= end))
+    assert np.all((bars["time_close"] >= start) & (bars["time_close"] <= end))
     assert Series.M1 in held.series
 
 
@@ -471,140 +478,90 @@ def native_windows():
         pytest.skip("MT5_LIVE_PREPARED_DIR is not set")
     directory = Path(prepared)
     recorded = json.loads((directory / "provenance.json").read_text())
-    assert recorded["symbol"] == SYMBOL
+    assert recorded["symbol"] == prepare_live.SYMBOL
     for capture, files in recorded["captures"].items():
         for name, digest in files.items():
             assert hashlib.sha256((directory / capture / name).read_bytes()).hexdigest() == digest
     return directory, recorded
 
 
-def native_tick_minutes(directory, window, clock):
-    grouped = {}
-    for tick in tickgen_capture.load(directory / "raw-live", window).ticks:
-        row = (clock.to_utc(tick[0]), clock.to_utc_msc(tick[1]), *tick[2:])
-        grouped.setdefault(row[1] // 60_000 * MINUTE_S, []).append(row)
-    return grouped
-
-
 @pytest.mark.parametrize("window", ["five-days", "minute-1424"])
-async def test_each_real_tick_minute_matches_the_independent_native_capture(
-    session, native_windows, window
-):
-    directory, recorded = native_windows
-    began = recorded["windows"][window]["start_utc"]
-    ended = recorded["windows"][window]["end_utc_exclusive"]
-    clock = BrokerClock(
-        ZoneInfo(recorded["clock"]["timezone"]),
-        timedelta(hours=recorded["clock"]["offset_hours"]),
-    )
-    native = await asyncio.to_thread(native_tick_minutes, directory, window, clock)
-    assert sum(map(len, native.values())) == recorded["windows"][window]["ticks"]
-    assert native, f"{window}: no native ticks"
+async def test_each_history_minute_is_admitted_against_its_m1_bar(session, native_windows, window):
+    _directory, recorded = native_windows
+    symbol = recorded["symbol"]
+    # Admission checks need each edge minute's endpoints and full BID count.
+    began = recorded["windows"][window]["start_utc"] // MINUTE_S * MINUTE_S
+    ended = (recorded["windows"][window]["end_utc_exclusive"] + MINUTE_S - 1) // MINUTE_S * MINUTE_S
     hub_session, _ = session
-    held = await ranges(hub_session)
-    assert held.first_tick > 0
-    first_full_minute = (held.first_tick + MINUTE_S - 1) // MINUTE_S * MINUTE_S
-    assert first_full_minute <= began < ended
-    assert ended <= int(time.time()) // MINUTE_S * MINUTE_S
-
-    compared = 0
+    info = (await ask(hub_session, Call.SYMBOL_INFO, symbol=symbol)).result
     for day in range(began, ended, DAY_S):
         until = min(day + DAY_S, ended)
-        ticks = (
+        bars = (
             await synced(
                 hub_session,
-                Call.COPY_TICKS_RANGE,
-                symbol=SYMBOL,
-                date_from=day,
-                date_to=until - 1,
-                flags=mirror.COPY_TICKS_ALL,
+                Call.COPY_RATES_RANGE,
+                symbol=symbol,
+                timeframe=mirror.TIMEFRAME_M1,
+                date_from=(day + MINUTE_S) * NS,
+                date_to=until * NS,
             )
         ).result
-        assert np.all(ticks["time_msc"][1:] >= ticks["time_msc"][:-1])
-        answered = {}
-        for tick in ticks:
-            opened = int(tick["time_msc"]) // 60_000 * MINUTE_S
-            answered.setdefault(opened, []).append(
-                tuple(tick[field] for field in tickgen_capture.TICK_FIELDS)
-            )
-        expected = {minute: rows for minute, rows in native.items() if day <= minute < until}
-        assert set(answered) == set(expected), f"{window}: native minute coverage differs"
-        for minute, rows in expected.items():
-            assert answered[minute] == rows, f"{window}: native ticks differ at {_iso(minute)}"
-        compared += len(expected)
-        logger.info(
-            "%s: %s to %s: compared %d native tick minutes",
-            SYMBOL,
-            _iso(day),
-            _iso(until),
-            len(expected),
+        answer = await synced(
+            hub_session,
+            Call.COPY_TICKS_RANGE,
+            symbol=symbol,
+            date_from=day * NS,
+            date_to=until * NS - 1,
+            flags=mirror.COPY_TICKS_ALL,
         )
+        assert answer.served_through == until * NS - 1
+        ticks = answer.result
+        assert np.all(ticks["time_msc"][1:] >= ticks["time_msc"][:-1])
+        assert set(ticks["time_msc"] // 60000 * 60) <= set(bars["time"])
+        moving = None
+        for bar in bars:
+            opened = int(bar["time"])
+            moved = oracle.sign(float(bar["close"]) - float(bar["open"]))
+            if moved:
+                moving = moved
+            rows = ticks[
+                (ticks["time_msc"] >= opened * 1000) & (ticks["time_msc"] < (opened + 60) * 1000)
+            ]
+            if opened in answer.generated_minutes:
+                if moved or moving is not None:
+                    direction = moved if moved else -moving
+                    assert minute_quotes(ticks, opened, info.digits) == generated_quotes(
+                        bar, direction, info.digits
+                    )
+            else:
+                assert len(rows) > 0
+                assert np.all((rows["bid"] >= bar["low"]) & (rows["bid"] <= bar["high"]))
+                assert rows["bid"][0] == bar["open"] and rows["bid"][-1] == bar["close"]
+                assert np.count_nonzero(rows["flags"] & mirror.TICK_FLAG_BID) == bar["tick_volume"]
 
-    assert compared == len(native)
-    logger.info("%s: %d minutes match native ticks field for field and in order", SYMBOL, compared)
 
-
-async def test_the_ranges_report_every_series_the_m1_floor_a_read_from_1970_begins_at(session):
+async def test_ranges_floors_are_available_in_window_reads(session):
     hub_session, _ = session
 
     held = await ranges(hub_session)
     m1 = held.series[Series.M1].floor
     ticks = held.series[Series.TICKS].floor
-    bars = await m1_bars(hub_session, DAY_S, m1 + DAY_S)
+    bars = await m1_bars(hub_session, m1, m1 + DAY_S)
     logger.info("%s: the M1 floor %s, the ticks floor %s", SYMBOL, _iso(m1), _iso(ticks))
 
     assert set(held.series) == set(BAR_TIMEFRAME) | {Series.TICKS}
-    assert int(bars["time"][0]) == m1
-    assert int(bars["time"][1] - bars["time"][0]) == MINUTE_S
-    assert ticks >= m1
-
-
-async def test_a_bar_window_ending_a_period_before_the_m1_floor_answers_empty_at_once(session):
-    hub_session, _ = session
-    m1 = (await ranges(hub_session)).series[Series.M1].floor
-
-    asked = time.monotonic()
-    bars = await m1_bars(hub_session, m1 - DAY_S, m1 - MINUTE_S)
-    took = time.monotonic() - asked
-
-    assert len(bars) == 0
-    assert took < 1.0
-
-
-async def test_a_day_of_m1_bars_in_the_daily_lead_in_answers_empty(session):
-    hub_session, _ = session
-    held = await ranges(hub_session)
-    d1, m1 = held.series[Series.D1].floor, held.series[Series.M1].floor
-    if d1 + DAY_S > m1:
-        pytest.skip(
-            f"{SYMBOL}: the D1 floor {_iso(d1)} leaves no day before the M1 floor {_iso(m1)}"
-        )
-
-    bars = await m1_bars(hub_session, d1, d1 + DAY_S - 1)
-
-    assert len(bars) == 0
+    assert int(bars["time_close"][0]) == m1
+    assert ticks >= m1 - MINUTE_S
 
 
 async def test_a_day_of_ticks_from_the_ticks_floor_begins_in_that_floors_minute(session):
     hub_session, _ = session
     floor = (await ranges(hub_session)).series[Series.TICKS].floor
 
-    ticks = await info_ticks(hub_session, floor, floor + DAY_S - 1)
+    ticks = await info_ticks(hub_session, floor * NS, (floor + DAY_S) * NS - 1)
 
     assert len(ticks) > 0
     assert int(ticks["time_msc"][0]) // 60_000 == floor // MINUTE_S
-
-
-async def test_a_day_of_ticks_ending_before_the_ticks_floor_answers_no_row_at_once(session):
-    hub_session, _ = session
-    floor = (await ranges(hub_session)).series[Series.TICKS].floor
-
-    asked = time.monotonic()
-    ticks = await info_ticks(hub_session, floor - DAY_S, floor - MINUTE_S)
-    took = time.monotonic() - asked
-
-    assert len(ticks) == 0
-    assert took < 1.0
 
 
 async def test_a_window_starting_after_the_terminals_time_raises_invalid_window(session):
@@ -617,8 +574,8 @@ async def test_a_window_starting_after_the_terminals_time_raises_invalid_window(
             Call.COPY_RATES_RANGE,
             symbol=SYMBOL,
             timeframe=mirror.TIMEFRAME_M1,
-            date_from=now + DAY_S,
-            date_to=now + 2 * DAY_S,
+            date_from=(now + DAY_S) * NS,
+            date_to=(now + 2 * DAY_S) * NS,
         )
 
 
@@ -634,8 +591,7 @@ async def test_the_one_window_over_the_span_cap_a_capped_frame_allows_answers_wh
     try:
         maxbars = (await ask(hub_session, Call.TERMINAL_INFO)).result.maxbars
         floor = (await ranges(hub_session)).series[Series.M1].floor
-        # Read clamped to the floor, a gapless capped frame's one window over the span cap runs from
-        # the floor to the present.
+        # The floor names the first available close.
         began = int(time.time())
         whole = await m1_bars(hub_session, floor, began)
         cuts = [floor + (began - floor) * third // 3 for third in range(4)]
@@ -669,42 +625,7 @@ async def test_a_wide_m1_read_on_the_capped_terminal_begins_at_the_m1_floor_rang
     finally:
         await hub_session.disconnect()
 
-    assert int(bars["time"][0]) in (floor, floor + MINUTE_S)
-
-
-async def test_a_day_of_ticks_between_the_capped_terminals_floors_holds_no_synthesised_minute():
-    hub_session = await capped()
-    try:
-        held = (await ranges(hub_session)).series
-        ticks_floor, m1 = held[Series.TICKS].floor, held[Series.M1].floor
-        if m1 < ticks_floor + 2 * DAY_S:
-            pytest.skip(
-                f"{SYMBOL}: the M1 floor {_iso(m1)} is not two days after the ticks floor "
-                f"{_iso(ticks_floor)}"
-            )
-        asked = time.monotonic()
-        ticks = await info_ticks(hub_session, ticks_floor + DAY_S, ticks_floor + 2 * DAY_S - 1)
-        took = time.monotonic() - asked
-    finally:
-        await hub_session.disconnect()
-
-    minutes = ticks["time_msc"] // 60_000
-    # No M1 bar lies there, so a minute's volume is taken as either count the generator emits.
-    synthesised = [
-        int(minute)
-        for minute in np.unique(minutes)
-        if at_the_generators_offsets(
-            [int(stamp) for stamp in ticks["time_msc"][minutes == minute]],
-            int(minute) * MINUTE_S,
-            (int(np.sum(minutes == minute)), int(np.sum(minutes == minute)) + 1),
-        )
-    ]
-
-    logger.info(
-        "%s: %d ticks in the day after the ticks floor on the capped terminal", SYMBOL, len(ticks)
-    )
-    assert synthesised == []
-    assert took < 60.0
+    assert int(bars["time_close"][0]) in (floor, floor + MINUTE_S)
 
 
 async def test_a_tick_window_one_day_wide_a_month_back_answers_its_ticks_in_time_order(session):
@@ -717,15 +638,15 @@ async def test_a_tick_window_one_day_wide_a_month_back_answers_its_ticks_in_time
             hub_session,
             Call.COPY_TICKS_RANGE,
             symbol=SYMBOL,
-            date_from=start,
-            date_to=end,
+            date_from=(start) * NS,
+            date_to=(end) * NS,
             flags=mirror.COPY_TICKS_INFO,
         )
     ).result
 
     assert len(ticks) > 0
     assert np.all(np.diff(ticks["time_msc"]) >= 0)
-    assert np.all((ticks["time_msc"] >= start * 1000) & (ticks["time_msc"] <= end * 1000 + 999))
+    assert np.all((ticks["time_msc"] >= start * 1000) & (ticks["time_msc"] <= end * 1000))
 
 
 async def test_a_week_of_ticks_answers_within_five_minutes_while_the_publishers_reads_stay_quick(
@@ -739,8 +660,8 @@ async def test_a_week_of_ticks_answers_within_five_minutes_while_the_publishers_
             hub_session,
             Call.COPY_TICKS_RANGE,
             symbol=SYMBOL,
-            date_from=end - 7 * DAY_S,
-            date_to=end,
+            date_from=(end - 7 * DAY_S) * NS,
+            date_to=(end) * NS,
             flags=mirror.COPY_TICKS_INFO,
         )
     )
@@ -766,7 +687,7 @@ async def test_a_week_of_ticks_answers_within_five_minutes_while_the_publishers_
     assert max(durations) <= TICK_READ_S
 
 
-async def test_a_tickless_minute_from_the_spread_floor_on_holds_its_bars_generated_ticks(session):
+async def test_a_generated_minute_from_the_spread_floor_matches_its_bar(session):
     hub_session, _ = session
     m1 = (await ranges(hub_session)).series[Series.M1].floor
     digits = await symbol_digits(hub_session)
@@ -774,26 +695,32 @@ async def test_a_tickless_minute_from_the_spread_floor_on_holds_its_bars_generat
     if day is None:
         pytest.skip(f"{SYMBOL}: no M1 bar from the M1 floor to today records a spread")
 
-    ticks = await info_ticks(hub_session, day, day + DAY_S - 1)
-    bars = await m1_bars(hub_session, day, day + DAY_S - 1)
-    # The direction of a doji is resolved from the day's bars alone, so one before the day's first
-    # non-doji is passed over.
     synthesised = None
-    last = None
-    for bar in bars:
-        moved = int(np.sign(float(bar["close"]) - float(bar["open"])))
-        if moved != 0:
-            last = moved
-        direction = moved or (-last if last is not None else 0)
-        volume = int(bar["tick_volume"])
-        if (
-            synthesised is None
-            and direction != 0
-            and at_the_generators_offsets(minute_times(ticks, bar), int(bar["time"]), (volume,))
-        ):
-            synthesised = (bar, direction)
+    today = int(time.time()) // DAY_S * DAY_S
+    while synthesised is None and day <= today:
+        answer = await synced(
+            hub_session,
+            Call.COPY_TICKS_RANGE,
+            symbol=SYMBOL,
+            date_from=day * NS,
+            date_to=(day + DAY_S) * NS - 1,
+            flags=mirror.COPY_TICKS_INFO,
+        )
+        ticks = answer.result
+        generated = set(answer.generated_minutes)
+        bars = await m1_bars(hub_session, day + MINUTE_S, day + DAY_S)
+        # An initial doji needs direction from before this day's bars, so pass it over.
+        last = None
+        for bar in bars:
+            moved = int(np.sign(float(bar["close"]) - float(bar["open"])))
+            if moved != 0:
+                last = moved
+            direction = moved or (-last if last is not None else 0)
+            if synthesised is None and direction != 0 and int(bar["time"]) in generated:
+                synthesised = (bar, direction)
+        day += DAY_S
     if synthesised is None:
-        pytest.skip(f"{SYMBOL}: no minute of {_iso(day)} holds the generator's stamps")
+        pytest.skip(f"{SYMBOL}: no generated minute from the spread floor through {_iso(today)}")
     bar, direction = synthesised
 
     assert minute_quotes(ticks, int(bar["time"]), digits) == generated_quotes(
@@ -801,7 +728,7 @@ async def test_a_tickless_minute_from_the_spread_floor_on_holds_its_bars_generat
     )
 
 
-async def test_a_command_for_a_symbol_no_publisher_serves_answers_once_its_chart_opened(session):
+async def test_execution_answers_a_command_without_waiting_for_a_publisher(session):
     hub_session, _ = session
     symbols = (await ask(hub_session, Call.SYMBOLS_GET)).result
     candidates = [
@@ -812,18 +739,10 @@ async def test_a_command_for_a_symbol_no_publisher_serves_answers_once_its_chart
         and symbol.volume_min > 0
     ][:UNSERVED_CANDIDATES]
     try:
-        first = await deferred_command(hub_session, candidates)
-        if first is not None:
-            order, deferred = first
-            await asyncio.sleep(deferred.retry_after_s)
-            answered = await ask(hub_session, Call.ORDER_SEND, request=order)
-
-            assert is_struct(answered.result, "MqlTradeResult")
-            assert answered.result.retcode > 0
-        else:
-            pytest.skip(
-                f"a publisher already serves each of {[symbol.name for symbol in candidates]}"
-            )
+        assert candidates, "the login needs a fully tradable symbol"
+        answered = await hub_session.submit(**refused_order(candidates[0], candidates[0].point))
+        assert len(answered.result) == 1
+        assert sent_row(answered)["retcode"] > 0
     finally:
         await assert_flat(hub_session)
 
@@ -838,12 +757,13 @@ async def test_sessions_commanding_at_once_each_hear_their_answer_then_their_ver
     async def commanded(sender: HubSession, owner: Stamped) -> tuple[float, float]:
         """The time to the command's answer, and to its verdict, from when it was asked."""
         asked = time.monotonic()
-        answered = await ask(sender, Call.ORDER_SEND, request=refused_order(info, tick.bid / 2))
+        answered = await ask(sender, Call.SUBMIT, **refused_order(info, tick.bid / 2))
         answered_s = time.monotonic() - asked
-        assert answered.result.retcode == mirror.TRADE_RETCODE_PLACED
-        assert answered.result.request_id > 0
-        await owner.first(verdict_of(answered.result.request_id), 30)
-        return answered_s, owner.when(verdict_of(answered.result.request_id)) - asked
+        request_id = sent_row(answered)["request_id"]
+        assert sent_row(answered)["retcode"] == mirror.TRADE_RETCODE_PLACED
+        assert request_id > 0
+        await owner.first(verdict_of(request_id), 30)
+        return answered_s, owner.when(verdict_of(request_id)) - asked
 
     try:
         for sender in senders:

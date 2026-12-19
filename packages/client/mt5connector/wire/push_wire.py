@@ -27,12 +27,14 @@ class Role(StrEnum):
 
 
 class ChartRole(StrEnum):
-    """What an EA serves, as its chart's template sets it: the spawner the account and the charts, a
-    publisher its symbol but its history, which a history EA serves."""
+    """What an EA serves: chart control, account reads, a symbol's live data, its history, or every
+    symbol's orders and order events."""
 
     SPAWNER = "spawner"
     PUBLISHER = "publisher"
     HISTORY = "history"
+    ACCOUNT = "account"
+    EXECUTION = "execution"
 
 
 class ChartState(StrEnum):
@@ -77,6 +79,30 @@ class MqlError(IntEnum):
 # The enums of SymbolInfoCommissions' MqlCommission and MqlCommissionTier, as the MQL5 reference's
 # SymbolInfoCommissions page lists them: each member by the name EnumToString gives it, since the
 # reference names the members without their values.
+
+
+class CommandSide(IntEnum):
+    """Which way an order intent trades."""
+
+    BUY = 0
+    SELL = 1
+
+
+class CommandKind(IntEnum):
+    """What an order intent places: a market deal, or a pending order resting at its price, its
+    trigger, or its trigger with its price as the limit."""
+
+    MARKET = 0
+    LIMIT = 1
+    STOP = 2
+    STOP_LIMIT = 3
+
+
+class CommandSlot(IntEnum):
+    """The level of a position's exit bracket a bracket intent addresses."""
+
+    SL = 0
+    TP = 1
 
 
 class CommissionMode(StrEnum):

@@ -1,7 +1,10 @@
 """The fitted every-tick rules' oracle against each rule's worked example, every expectation derived
 by hand from the rule's formula beside it. Prices are integer points."""
 
+import pytest
 import tickgen_oracle as oracle
+
+pytestmark = pytest.mark.unit
 
 
 def test_a_bar_whose_last_saw_meets_its_low_emits_one_tick_fewer_than_its_volume():

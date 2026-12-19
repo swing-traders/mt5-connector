@@ -1,20 +1,29 @@
 """The hub's call registry: the calls, who serves each and under which deadline, their arguments and
 answers on the wire, and the results a session hands back."""
 
+import struct
+
 import numpy as np
 import pytest
 
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import CodecError, Writer
+from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import BARS, TICK_TIMEFRAME, Series
-from mt5connector.wire.push_wire import ChartRole, TransactionType
+from mt5connector.wire.push_wire import (
+    ChartRole,
+    CommandKind,
+    CommandSide,
+    CommandSlot,
+    TransactionType,
+)
 
 Call = calls.Call
 ArgType = calls.ArgType
 _TICKS = np.dtype(list(mirror.TICKS.dtype))
 _BARS = np.dtype(list(BARS.dtype))
 
-SPAWNER_CALLS = {
+ACCOUNT_CALLS = {
     Call.ACCOUNT_INFO,
     Call.TERMINAL_INFO,
     Call.SYMBOLS_GET,
@@ -28,7 +37,10 @@ SPAWNER_CALLS = {
 HISTORY_CALLS = {Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE, Call.RANGES}
 # A position's deals, which the history EA answers at once.
 HISTORY_DEALS_CALLS = {Call.HISTORY_DEALS_RECOVER}
-PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK, Call.ORDER_SEND, Call.OUTCOMES}
+PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK}
+# The order intents, the execution EA's commands.
+COMMAND_CALLS = {Call.SUBMIT, Call.CLOSE, Call.BRACKET, Call.MODIFY, Call.CANCEL}
+EXECUTION_CALLS = COMMAND_CALLS | {Call.OUTCOMES}
 HUB_CALLS = {Call.COMMISSION_SCHEDULE, Call.TRADING_SESSIONS}
 
 
@@ -82,7 +94,7 @@ def test_margin_rates_decode_in_the_eight_terminal_order_kinds_order():
     assert result.sell_stop_limit_maintenance == 16.0
 
 
-def test_the_registry_serves_the_eighteen_calls():
+def test_the_registry_serves_the_twenty_two_calls():
     assert {call.name.lower() for call in calls.CALLS} == {
         "account_info",
         "terminal_info",
@@ -93,7 +105,11 @@ def test_the_registry_serves_the_eighteen_calls():
         "orders_get",
         "history_orders_get",
         "history_deals_get",
-        "order_send",
+        "submit",
+        "close",
+        "bracket",
+        "modify",
+        "cancel",
         "copy_rates_range",
         "copy_ticks_range",
         "ranges",
@@ -111,8 +127,9 @@ def test_each_call_is_served_by_the_role_the_design_gives_it():
         served.setdefault(row.role, set()).add(call)
 
     assert served == {
-        ChartRole.SPAWNER: SPAWNER_CALLS,
+        ChartRole.ACCOUNT: ACCOUNT_CALLS,
         ChartRole.PUBLISHER: PUBLISHER_CALLS,
+        ChartRole.EXECUTION: EXECUTION_CALLS,
         ChartRole.HISTORY: HISTORY_CALLS | HISTORY_DEALS_CALLS,
         None: HUB_CALLS,
     }
@@ -123,12 +140,12 @@ def test_a_command_waits_under_the_command_deadline_the_history_under_its_own_th
 
     assert set(calls.Wait) == {calls.Wait.READ, calls.Wait.COMMAND, calls.Wait.HISTORY}
     assert calls.HISTORY_BUSY_S == 900
-    assert {call for call, wait in waits.items() if wait is calls.Wait.COMMAND} == {Call.ORDER_SEND}
+    assert {call for call, wait in waits.items() if wait is calls.Wait.COMMAND} == COMMAND_CALLS
     assert {call for call, wait in waits.items() if wait is calls.Wait.HISTORY} == HISTORY_CALLS
     assert all(
         wait is calls.Wait.READ
         for call, wait in waits.items()
-        if call not in HISTORY_CALLS | {Call.ORDER_SEND}
+        if call not in HISTORY_CALLS | COMMAND_CALLS
     )
 
 
@@ -140,16 +157,16 @@ def test_a_command_waits_under_the_command_deadline_the_history_under_its_own_th
             [
                 ("symbol", ArgType.STRING, True),
                 ("timeframe", ArgType.INTEGER, True),
-                ("date_from", ArgType.EPOCH, True),
-                ("date_to", ArgType.EPOCH, True),
+                ("date_from", ArgType.EPOCH_NS, True),
+                ("date_to", ArgType.EPOCH_NS, True),
             ],
         ),
         (
             Call.COPY_TICKS_RANGE,
             [
                 ("symbol", ArgType.STRING, True),
-                ("date_from", ArgType.EPOCH, True),
-                ("date_to", ArgType.EPOCH, True),
+                ("date_from", ArgType.EPOCH_NS, True),
+                ("date_to", ArgType.EPOCH_NS, True),
                 ("flags", ArgType.INTEGER, True),
             ],
         ),
@@ -163,7 +180,65 @@ def test_a_command_waits_under_the_command_deadline_the_history_under_its_own_th
                 ("position", ArgType.INTEGER, False),
             ],
         ),
-        (Call.ORDER_SEND, [("request", ArgType.TRADE_REQUEST, True)]),
+        (
+            Call.SUBMIT,
+            [
+                ("symbol", ArgType.STRING, True),
+                ("magic", ArgType.INTEGER, True),
+                ("comment", ArgType.STRING, True),
+                ("side", ArgType.INTEGER, True),
+                ("kind", ArgType.INTEGER, True),
+                ("volume", ArgType.DOUBLE, True),
+                ("price", ArgType.DOUBLE, True),
+                ("trigger", ArgType.DOUBLE, True),
+                ("expiry", ArgType.EPOCH, True),
+                ("deviation", ArgType.INTEGER, True),
+            ],
+        ),
+        (
+            Call.CLOSE,
+            [
+                ("symbol", ArgType.STRING, True),
+                ("magic", ArgType.INTEGER, True),
+                ("comment", ArgType.STRING, True),
+                ("position", ArgType.INTEGER, True),
+                ("side", ArgType.INTEGER, True),
+                ("volume", ArgType.DOUBLE, True),
+                ("deviation", ArgType.INTEGER, True),
+            ],
+        ),
+        (
+            Call.BRACKET,
+            [
+                ("symbol", ArgType.STRING, True),
+                ("magic", ArgType.INTEGER, True),
+                ("position", ArgType.INTEGER, True),
+                ("slot", ArgType.INTEGER, True),
+                ("generation", ArgType.INTEGER, True),
+                ("sl", ArgType.DOUBLE, True),
+                ("tp", ArgType.DOUBLE, True),
+            ],
+        ),
+        (
+            Call.MODIFY,
+            [
+                ("symbol", ArgType.STRING, True),
+                ("magic", ArgType.INTEGER, True),
+                ("ticket", ArgType.INTEGER, True),
+                ("kind", ArgType.INTEGER, True),
+                ("price", ArgType.DOUBLE, True),
+                ("trigger", ArgType.DOUBLE, True),
+                ("expiry", ArgType.EPOCH, True),
+            ],
+        ),
+        (
+            Call.CANCEL,
+            [
+                ("symbol", ArgType.STRING, True),
+                ("magic", ArgType.INTEGER, True),
+                ("tickets", ArgType.TICKETS, True),
+            ],
+        ),
         (
             Call.OUTCOMES,
             [("symbol", ArgType.STRING, True), ("request_ids", ArgType.REQUEST_IDS, True)],
@@ -184,22 +259,13 @@ def test_a_calls_arguments_travel_by_their_wire_types(call, arguments):
     ] == arguments
 
 
-@pytest.mark.parametrize("call", [Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE, Call.RANGES])
-def test_a_hub_argument_travels_after_the_eas_and_never_reaches_a_row_the_ea_reads(call):
-    row = calls.CALLS[call]
-    arguments = {"symbol": "EURUSD"}
-    if call is Call.COPY_RATES_RANGE:
-        arguments |= {"timeframe": 1, "date_from": 100, "date_to": 200}
-    elif call is Call.COPY_TICKS_RANGE:
-        arguments |= {"date_from": 100, "date_to": 200, "flags": 1}
-    ea_count, ea_body = calls.encode_arguments(row, arguments)
-    count, body = calls.encode_arguments(row, arguments | {"source": calls.Source.TERMINAL})
-    decoded = calls.decode_arguments(row, binary.Request(1, call, count, body))
-    assert decoded == arguments | {"source": calls.Source.TERMINAL}
-    assert row.hub_arguments == (calls.Argument("source", calls.ArgType.INTEGER, False),)
-    assert len(row.arguments) == ea_count
-    assert body[: len(ea_body)] == ea_body
-    assert body[len(ea_body)] == len(row.arguments)
+@pytest.mark.parametrize("flags", [0, 3, 4, -2])
+def test_an_integer_tick_selection_travels_unchanged(flags):
+    row = calls.CALLS[Call.COPY_TICKS_RANGE]
+    arguments = {"symbol": "X", "date_from": 1, "date_to": 2, "flags": flags}
+    count, body = calls.encode_arguments(row, arguments)
+
+    assert calls.decode_arguments(row, binary.Request(1, row.call, count, body)) == arguments
 
 
 @pytest.mark.parametrize(
@@ -213,7 +279,11 @@ def test_a_hub_argument_travels_after_the_eas_and_never_reaches_a_row_the_ea_rea
         (Call.HISTORY_ORDERS_GET, calls.Shape.STRUCTS, "TradeOrder"),
         (Call.HISTORY_DEALS_GET, calls.Shape.STRUCTS, "TradeDeal"),
         (Call.HISTORY_DEALS_RECOVER, calls.Shape.STRUCTS, "TradeDeal"),
-        (Call.ORDER_SEND, calls.Shape.STRUCT, "MqlTradeResult"),
+        (Call.SUBMIT, calls.Shape.COMMAND_RESULTS, None),
+        (Call.CLOSE, calls.Shape.COMMAND_RESULTS, None),
+        (Call.BRACKET, calls.Shape.COMMAND_RESULTS, None),
+        (Call.MODIFY, calls.Shape.COMMAND_RESULTS, None),
+        (Call.CANCEL, calls.Shape.COMMAND_RESULTS, None),
         (Call.OUTCOMES, calls.Shape.TRANSACTIONS, None),
         (Call.SYMBOL_INFO_TICK, calls.Shape.TICK, None),
         (Call.COPY_TICKS_RANGE, calls.Shape.TICKS, None),
@@ -232,7 +302,7 @@ def test_a_calls_answer_has_the_shape_of_its_result(call, shape, layout):
 
 def test_a_terminal_info_drops_the_member_no_mql5_property_backs_and_a_result_its_request():
     terminal = calls.CALLS[Call.TERMINAL_INFO].layout
-    result = calls.CALLS[Call.ORDER_SEND].layout
+    result = binary.TRADE_RESULT
 
     # Without tradeapi_disabled, which no MQL5 property backs, and community_balance, which the
     # terminal refuses without an MQL5 community login.
@@ -281,12 +351,12 @@ def test_a_terminal_info_drops_the_member_no_mql5_property_backs_and_a_result_it
             {"symbol": "XAUUSD", "date_from": 1, "date_to": 2, "flags": 1},
             "XAUUSD",
         ),
-        (Call.ORDER_SEND, {"request": calls.trade_request({"symbol": "US500#"})}, "US500#"),
-        (Call.POSITIONS_GET, {"symbol": "EURUSD"}, None),
+        (Call.CANCEL, {"symbol": "US500#", "magic": 1, "tickets": (9001,)}, "US500#"),
+        (Call.POSITIONS_GET, {"symbol": "EURUSD"}, "EURUSD"),
         (Call.RANGES, {"symbol": "GBPUSD"}, "GBPUSD"),
         (Call.HISTORY_DEALS_RECOVER, {"position": 9001, "symbol": "AUDCAD"}, "AUDCAD"),
     ],
-    ids=["read", "history", "command", "spawner", "ranges", "recovery"],
+    ids=["read", "history", "command", "symbol-positions", "ranges", "recovery"],
 )
 def test_a_request_is_routed_by_its_calls_symbol(call, arguments, symbol):
     assert calls.routed_symbol(calls.CALLS[call], arguments) == symbol
@@ -308,9 +378,33 @@ def test_a_request_is_routed_by_its_calls_symbol(call, arguments, symbol):
             {"symbol": "EURUSD", "timeframe": 16385, "date_from": 0, "date_to": 1_752_570_000},
         ),
         (
-            Call.ORDER_SEND,
-            {"request": calls.trade_request({"symbol": "EURUSD", "volume": 0.1, "magic": 2**62})},
+            Call.SUBMIT,
+            {
+                "symbol": "EURUSD",
+                "magic": 2**62,
+                "comment": "c0ffee",
+                "side": CommandSide.SELL,
+                "kind": CommandKind.STOP_LIMIT,
+                "volume": 0.1,
+                "price": 1.0712,
+                "trigger": 1.0725,
+                "expiry": 1_760_000_000,
+                "deviation": 20,
+            },
         ),
+        (
+            Call.BRACKET,
+            {
+                "symbol": "EURUSD",
+                "magic": 1,
+                "position": 9001,
+                "slot": CommandSlot.TP,
+                "generation": 2,
+                "sl": 1.07,
+                "tp": 0.0,
+            },
+        ),
+        (Call.CANCEL, {"symbol": "EURUSD", "magic": 1, "tickets": (1, 2**64 - 1)}),
         (Call.OUTCOMES, {"symbol": "EURUSD", "request_ids": (1, 2, 4_294_967_295)}),
         (Call.COMMISSION_SCHEDULE, {"symbol": "ünïcødé"}),
     ],
@@ -331,7 +425,24 @@ def test_a_calls_arguments_round_trip(call, arguments):
         (Call.HISTORY_DEALS_GET, {"date_from": 1}, "history_deals_get: the arguments name none"),
         (Call.SYMBOL_INFO, {"symbol": 7}, "symbol_info.symbol: 7 is not a string"),
         (Call.POSITIONS_GET, {"ticket": True}, "positions_get.ticket: True is not an integer"),
-        (Call.ORDER_SEND, {"request": {"symbol": "X"}}, "order_send.request: not a whole"),
+        (
+            Call.CANCEL,
+            {"symbol": "X", "magic": 1, "tickets": (-1,)},
+            "cancel.tickets: \\(-1,\\) are not uint64",
+        ),
+        (
+            Call.BRACKET,
+            {
+                "symbol": "X",
+                "magic": 1,
+                "position": 1,
+                "slot": 0,
+                "generation": 1,
+                "sl": 1,
+                "tp": 0.0,
+            },
+            "bracket.sl: 1 is not a float",
+        ),
         (Call.OUTCOMES, {"symbol": "X", "request_ids": (-1,)}, "outcomes.request_ids: \\(-1,\\)"),
     ],
     ids=[
@@ -340,7 +451,8 @@ def test_a_calls_arguments_round_trip(call, arguments):
         "no-form",
         "string",
         "integer",
-        "partial-request",
+        "negative-ticket",
+        "integer-level",
         "negative-id",
     ],
 )
@@ -361,36 +473,69 @@ def test_arguments_out_of_their_calls_order_are_refused_on_arrival():
         calls.decode_arguments(row, binary.Request(1, Call.COPY_TICKS_RANGE, 2, writer.payload()))
 
 
-def test_a_trade_request_is_whole_with_every_member_not_given_zero():
-    request = calls.trade_request({"symbol": "EURUSD", "volume": 0.1, "action": 1})
+def test_no_command_names_a_position_ticket_nor_carries_a_venue_request():
+    """A command names a pending order by its ticket and a position by its identifier; only the
+    connector's own argument types travel, never an MqlTradeRequest."""
+    for call in COMMAND_CALLS:
+        row = calls.CALLS[call]
+        names = {argument.name for argument in row.arguments}
+        assert names.isdisjoint({"request", "position_ticket", "order", "position_by"})
+        assert {argument.type for argument in row.arguments} <= {
+            ArgType.INTEGER,
+            ArgType.STRING,
+            ArgType.EPOCH,
+            ArgType.DOUBLE,
+            ArgType.TICKETS,
+        }
+    assert "ticket" in {argument.name for argument in calls.CALLS[Call.MODIFY].arguments}
+    assert "tickets" in {argument.name for argument in calls.CALLS[Call.CANCEL].arguments}
 
-    assert request == {
-        "action": 1,
-        "magic": 0,
-        "order": 0,
-        "symbol": "EURUSD",
-        "volume": 0.1,
-        "price": 0.0,
-        "stoplimit": 0.0,
-        "sl": 0.0,
-        "tp": 0.0,
-        "deviation": 0,
-        "type": 0,
-        "type_filling": 0,
-        "type_time": 0,
-        "expiration": 0,
-        "comment": "",
-        "position": 0,
-        "position_by": 0,
-    }
-    with pytest.raises(ValueError, match="MqlTradeRequest: unknown field: lots"):
-        calls.trade_request({"lots": 1})
+
+def test_an_intents_side_kind_and_slot_arrive_as_their_members():
+    row = calls.CALLS[Call.MODIFY]
+    count, body = calls.encode_arguments(
+        row,
+        {
+            "symbol": "EURUSD",
+            "magic": 1,
+            "ticket": 9001,
+            "kind": 2,
+            "price": 0.0,
+            "trigger": 1.09,
+            "expiry": 0,
+        },
+    )
+
+    decoded = calls.decode_arguments(row, binary.Request(1, Call.MODIFY, count, body))
+
+    assert decoded["kind"] is CommandKind.STOP
+
+
+def test_an_intent_naming_a_kind_no_member_has_is_refused_on_arrival():
+    row = calls.CALLS[Call.MODIFY]
+    count, body = calls.encode_arguments(
+        row,
+        {
+            "symbol": "EURUSD",
+            "magic": 1,
+            "ticket": 9001,
+            "kind": 9,
+            "price": 0.0,
+            "trigger": 0.0,
+            "expiry": 0,
+        },
+    )
+
+    with pytest.raises(CodecError, match="kind 9 is not a CommandKind"):
+        calls.decode_arguments(row, binary.Request(1, Call.MODIFY, count, body))
 
 
 # ── Results ───────────────────────────────────────────────────────────────────
 
 
 def _answer(call, value, *, part=0, last=True):
+    if call in (Call.COPY_RATES_RANGE, Call.COPY_TICKS_RANGE):
+        value = HistoryRows(value, 0)
     count, body = calls.write_result(calls.CALLS[call], value)
     return binary.Answer(1, part, last, 0, count, body)
 
@@ -432,7 +577,7 @@ def test_struct_rows_in_parts_join_in_order():
 def outcome(
     request_id: int, retcode=mirror.TRADE_RETCODE_INVALID_EXPIRATION
 ) -> binary.TradeTransaction:
-    """A REQUEST transaction as a publisher's outcome log holds it."""
+    """A REQUEST transaction as the execution EA's outcome ring holds it."""
     return binary.TradeTransaction(
         zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
         zeroed(
@@ -472,6 +617,48 @@ def test_an_eas_outcomes_are_read_as_the_three_structs_of_each_transaction_back_
     assert held == [outcome(7), outcome(9)]
 
 
+def command_result(order: int, retcode=mirror.TRADE_RETCODE_PLACED, error=0):
+    """A cancel's row as the execution EA answers it: the remove it sent and MT5's result."""
+    return binary.CommandResult(
+        zeroed(
+            binary.TRADE_REQUEST, action=mirror.TRADE_ACTION_REMOVE, symbol="EURUSD", order=order
+        ),
+        zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=order + 1),
+        error,
+    )
+
+
+def test_a_commands_rows_round_trip_and_join_across_parts_in_order():
+    row = calls.CALLS[Call.CANCEL]
+    parts = [
+        calls.read_hub_result(row, _answer(Call.CANCEL, [command_result(1)], last=False)),
+        calls.read_hub_result(
+            row,
+            _answer(Call.CANCEL, [command_result(2, retcode=0, error=4754)], part=1),
+        ),
+    ]
+
+    rows = calls.typed(row, calls.joined(row, parts))
+
+    assert rows == (command_result(1), command_result(2, retcode=0, error=4754))
+
+
+def test_an_eas_command_rows_are_the_request_the_result_and_the_error_back_to_back():
+    row = calls.CALLS[Call.SUBMIT]
+    writer = Writer()
+    for order in (5, 6):
+        binary.write_record(writer, binary.TRADE_REQUEST, command_result(order).request)
+        binary.write_record(writer, binary.TRADE_RESULT, command_result(order).result)
+        writer.i32(4756)
+
+    held = calls.read_ea_result(row, binary.Answer(1, 0, True, 0, 2, writer.payload()))
+
+    assert held == [
+        binary.CommandResult(command_result(5).request, command_result(5).result, 4756),
+        binary.CommandResult(command_result(6).request, command_result(6).result, 4756),
+    ]
+
+
 def test_tick_rows_in_parts_join_into_one_array():
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
     parts = [
@@ -479,7 +666,7 @@ def test_tick_rows_in_parts_join_into_one_array():
         calls.read_hub_result(row, _answer(Call.COPY_TICKS_RANGE, ticks(3_000))),
     ]
 
-    joined = calls.joined(row, parts)
+    joined = calls.joined(row, parts).rows
 
     assert joined.dtype == _TICKS
     assert joined["time_msc"].tolist() == [1_000, 2_000, 3_000]
@@ -489,7 +676,7 @@ def test_bars_reach_a_consumer_with_their_close():
     row = calls.CALLS[Call.COPY_RATES_RANGE]
     bars = np.array([(60, 1.0, 1.1, 0.9, 1.05, 3, 1, 0, 120)], dtype=_BARS)
 
-    value = calls.read_hub_result(row, _answer(Call.COPY_RATES_RANGE, bars))
+    value = calls.read_hub_result(row, _answer(Call.COPY_RATES_RANGE, bars)).rows
 
     assert value.dtype == _BARS
     assert value[["time", "time_close"]].tolist() == [(60, 120)]
@@ -543,15 +730,18 @@ def test_a_struct_result_of_two_records_is_refused():
 
 
 @pytest.mark.parametrize("last", [True, False], ids=["last", "before-the-last"])
-def test_a_part_of_an_eas_history_read_is_its_rows_alone(last):
+def test_a_part_of_an_eas_history_read_preserves_rows_and_rejects_trailing_bytes(last):
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
     rows = ticks(5_000)
 
-    held = calls.read_ea_result(row, binary.Answer(1, 0, last, 0, 1, rows.tobytes()))
+    prefix = struct.pack("<qqI", 2_000_000_000, 5999, 0)
+    held = calls.read_ea_result(row, binary.Answer(1, 0, last, 0, 1, prefix + rows.tobytes())).rows
 
     assert held["time_msc"].tolist() == [5_000]
     with pytest.raises(CodecError, match="1 bytes past the end"):
-        calls.read_ea_result(row, binary.Answer(1, 0, last, 0, 1, rows.tobytes() + b"\x00"))
+        calls.read_ea_result(
+            row, binary.Answer(1, 0, last, 0, 1, prefix + rows.tobytes() + b"\x00")
+        )
 
 
 def _ea_ranges(
@@ -588,14 +778,12 @@ def test_an_eas_ranges_answer_carries_the_first_real_tick_after_maxbars():
     assert held.floors == {Series.TICKS: 1_500_000_000}
 
 
-def test_ranges_carry_the_download_bound_and_failure_beside_the_tick_era():
+def test_ranges_carry_the_first_real_tick_beside_available_floors():
     row = calls.CALLS[Call.RANGES]
     value = calls.Ranges(
         100_000,
         {Series.TICKS: calls.SeriesRange(1_500_000_000, 1_752_570_000, 1)},
         first_tick=1_600_000_000,
-        claimable_through=1_752_537_600,
-        resync_failure="202611: the month did not return",
     )
 
     assert calls.read_hub_result(row, _answer(Call.RANGES, value)) == value

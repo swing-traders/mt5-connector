@@ -11,7 +11,13 @@ from mt5connector.server.wire.history_wire import (
     TICK_TIMEFRAME,
     Series,
 )
-from mt5connector.server.wire.push_wire import ChartRole, Role
+from mt5connector.server.wire.push_wire import (
+    ChartRole,
+    CommandKind,
+    CommandSide,
+    CommandSlot,
+    Role,
+)
 
 _FAMILY = {
     mirror.Accessor.INTEGER: "Integer",
@@ -226,6 +232,16 @@ def render() -> str:
             "ENUM_HUB_ARGUMENT",
             [(f"HUB_ARGUMENT_{kind.name}", index) for index, kind in enumerate(calls.ArgType)],
         ),
+        "// An order intent's side, kind and bracket slot, by their values on the wire.\n"
+        + _enum(
+            "ENUM_COMMAND_SIDE", [(f"COMMAND_SIDE_{side.name}", side.value) for side in CommandSide]
+        ),
+        _enum(
+            "ENUM_COMMAND_KIND", [(f"COMMAND_KIND_{kind.name}", kind.value) for kind in CommandKind]
+        ),
+        _enum(
+            "ENUM_COMMAND_SLOT", [(f"COMMAND_SLOT_{slot.name}", slot.value) for slot in CommandSlot]
+        ),
         _argument_indexes(),
         '#include "hub_codec.mqh"',
         _chart_role_name(),
@@ -236,7 +252,6 @@ def render() -> str:
         _series(),
         _PROPERTY_FAILURE,
         *(_writer(writer) for writer in _WRITERS),
-        _request_reader(),
     ]
     return "\n\n".join(sections) + "\n"
 
@@ -267,7 +282,8 @@ def _constants() -> str:
         ("HUB_RATES_SIZE", str(binary.RATES.size)),
         ("HUB_PART_BYTES", str(calls.PART_BYTES)),
         ("HUB_ROLE_EA", f'"{Role.EA.value}"'),
-        ("HUB_HISTORY_BUSY_S", str(calls.HISTORY_BUSY_S)),
+        ("HUB_HISTORY_DEADLINE_S", str(calls.HISTORY_BUSY_S)),
+        ("HUB_EA_BUSY_ID", str(calls.EA_BUSY_ID)),
         ("HUB_RETRY_AFTER_MS", str(int(calls.RETRY_AFTER_S * 1000))),
         ("HUB_SPAN_MARGIN", str(history_wire.SPAN_MARGIN)),
         ("HUB_TICK_SERIES", f'"{Series.TICKS.value}"'),
@@ -331,8 +347,8 @@ def _chart_role_named() -> str:
 def _serves() -> str:
     cases = []
     for role in ChartRole:
-        served = [f"call == HUB_CALL_{row.call.name}" for row in _ea_rows() if row.role is role]
-        condition = "\n                 || ".join(served)
+        served = [f"call == HUB_CALL_{row.call.name}" for row in _ea_rows() if role in row.roles]
+        condition = "\n                 || ".join(served) if served else "false"
         cases.append(f"    case ROLE_{role.name}:\n        serves = {condition};\n        break;")
     return (
         "// Whether an EA of the role serves the call.\n"
@@ -471,21 +487,6 @@ def _writer(writer: _Writer) -> str:
         return function
     else:
         return f"// {writer.note}\n{function}"
-
-
-def _request_reader() -> str:
-    lines = []
-    for member in binary.TRADE_REQUEST.members:
-        kind = mirror.accessor(member.declared)
-        if kind is mirror.Accessor.STRING:
-            value = "r.String()"
-        elif kind is mirror.Accessor.DOUBLE:
-            value = "r.F64()"
-        else:
-            value = f"({member.declared.value})r.I64()"
-        lines.append(f"    request.{member.property} = {value};")
-    body = "\n".join(lines)
-    return f"void ReadTradeRequest(BinaryReader &r, MqlTradeRequest &request)\n{{\n{body}\n}}"
 
 
 def main() -> None:

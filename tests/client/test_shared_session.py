@@ -14,6 +14,7 @@ from exec_harness import STRATEGY_ID, TRADER_ID, RecordedExecClient, ours_deal
 from hub_double import HubDouble, eventually, zeroed
 from nautilus_trader.common import SocketState, SocketStateChanged
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.common.component import TestClock as AccountClock
 from nautilus_trader.common.factories import OrderFactory
 from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.core.uuid import UUID4
@@ -26,7 +27,8 @@ from nautilus_trader.model.identifiers import ClientId, InstrumentId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.portfolio.portfolio import Portfolio
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
-from session_double import deal_added, verdict_of
+from send_double import FailingSend
+from session_double import deal_added, ea_requests, verdict_of
 from venue_doubles import (
     account_info,
     listing,
@@ -44,13 +46,14 @@ from mt5connector.client.config import MT5Config
 from mt5connector.client.connection import MT5Connection
 from mt5connector.client.constants import MT5_VENUE
 from mt5connector.client.data import MT5DataClient
-from mt5connector.client.errors import EaError, ProtocolError, ResponseLost
+from mt5connector.client.errors import EaError, NotSent, ProtocolError, ResponseLost
 from mt5connector.client.events import DealsRecovery, deals_topic, recovery_topic
 from mt5connector.client.execution import MT5LiveExecutionClient, SendOutcome
 from mt5connector.client.parsing import venue_series
 from mt5connector.client.providers import MT5InstrumentProvider
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.binary import ErrorKind
+from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import BARS
 from mt5connector.wire.push_wire import Stream, Subscription
 
@@ -65,6 +68,7 @@ STOP_REQUEST = 41
 STOP_TICKET = 9401
 NOW_S = 1_760_000_000
 CONNECTION_LOG = "mt5connector.client.connection"
+SAFETY_TIMEOUT_S = 60
 
 
 class NodeHub(HubDouble):
@@ -107,8 +111,9 @@ class NodeHub(HubDouble):
                 return [self.deals[ticket]._asdict()]
             else:
                 return []
-        elif call is Call.ORDER_SEND:
-            return self.order_results.pop(0)._asdict()
+        elif call is Call.SUBMIT:
+            (request,) = ea_requests(call, arguments, {})
+            return [binary.CommandResult(request, self.order_results.pop(0)._asdict(), 0)]
         elif call is Call.OUTCOMES:
             return list(self.outcomes)
         elif call is Call.HISTORY_DEALS_RECOVER:
@@ -116,9 +121,12 @@ class NodeHub(HubDouble):
         elif call is Call.RANGES:
             return calls.Ranges(100_000, {})
         elif call is Call.COPY_RATES_RANGE:
-            return np.array(
-                [(NOW_S - 120, 1.085, 1.09, 1.08, 1.088, 10, 2, 0, NOW_S - 60)],
-                dtype=np.dtype(list(BARS.dtype)),
+            return HistoryRows(
+                np.array(
+                    [(NOW_S - 120, 1.085, 1.09, 1.08, 1.088, 10, 2, 0, NOW_S - 60)],
+                    dtype=np.dtype(list(BARS.dtype)),
+                ),
+                arguments["date_to"],
             )
         else:
             raise AssertionError(f"no answer for {call.name}")
@@ -233,6 +241,7 @@ class Node:
     cache: object
     ledger: list
     factory: OrderFactory
+    msgbus: MessageBus
 
     def names(self) -> list[str]:
         return [type(item).__name__ for item in self.ledger]
@@ -262,8 +271,11 @@ class Node:
         return order
 
     def last_request(self) -> dict:
-        sent = self.hub.asked(Call.ORDER_SEND)[-1]
-        return calls.decode_arguments(calls.CALLS[Call.ORDER_SEND], sent)["request"]
+        sent = self.hub.asked(Call.SUBMIT)[-1]
+        (request,) = ea_requests(
+            Call.SUBMIT, calls.decode_arguments(calls.CALLS[Call.SUBMIT], sent), {}
+        )
+        return request
 
     def refusal(self) -> binary.TradeTransaction:
         """The terminal's refusal of the stop sent under request 41."""
@@ -305,11 +317,12 @@ class Node:
         )
 
 
-async def _node(hub: NodeHub) -> Node:
+async def _node(hub: NodeHub, *, clock=None) -> Node:
     """A node connected to `hub` as NT's factories and lifecycle connect one: the connection first,
     then the data client quoting EURUSD, then the execution client."""
     config = _config(hub.port)
-    clock = LiveClock()
+    if clock is None:
+        clock = LiveClock()
     msgbus = MessageBus(trader_id=TRADER_ID, clock=clock)
     cache = TestComponentStubs.cache()
     DataEngine(msgbus, cache, clock)
@@ -352,7 +365,7 @@ async def _node(hub: NodeHub) -> Node:
     )
     await exec_client._connect()
     factory = OrderFactory(trader_id=TRADER_ID, strategy_id=STRATEGY_ID, clock=clock)
-    return Node(hub, conn, data, exec_client, cache, ledger, factory)
+    return Node(hub, conn, data, exec_client, cache, ledger, factory, msgbus)
 
 
 @pytest.fixture
@@ -361,6 +374,16 @@ async def node(node_hub):
     yield built
     if built.exec._account_task is not None:
         await built.exec._disconnect()
+    await built.conn.disconnect()
+
+
+@pytest.fixture
+async def controlled_node(node_hub):
+    clock = AccountClock()
+    clock.set_time(LiveClock().timestamp_ns())
+    built = await _node(node_hub, clock=clock)
+    yield built, clock
+    await built.exec._disconnect()
     await built.conn.disconnect()
 
 
@@ -423,7 +446,7 @@ async def test_a_node_trading_one_order_rides_one_connection_and_no_client_build
         asked = [Call(frame.call) for frame in node_hub.requests(0)]
         # The login's confirming read opens the connection.
         assert asked[0] is Call.ACCOUNT_INFO
-        assert {Call.COPY_RATES_RANGE, Call.ORDER_SEND, Call.HISTORY_DEALS_GET} <= set(asked)
+        assert {Call.COPY_RATES_RANGE, Call.SUBMIT, Call.HISTORY_DEALS_GET} <= set(asked)
         assert node_hub.subscribed(0) == [TICKS, TRANSACTIONS, MINUTES]
     finally:
         await node.exec._disconnect()
@@ -457,8 +480,8 @@ async def test_each_frame_reaches_the_client_it_concerns_and_one_no_client_takes
 # ── An outage before the reconnect ───────────────────────────────────────────
 
 
-async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_are_never_resent(
-    node, monkeypatch, caplog
+async def test_a_read_and_an_order_sent_in_an_outage_fail_not_sent_at_once_and_are_never_resent(
+    node, monkeypatch
 ):
     ended: list[tuple[Call, str, float]] = []
     loop = asyncio.get_running_loop()
@@ -476,10 +499,10 @@ async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_
     classified = []
     real_sent = node.exec._sent
 
-    async def sent(request):
-        outcome = await real_sent(request)
-        classified.append(outcome.outcome)
-        return outcome
+    async def sent(pendings, call, intent):
+        outcomes = await real_sent(pendings, call, intent)
+        classified.extend(outcome.outcome for outcome in outcomes)
+        return outcomes
 
     monkeypatch.setattr(node.exec, "_sent", sent)
     order = node.factory.stop_market(
@@ -488,34 +511,34 @@ async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_
     node.cache.add_order(order)
     await outage(node.hub)
     await asyncio.sleep(1.0)
-    with caplog.at_level(logging.INFO, logger=CONNECTION_LOG):
-        refresh = loop.create_task(node.exec._refresh_account())
-        submitting = loop.create_task(
-            node.exec._submit_order(
-                SubmitOrder(
-                    trader_id=TRADER_ID,
-                    strategy_id=STRATEGY_ID,
-                    order=order,
-                    command_id=UUID4(),
-                    ts_init=0,
-                )
+    refresh = loop.create_task(node.exec._refresh_account())
+    submitting = loop.create_task(
+        node.exec._submit_order(
+            SubmitOrder(
+                trader_id=TRADER_ID,
+                strategy_id=STRATEGY_ID,
+                order=order,
+                command_id=UUID4(),
+                ts_init=0,
             )
         )
-        with pytest.raises(ResponseLost):
-            await refresh
-        await submitting
+    )
+    with pytest.raises(NotSent):
+        await refresh
+    await submitting
 
-    # A command's deadline is 1 s and a read's 5 s, each with the session's 5 s margin.
-    [(name, after)] = [(name, after) for call, name, after in ended if call is Call.ORDER_SEND]
-    assert name == "ResponseLost" and 5.5 < after < 7.5
+    # Refused before any deadline: a command's is 1 s and a read's 5 s.
+    [(name, after)] = [(name, after) for call, name, after in ended if call is Call.SUBMIT]
+    assert name == "NotSent" and after < calls.COMMAND_DEADLINE_S
     reads = [(name, after) for call, name, after in ended if call is Call.ACCOUNT_INFO]
     assert reads != []
-    assert all(name == "ResponseLost" and 9.5 < after < 11.5 for name, after in reads)
-    assert any("a frame not sent" in record.getMessage() for record in caplog.records)
-    assert classified == [SendOutcome.LOST]
+    assert all(name == "NotSent" and after < calls.READ_DEADLINE_S for name, after in reads)
+    assert classified == [SendOutcome.NOT_SENT]
     assert node.exec._account_owed
-    # Left to reconciliation: neither accepted nor rejected.
-    assert [name for name in node.names() if name.startswith("Order")] == ["OrderSubmitted"]
+    assert [name for name in node.names() if name.startswith("Order")] == [
+        "OrderSubmitted",
+        "OrderRejected",
+    ]
 
     due_before = node.exec._account_due_ns
     await back(node.hub)
@@ -527,25 +550,188 @@ async def test_a_read_and_an_order_sent_in_an_outage_end_at_their_deadlines_and_
     )
     reconnected = range(1, len(node.hub.connections))
     assert any(node.hub.asked(Call.ACCOUNT_INFO, connection=i) != [] for i in reconnected)
-    assert node.hub.asked(Call.ORDER_SEND) == []
+    assert node.hub.asked(Call.SUBMIT) == []
 
 
 # ── A reconnect ──────────────────────────────────────────────────────────────
 
 
-async def test_one_reconnect_resends_the_wanted_set_publishes_and_asks_outcomes_once(
+@pytest.mark.parametrize("kind", ["write failed", "write timed out", "completion lost"])
+@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.SUBMIT])
+async def test_a_send_failing_after_hub_receipt_is_unknown_and_never_replayed(
+    controlled_node, monkeypatch, call, kind
+):
+    node, clock = controlled_node
+    received = asyncio.Event()
+    served = node.hub._served
+
+    async def seen(ws, request):
+        if request.call == call:
+            received.set()
+        await served(ws, request)
+
+    monkeypatch.setattr(node.hub, "_served", seen)
+    before = len(node.hub.asked(call))
+    node.hub.unanswered.add(call)
+    socket = FailingSend(node.conn.session._ws, call, kind, received=received)
+    node.conn.session._ws = socket
+    node.exec.recorded_log.reset_mock()
+    if call is Call.ACCOUNT_INFO:
+        with pytest.raises(ResponseLost):
+            await node.exec._refresh_account()
+    else:
+        await node.stop_placed()
+        assert [name for name in node.names() if name.startswith("Order")] == ["OrderSubmitted"]
+        assert node.exec.recorded_log.warning.call_count == 1
+    assert received.is_set()
+    assert socket.finished.is_set()
+    (original,) = node.hub.asked(call)[before:]
+
+    node.hub.unanswered.discard(call)
+    await drop(node.hub)
+    await eventually(lambda: len(node.hub.connections) == 2, timeout=SAFETY_TIMEOUT_S)
+    clock.set_time(
+        clock.timestamp_ns() + (node.exec._config.account_refresh_seconds + 1) * 1_000_000_000
+    )
+    await eventually(
+        lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=SAFETY_TIMEOUT_S
+    )
+    assert all(frame.request_id != original.request_id for frame in node.hub.requests(1))
+    if call is Call.SUBMIT:
+        assert node.hub.asked(Call.SUBMIT) == [original]
+
+
+@pytest.mark.parametrize("kind", ["not active", "connection changed", "enqueue failed"])
+@pytest.mark.parametrize("call", [Call.ACCOUNT_INFO, Call.SUBMIT])
+async def test_a_prewrite_refusal_fails_at_once_and_only_rejects_the_unsent_command(
+    controlled_node, call, kind
+):
+    node, clock = controlled_node
+    before = len(node.hub.asked(call))
+    socket = FailingSend(node.conn.session._ws, call, kind)
+    node.conn.session._ws = socket
+    if call is Call.ACCOUNT_INFO:
+        with pytest.raises(NotSent):
+            await node.exec._refresh_account()
+    else:
+        await node.stop_placed()
+        assert [name for name in node.names() if name.startswith("Order")] == [
+            "OrderSubmitted",
+            "OrderRejected",
+        ]
+        rejection = next(item for item in node.ledger if type(item).__name__ == "OrderRejected")
+        assert rejection.reason.startswith("not sent:")
+    assert socket.finished.is_set()
+    assert len(node.hub.asked(call)) == before
+
+    await drop(node.hub)
+    await eventually(lambda: len(node.hub.connections) == 2, timeout=SAFETY_TIMEOUT_S)
+    clock.set_time(
+        clock.timestamp_ns() + (node.exec._config.account_refresh_seconds + 1) * 1_000_000_000
+    )
+    await eventually(
+        lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=SAFETY_TIMEOUT_S
+    )
+    assert node.hub.asked(Call.SUBMIT) == []
+
+
+@pytest.mark.parametrize("kind", [None, "write failed", "write timed out", "completion lost"])
+async def test_a_placed_answer_survives_a_late_send_result_and_recovers_its_outcome_once(
+    node, monkeypatch, kind
+):
+    received = asyncio.Event()
+    release = asyncio.Event()
+    quotes = node.quotes()
+    served = node.hub._served
+
+    async def seen(ws, request):
+        await served(ws, request)
+        if request.call == Call.SUBMIT:
+            await node.ticks()
+            received.set()
+
+    monkeypatch.setattr(node.hub, "_served", seen)
+    socket = FailingSend(
+        node.conn.session._ws, Call.SUBMIT, kind, received=received, release=release
+    )
+    node.conn.session._ws = socket
+    placing = asyncio.create_task(node.stop_placed())
+    try:
+        await asyncio.wait_for(received.wait(), 2)
+        # The quote follows PLACED on the same ordered connection.
+        await eventually(lambda: node.quotes() == quotes + 1)
+        release.set()
+        await asyncio.wait_for(placing, 2)
+        assert [name for name in node.names() if name.startswith("Order")] == ["OrderSubmitted"]
+        node.hub.outcomes = [node.refusal()]
+        await drop(node.hub)
+        await eventually(lambda: "OrderRejected" in node.names(), timeout=10)
+        (outcomes,) = node.hub.asked(Call.OUTCOMES)
+        assert calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)["request_ids"] == (41,)
+        await node.conn.session.ask_outstanding()
+        assert node.hub.asked(Call.OUTCOMES) == [outcomes]
+        assert len(node.hub.asked(Call.SUBMIT)) == 1
+        assert [name for name in node.names() if name.startswith("Order")] == [
+            "OrderSubmitted",
+            "OrderRejected",
+        ]
+    finally:
+        release.set()
+        await asyncio.gather(placing, return_exceptions=True)
+
+
+async def test_a_prewrite_recovery_refusal_publishes_nothing_and_leaves_placed_orders_outstanding(
     node,
 ):
+    await node.stop_placed()
+    figures = []
+    node.exec._msgbus.subscribe(topic=deals_topic(node.exec.venue), handler=figures.append)
+    node.exec.recorded_log.reset_mock()
+    socket = FailingSend(node.conn.session._ws, Call.HISTORY_DEALS_RECOVER, "not active")
+    node.conn.session._ws = socket
+
+    await node.exec._recover(DealsRecovery(position=771, symbol="EURUSD"))
+
+    assert socket.finished.is_set()
+    assert node.hub.asked(Call.HISTORY_DEALS_RECOVER) == []
+    assert figures == []
+    warnings = node.exec.recorded_log.warning.call_args_list
+    assert len(warnings) == 1
+    assert "not recovered" in warnings[0].args[0]
+    node.hub.outcomes = [node.refusal()]
+    await drop(node.hub)
+    await eventually(lambda: "OrderRejected" in node.names(), timeout=10)
+    (outcomes,) = node.hub.asked(Call.OUTCOMES)
+    assert calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)["request_ids"] == (41,)
+    await node.conn.session.ask_outstanding()
+    assert node.hub.asked(Call.OUTCOMES) == [outcomes]
+    assert len(node.hub.asked(Call.SUBMIT)) == 1
+
+
+async def test_one_reconnect_resends_the_wanted_set_publishes_and_asks_outcomes_once(
+    controlled_node,
+):
+    node, clock = controlled_node
     await _subscribe_minute_bars(node)
     await node.stop_placed()
+    await eventually(lambda: node.hub.asked(Call.SUBMIT) != [], timeout=SAFETY_TIMEOUT_S)
     reconnected = []
-    node.data._msgbus.subscribe(
-        topic="events.system.SocketStateChanged.*", handler=reconnected.append
-    )
+    node.msgbus.subscribe(topic="events.system.SocketStateChanged.*", handler=reconnected.append)
+    reports = []
+    node.msgbus.subscribe(topic="events.account.*", handler=reports.append)
     node.hub.unanswered.add(Call.ACCOUNT_INFO)
-    loop = asyncio.get_running_loop()
-    refresh = loop.create_task(node.exec._refresh_account())
-    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=0)[-1:] != [])
+    before = node.hub.asked(Call.ACCOUNT_INFO)
+    refresh = asyncio.create_task(node.conn.account_info())
+    await eventually(
+        lambda: len(node.hub.asked(Call.ACCOUNT_INFO)) > len(before), timeout=SAFETY_TIMEOUT_S
+    )
+    clock.set_time(
+        clock.timestamp_ns() + (_config(node.hub.port).account_refresh_seconds + 1) * 1_000_000_000
+    )
+    await eventually(
+        lambda: len(node.hub.asked(Call.ACCOUNT_INFO)) > len(before) + 1,
+        timeout=SAFETY_TIMEOUT_S,
+    )
 
     await drop(node.hub)
     await eventually(lambda: len(node.hub.connections) == 2, timeout=10)
@@ -553,20 +739,23 @@ async def test_one_reconnect_resends_the_wanted_set_publishes_and_asks_outcomes_
 
     with pytest.raises(ResponseLost):
         await refresh
-    assert node.exec._account_owed
+    await eventually(lambda: node.hub.asked(Call.ACCOUNT_INFO, connection=1) != [], timeout=10)
     assert node.hub.hellos() == 2
     assert sorted(node.hub.subscribed(1), key=str) == sorted(
         [TICKS, TRANSACTIONS, MINUTES], key=str
     )
     assert len(reconnected) == 1
     assert reconnected[0].state == SocketState.CONNECTED
-    assert reconnected[0].endpoint == node.data._config.ws_url
+    assert reconnected[0].endpoint == f"ws://127.0.0.1:{node.hub.port}"
     (outcomes,) = node.hub.asked(Call.OUTCOMES, connection=1)
     asked = calls.decode_arguments(calls.CALLS[Call.OUTCOMES], outcomes)
     assert asked["request_ids"] == (STOP_REQUEST,)
 
     node.hub.unanswered.discard(Call.ACCOUNT_INFO)
-    await eventually(lambda: not node.exec._account_owed, timeout=10)
+    await node.hub.answer(
+        node.hub.asked(Call.ACCOUNT_INFO, connection=1)[-1], account_info()._asdict()
+    )
+    await eventually(lambda: reports != [], timeout=10)
 
 
 async def test_shared_session_publishes_each_reconnect_before_its_first_live_bar_and_tick(
@@ -709,7 +898,7 @@ async def test_each_failure_reaches_its_own_caller_on_the_shared_session(node, m
 
     late = asyncio.Event()
     node.hub.withheld[Call.ACCOUNT_INFO] = late
-    with caplog.at_level(logging.WARNING, logger=CONNECTION_LOG):
+    with caplog.at_level(logging.DEBUG, logger=CONNECTION_LOG):
         with pytest.raises(ResponseLost):
             await node.conn.account_info()
         late.set()

@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 from tickgen_reference import REFERENCE
 
+from functional.budget import category_seconds
+from functional.evidence import save_logs
 from functional.runtime import Runtime
 from functional.settings import Redactor, load
 from mt5connector.client.config import MT5Config
@@ -32,8 +34,8 @@ BASES = "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5/Bases"
 TERMINAL = "/home/mt5/.wine/drive_c/Program Files/MetaTrader 5"
 CREDENTIALS = ("MT5_LOGIN", "MT5_PASSWORD", "MT5_SERVER", "MT5_SPAWNER_SYMBOL")
 CLOCK_SETTINGS = ("MT5_BROKER_TZ", "MT5_BROKER_OFFSET_HOURS")
-HEALTH_BOUND_S = 1800
-RANGES_BOUND_S = 4 * 3600
+HEALTH_BOUND_S = category_seconds()
+RANGES_BOUND_S = category_seconds()
 COLLECTOR_BOUND_S = 2 * 3600
 POLL_S = 10
 # What a run for a name creates, each refused up front when it already exists.
@@ -60,6 +62,11 @@ class Unprepared(Exception):
 def podman(*arguments: str, check: bool = True) -> str:
     """The command's standard output; a failure raises with its standard error, never its
     arguments' environment."""
+    if arguments[0] == "rm" and os.environ.get("MT5_FUNCTIONAL_EVIDENCE"):
+        runtime = Runtime(Redactor({key: os.environ[key] for key in CREDENTIALS[:3]}))
+        for name in arguments[1:]:
+            if not name.startswith("-"):
+                save_logs(runtime, name, os.environ["MT5_FUNCTIONAL_EVIDENCE"])
     command = ["podman", *arguments]
     if arguments[0] == "run":
         command.insert(2, "--no-healthcheck")
@@ -207,7 +214,7 @@ def clone_history(image: str, name: str, seed_volume: str, clone: str) -> str:
     return clone
 
 
-def m1_cache_bytes(image: str, clone: str) -> int:
+def m1_cache_bytes(image: str, clone: str, *, symbol: str = SYMBOL) -> int:
     """The size of the clone's single nonempty persisted M1 frame cache."""
     found = podman(
         "run",
@@ -220,23 +227,23 @@ def m1_cache_bytes(image: str, clone: str) -> int:
         f"{clone}:/bases:ro",
         image,
         "-c",
-        f"for cache in /bases/*/history/{SYMBOL}/cache/M1.hc; "
+        f"for cache in /bases/*/history/{symbol}/cache/M1.hc; "
         'do if [ -f "$cache" ]; then stat -c %s "$cache" || exit; fi; done',
     ).split()
     if len(found) != 1:
         raise Unprepared(
-            f"{clone} holds {len(found)} persisted {SYMBOL} M1 frame caches (cache/M1.hc); "
+            f"{clone} holds {len(found)} persisted {symbol} M1 frame caches (cache/M1.hc); "
             "expected one after native shutdown"
         )
     size = int(found[0])
     if size <= 0:
-        raise Unprepared(f"{clone} holds an empty persisted {SYMBOL} M1 frame cache (cache/M1.hc)")
+        raise Unprepared(f"{clone} holds an empty persisted {symbol} M1 frame cache (cache/M1.hc)")
     return size
 
 
-def retire_m1_cache(image: str, clone: str) -> int:
+def retire_m1_cache(image: str, clone: str, *, symbol: str = SYMBOL) -> int:
     """Set aside a closed terminal's persisted M1 cache and return its size."""
-    size = m1_cache_bytes(image, clone)
+    size = m1_cache_bytes(image, clone, symbol=symbol)
     podman(
         "run",
         "--rm",
@@ -248,7 +255,7 @@ def retire_m1_cache(image: str, clone: str) -> int:
         f"{clone}:/bases",
         image,
         "-c",
-        f"for cache in /bases/*/history/{SYMBOL}/cache/M1.hc; "
+        f"for cache in /bases/*/history/{symbol}/cache/M1.hc; "
         'do mv "$cache" "$cache.full" || exit; done',
     )
     return size
@@ -264,6 +271,7 @@ def collect(
     output: Path,
     *,
     maxbars: int = 100_000_000,
+    symbol: str = SYMBOL,
 ) -> Path:
     """The collector's capture of each broker window, read in its own terminal on the clone, under
     raw-`capture`."""
@@ -271,7 +279,7 @@ def collect(
     collector = output / "collector"
     parameters = collector / "tickgen_raw.txt"
     parameters.write_text(
-        SYMBOL + "\n" + "".join(f"{label} {lo} {hi}\n" for label, lo, hi in windows)
+        symbol + "\n" + "".join(f"{label} {lo} {hi}\n" for label, lo, hi in windows)
     )
     baked_ini = podman("run", "--rm", "--entrypoint", "cat", image, "/opt/mt5/setup.ini")
     setup = collector / "setup.ini"
@@ -411,13 +419,17 @@ async def settled(port: int) -> dict:
     )
     await session.connect()
     try:
-        ranges = await asyncio.wait_for(
-            session.deferring(calls.Call.RANGES, symbol=SYMBOL), RANGES_BOUND_S
+        runtime = Runtime(Redactor({key: os.environ.get(key, "") for key in CREDENTIALS[:3]}))
+        ranges = await runtime.waiting(
+            port,
+            session.deferring(calls.Call.RANGES, symbol=SYMBOL),
+            f"{SYMBOL} candidate history",
+            seconds=RANGES_BOUND_S,
         )
         account = (await session.deferring(calls.Call.ACCOUNT_INFO)).result
         terminal = (await session.deferring(calls.Call.TERMINAL_INFO)).result
     finally:
-        await session.disconnect()
+        await asyncio.wait_for(session.disconnect(), 120)
     return {
         "ranges": {series.name: held.floor for series, held in ranges.result.series.items()},
         "maxbars": ranges.result.maxbars,

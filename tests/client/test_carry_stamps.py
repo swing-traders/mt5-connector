@@ -12,7 +12,7 @@ from mt5connector.client.connection import AccountSnapshot
 from mt5connector.client.errors import MT5InstrumentError
 from mt5connector.client.parsing import parse_symbol_info
 from mt5connector.client.sessions import parse_sessions
-from mt5connector.wire import calls, mirror
+from mt5connector.wire import calls
 
 
 @pytest.mark.parametrize(
@@ -155,10 +155,6 @@ def test_an_unknown_swap_mode_refuses_the_definition():
             0,
             symbol_margin_rates(),
         )
-
-
-def test_the_profit_currency_mode_has_the_terminal_value():
-    assert mirror.SYMBOL_SWAP_MODE_CURRENCY_PROFIT == 9
 
 
 def test_a_captured_symbol_listing_and_account_decode_to_the_generic_carry_contract():

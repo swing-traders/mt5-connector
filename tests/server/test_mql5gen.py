@@ -11,7 +11,7 @@ import pytest
 from mt5connector.server import mql5gen
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.history_wire import BAR_PERIOD_S, BAR_TIMEFRAME
-from mt5connector.server.wire.push_wire import ChartRole
+from mt5connector.server.wire.push_wire import ChartRole, CommandKind, CommandSide, CommandSlot
 
 Call = calls.Call
 
@@ -52,6 +52,7 @@ _LAYOUTS = {
     for layout in (
         *(row.layout for row in calls.CALLS.values() if row.layout is not None),
         binary.TRADE_REQUEST,
+        binary.TRADE_RESULT,
         binary.TRADE_TRANSACTION,
     )
 }
@@ -73,7 +74,6 @@ _ANSWERED = re.compile(r"if \((\w+?)(Integer|Double|String)\((\w+, )?(\w+), (\w+
 _LEFT = re.compile(r"(\w+) = (\w+?)(Integer|Double|String)\((\w+, )?(\w+)\);")
 _PAIRED = re.compile(r"if \(!(\w+)\((\w+, )?(\w+), (\w+), (\w+)\)\)")
 _FAILED = re.compile(r'HubPropertyFailed\(failures, "(\w+)"\);')
-_READ = re.compile(r"request\.(\w+) = (?:\((\w+)\))?r\.(I64|F64|String)\(\);")
 
 
 @pytest.fixture(scope="module")
@@ -297,23 +297,6 @@ def test_a_symbols_greeks_are_read_by_their_price_properties():
     ]
 
 
-def test_the_trade_request_is_read_member_by_member_as_its_mql5_type(text):
-    _, parameters, body = functions(text)["ReadTradeRequest"]
-    expected = []
-    for member in binary.TRADE_REQUEST.members:
-        kind = mirror.accessor(member.declared)
-        if kind is mirror.Accessor.STRING:
-            expected.append((member.property, "", "String"))
-        elif kind is mirror.Accessor.DOUBLE:
-            expected.append((member.property, "", "F64"))
-        else:
-            expected.append((member.property, member.declared.value, "I64"))
-
-    assert parameters == "BinaryReader &r, MqlTradeRequest &request"
-    assert _READ.findall(body) == expected
-    assert len(body.strip().splitlines()) == len(expected)
-
-
 def test_the_protocols_codes_are_the_wire_packages(text):
     values = defines(text)
 
@@ -324,7 +307,7 @@ def test_the_protocols_codes_are_the_wire_packages(text):
         f"HUB_ERROR_{kind.name}": kind.value for kind in binary.EA_ERRORS
     }
     assert enum(text, "ENUM_HUB_CALL") == {f"HUB_CALL_{call.name}": call.value for call in Call}
-    assert (values["HUB_VERSION"], values["HUB_HEADER_SIZE"]) == ("2", "20")
+    assert (values["HUB_VERSION"], values["HUB_HEADER_SIZE"]) == ("4", "20")
     assert (values["HUB_FLAG_OK"], values["HUB_FLAG_LAST"]) == ("1", "2")
     assert (values["HUB_TICK_SIZE"], values["HUB_RATES_SIZE"]) == ("60", "60")
     assert values["HUB_PART_BYTES"] == "1000000"
@@ -343,15 +326,17 @@ def test_the_history_constants_are_the_protocols():
         "HUB_RATES_SIZE",
         "HUB_PART_BYTES",
         "HUB_ROLE_EA",
-        "HUB_HISTORY_BUSY_S",
+        "HUB_HISTORY_DEADLINE_S",
+        "HUB_EA_BUSY_ID",
         "HUB_RETRY_AFTER_MS",
         "HUB_SPAN_MARGIN",
         "HUB_TICK_SERIES",
         "HUB_TICK_TIMEFRAME",
         "HUB_PROPERTY_FAILURES_MAX",
     }
-    assert values["HUB_HISTORY_BUSY_S"] == "900"
-    assert values["HUB_RETRY_AFTER_MS"] == "5000"
+    assert values["HUB_HISTORY_DEADLINE_S"] == "900"
+    assert values["HUB_EA_BUSY_ID"] == "0"
+    assert values["HUB_RETRY_AFTER_MS"] == "1000"
     assert values["HUB_SPAN_MARGIN"] == "11"
     assert values["HUB_TICK_SERIES"] == '"ticks"'
     assert values["HUB_TICK_TIMEFRAME"] == "0"
@@ -365,6 +350,24 @@ def test_the_generated_enums_are_the_protocols_closed_sets(text):
         "ENUM_HUB_CALL",
         "ENUM_CHART_ROLE",
         "ENUM_HUB_ARGUMENT",
+        "ENUM_COMMAND_SIDE",
+        "ENUM_COMMAND_KIND",
+        "ENUM_COMMAND_SLOT",
+    }
+
+
+def test_an_intents_side_kind_and_slot_are_the_wire_packages_values(text):
+    assert enum(text, "ENUM_COMMAND_SIDE") == {
+        f"COMMAND_SIDE_{side.name}": side.value for side in CommandSide
+    }
+    assert enum(text, "ENUM_COMMAND_KIND") == {
+        f"COMMAND_KIND_{kind.name}": kind.value for kind in CommandKind
+    }
+    assert enum(text, "ENUM_COMMAND_SLOT") == {
+        f"COMMAND_SLOT_{slot.name}": slot.value for slot in CommandSlot
+    }
+    assert enum(text, "ENUM_HUB_ARGUMENT") == {
+        f"HUB_ARGUMENT_{kind.name}": index for index, kind in enumerate(calls.ArgType)
     }
 
 
@@ -401,14 +404,22 @@ def test_the_chart_roles_are_numbered_as_the_templates_set_them_and_named_as_the
     named = dict(re.findall(r'case (ROLE_\w+):\s+name = "(\w+)";', text))
     read = dict(re.findall(r'name == "(\w+)"\)\s+role = (\w+);', text))
 
-    # image/install-ea.sh writes these values into the three roles' templates.
+    # image/install-ea.sh writes these values into the roles' templates.
     assert enum(text, "ENUM_CHART_ROLE") == {
         "ROLE_SPAWNER": 0,
         "ROLE_PUBLISHER": 1,
         "ROLE_HISTORY": 2,
+        "ROLE_ACCOUNT": 3,
+        "ROLE_EXECUTION": 4,
     }
     assert named == {f"ROLE_{role.name}": role.value for role in ChartRole}
     assert read == {role.value: f"ROLE_{role.name}" for role in ChartRole}
+
+
+def test_the_chart_controller_emits_a_false_rpc_guard(text):
+    _, _, body = functions(text)["HubServes"]
+    segment = re.search(r"case ROLE_SPAWNER:(.*?)(?=case ROLE_|$)", body, re.S).group(1)
+    assert "serves = false;" in segment
 
 
 def test_each_role_serves_the_calls_the_registry_gives_it(text):
@@ -420,7 +431,7 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
     }
 
     assert serves == {
-        f"ROLE_{role.name}": {row.call.name for row in calls.CALLS.values() if row.role is role}
+        f"ROLE_{role.name}": {row.call.name for row in calls.CALLS.values() if role in row.roles}
         for role in ChartRole
     }
     assert serves["ROLE_HISTORY"] == {
@@ -429,7 +440,21 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
         "RANGES",
         "HISTORY_DEALS_RECOVER",
     }
-    assert serves["ROLE_PUBLISHER"] == {"SYMBOL_INFO", "SYMBOL_INFO_TICK", "ORDER_SEND", "OUTCOMES"}
+    assert serves["ROLE_EXECUTION"] == {
+        "SUBMIT",
+        "CLOSE",
+        "BRACKET",
+        "MODIFY",
+        "CANCEL",
+        "OUTCOMES",
+    }
+    assert serves["ROLE_PUBLISHER"] == {
+        "SYMBOL_INFO",
+        "SYMBOL_INFO_TICK",
+        "POSITIONS_GET",
+        "ORDERS_GET",
+        "SYMBOL_MARGIN_RATE",
+    }
 
 
 def test_each_served_calls_arguments_are_read_by_their_registry_index_and_type(text):

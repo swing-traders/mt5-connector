@@ -3,23 +3,28 @@ UTC, request arguments the other way, each at the era of the timestamp itself.""
 
 import calendar
 import logging
+import struct
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
-from ea_wire import zeroed
+from ea_wire import assert_frame_equal, encode_ea, tick_rows, zeroed
 from mirror_samples import BROKER_EPOCH, CLOCK, UTC_EPOCH
 
 from mt5connector.server.encoding import bar_close
-from mt5connector.server.hub_utc import Conversion, Results, broker_arguments, published
+from mt5connector.server.hub_history import Results
+from mt5connector.server.hub_utc import Conversion, broker_arguments, published
 from mt5connector.server.repeated_hours import RepeatedHours
-from mt5connector.server.windows import reading_into
 from mt5connector.server.wire import binary, calls, mirror
 from mt5connector.server.wire.broker_clock import BrokerClock
+from mt5connector.server.wire.history_result import NativeHistoryRows
 from mt5connector.server.wire.history_wire import Series, bar_series
 from mt5connector.server.wire.push_wire import Stream, Subscription, TransactionType
+from mt5connector.wire import binary as client_binary
+from mt5connector.wire import calls as client_calls
 
+NS = 1_000_000_000
 Call = calls.Call
 # 2025-11-02 01:30 in New York happens twice; the broker's clock shows 08:30 both times.
 REPEATED_BROKER_EPOCH = calendar.timegm((2025, 11, 2, 8, 30, 0))
@@ -61,10 +66,23 @@ def rates_rows(*epochs):
 
 
 def test_a_published_ticks_epochs_reach_its_subscribers_in_true_utc():
-    passed = published(binary.Ticks("EURUSD", (tick(BROKER_EPOCH),)), CLOCK, RepeatedHours())
+    passed = published(
+        binary.Ticks(
+            "EURUSD",
+            tick_rows(tick(BROKER_EPOCH), tick(BROKER_EPOCH + 1) | {"bid": 5.0, "flags": 4}),
+        ),
+        CLOCK,
+        RepeatedHours(),
+    )
 
     assert passed.subscription == Subscription(Stream.TICKS, "EURUSD")
-    assert passed.frame == binary.Ticks("EURUSD", (tick(UTC_EPOCH),))
+    assert_frame_equal(
+        passed.frame,
+        binary.Ticks(
+            "EURUSD",
+            tick_rows(tick(UTC_EPOCH), tick(UTC_EPOCH + 1) | {"bid": 5.0, "flags": 4}),
+        ),
+    )
 
 
 def test_a_published_bar_reaches_its_series_with_its_open_and_close_in_true_utc():
@@ -124,7 +142,9 @@ def test_an_epoch_in_the_brokers_repeated_hour_reads_as_its_first_occurrence_wit
     caplog,
 ):
     caplog.set_level(logging.WARNING)
-    frame = binary.Ticks("EURUSD", (tick(REPEATED_BROKER_EPOCH), tick(REPEATED_BROKER_EPOCH + 60)))
+    frame = binary.Ticks(
+        "EURUSD", tick_rows(tick(REPEATED_BROKER_EPOCH), tick(REPEATED_BROKER_EPOCH + 60))
+    )
 
     passed = published(frame, CLOCK, RepeatedHours())
 
@@ -137,18 +157,86 @@ def test_an_epoch_in_the_brokers_repeated_hour_reads_as_its_first_occurrence_wit
     ]
 
 
-def test_a_requests_windows_and_a_trade_requests_expiration_reach_the_ea_at_their_own_era():
+def test_a_requests_windows_and_an_intents_expiry_reach_the_ea_at_their_own_era():
     window = calls.CALLS[Call.HISTORY_DEALS_GET]
-    order = calls.CALLS[Call.ORDER_SEND]
-    request = calls.trade_request({"symbol": "EURUSD", "expiration": WINTER_UTC})
+    modify = calls.CALLS[Call.MODIFY]
+    intent = {
+        "symbol": "EURUSD",
+        "magic": 7,
+        "ticket": 9001,
+        "kind": 1,
+        "price": 1.07,
+        "trigger": 0.0,
+        "expiry": WINTER_UTC,
+    }
 
     assert broker_arguments(
         window, {"date_from": UTC_EPOCH, "date_to": WINTER_UTC, "group": "*"}, CLOCK
     ) == {"date_from": BROKER_EPOCH, "date_to": WINTER_BROKER, "group": "*"}
-    assert broker_arguments(order, {"request": request}, CLOCK) == {
-        "request": request | {"expiration": WINTER_BROKER}
-    }
+    assert broker_arguments(modify, intent, CLOCK) == intent | {"expiry": WINTER_BROKER}
+    assert broker_arguments(modify, intent | {"expiry": 0}, CLOCK) == intent | {"expiry": 0}
     assert broker_arguments(window, {"ticket": 7}, CLOCK) == {"ticket": 7}
+
+
+def test_a_commands_rows_echo_their_requests_expiration_in_true_utc_and_zero_stays_zero():
+    row = calls.CALLS[Call.CANCEL]
+    rows = [
+        binary.CommandResult(
+            zeroed(binary.TRADE_REQUEST, symbol="EURUSD", expiration=WINTER_BROKER),
+            zeroed(binary.TRADE_RESULT, retcode=10008, request_id=1),
+            0,
+        ),
+        binary.CommandResult(
+            zeroed(binary.TRADE_REQUEST, symbol="EURUSD", expiration=0),
+            zeroed(binary.TRADE_RESULT, retcode=0),
+            4754,
+        ),
+    ]
+
+    converted = Results(row, {}, CLOCK, RepeatedHours()).part(rows)
+
+    assert [command.request["expiration"] for command in converted] == [WINTER_UTC, 0]
+    assert [(command.result, command.error) for command in converted] == [
+        (rows[0].result, 0),
+        (rows[1].result, 4754),
+    ]
+
+
+@pytest.mark.parametrize("comment", ["", "ünï €"], ids=["empty-comment", "utf8-comment"])
+def test_a_refused_cancel_with_zero_length_strings_reaches_the_client(comment):
+    encoded_comment = comment.encode("utf-8")
+    # Generated writer's field bytes, including the u16 zero counts of empty MQL strings.
+    request = (
+        struct.pack("<3q", mirror.TRADE_ACTION_REMOVE, 7, 9001)
+        + b"\x06\x00EURUSD"
+        + struct.pack("<5d5q", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        + struct.pack("<H", len(encoded_comment))
+        + encoded_comment
+        + struct.pack("<2q", 0, 0)
+    )
+    result = struct.pack("<3q4d", 10013, 0, 0, 0, 0, 0, 0) + b"\x00\x00" + struct.pack("<2q", 0, 0)
+    raw = encode_ea(binary.Answer(45, 0, True, 0, 1, request + result + struct.pack("<i", 4756)))
+    answer = binary.decode(raw, binary.Sender.EA)
+    row = calls.CALLS[Call.CANCEL]
+    converted = Results(row, {}, CLOCK, RepeatedHours()).part(calls.read_ea_result(row, answer))
+    count, body = calls.write_result(row, converted)
+    forwarded = binary.encode(binary.Answer(45, 0, True, 0, count, body))
+    received = client_binary.decode(forwarded, client_binary.Sender.HUB)
+
+    (command,) = client_calls.read_hub_result(
+        client_calls.CALLS[client_calls.Call.CANCEL], received
+    )
+
+    assert command.request == zeroed(
+        binary.TRADE_REQUEST,
+        action=mirror.TRADE_ACTION_REMOVE,
+        symbol="EURUSD",
+        magic=7,
+        order=9001,
+        comment=comment,
+    )
+    assert command.result == zeroed(binary.TRADE_RESULT, retcode=10013)
+    assert command.error == 4756
 
 
 def test_a_struct_answers_epochs_reach_true_utc_and_zero_stays_zero():
@@ -171,9 +259,13 @@ def test_tick_rows_reach_true_utc():
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
     ticks = np.array([tuple(tick(BROKER_EPOCH).values())], dtype=_TICKS)
 
-    window = {"date_from": UTC_EPOCH, "date_to": UTC_EPOCH + 60}
+    window = {"date_from": (UTC_EPOCH) * NS, "date_to": (UTC_EPOCH + 60) * NS}
 
-    converted = Results(row, window, CLOCK, RepeatedHours()).part(ticks)
+    converted = (
+        Results(row, window, CLOCK, RepeatedHours())
+        .part(NativeHistoryRows(ticks, 2_000_000_000 * NS, sampled_at=2_000_000_000))
+        .rows
+    )
 
     assert converted[["time", "time_msc"]].tolist() == [(UTC_EPOCH, UTC_EPOCH * 1000 + 123)]
 
@@ -182,12 +274,16 @@ def test_bar_rows_reach_true_utc_with_their_close():
     row = calls.CALLS[Call.COPY_RATES_RANGE]
     arguments = {
         "timeframe": mirror.TIMEFRAME_D1,
-        "date_from": UTC_EPOCH - 9 * 3_600,
-        "date_to": UTC_EPOCH,
+        "date_from": (UTC_EPOCH + 15 * 3_600) * NS,
+        "date_to": (UTC_EPOCH + 15 * 3_600) * NS,
     }
     results = Results(row, arguments, CLOCK, RepeatedHours())
 
-    converted = results.part(rates_rows(BROKER_EPOCH - 9 * 3_600))
+    converted = results.part(
+        NativeHistoryRows(
+            rates_rows(BROKER_EPOCH - 9 * 3_600), 2_000_000_000 * NS, sampled_at=2_000_000_000
+        )
+    ).rows
 
     # D1 is on the broker day's grid: it closes at the next broker midnight.
     assert converted[["time", "time_close"]].tolist() == [
@@ -207,13 +303,21 @@ def test_of_two_bars_opening_in_one_true_utc_period_across_parts_the_first_is_ke
     row = calls.CALLS[Call.COPY_RATES_RANGE]
     arguments = {
         "timeframe": mirror.TIMEFRAME_H1,
-        "date_from": SPRING_OPEN,
-        "date_to": SPRING_OPEN + 3_600,
+        "date_from": (SPRING_OPEN + 3_600) * NS,
+        "date_to": (SPRING_OPEN + 7_200) * NS,
     }
     results = Results(row, arguments, CLOCK, RepeatedHours())
 
-    first = results.part(rates_rows(SKIPPED))
-    second = results.part(rates_rows(AFTER_SKIPPED, AFTER_SKIPPED + 3_600))
+    first = results.part(
+        NativeHistoryRows(rates_rows(SKIPPED), 2_000_000_000 * NS, sampled_at=2_000_000_000)
+    ).rows
+    second = results.part(
+        NativeHistoryRows(
+            rates_rows(AFTER_SKIPPED, AFTER_SKIPPED + 3_600),
+            2_000_000_000 * NS,
+            sampled_at=2_000_000_000,
+        )
+    ).rows
 
     assert first["time"].tolist() == [SPRING_OPEN]
     assert second["time"].tolist() == [SPRING_OPEN + 3_600]
@@ -225,22 +329,34 @@ def test_of_two_bars_opening_in_one_true_utc_period_across_parts_the_first_is_ke
 
 def test_a_range_reads_records_outside_its_window_are_not_passed_on():
     row = calls.CALLS[Call.COPY_TICKS_RANGE]
-    window = {"date_from": UTC_EPOCH, "date_to": UTC_EPOCH + 60}
+    window = {"date_from": (UTC_EPOCH) * NS, "date_to": (UTC_EPOCH + 60) * NS}
     ticks = np.array(
         [tuple(tick(BROKER_EPOCH - 1).values()), tuple(tick(BROKER_EPOCH + 61).values())],
         dtype=_TICKS,
     )
 
-    assert len(Results(row, window, CLOCK, RepeatedHours()).part(ticks)) == 0
+    assert (
+        len(
+            Results(row, window, CLOCK, RepeatedHours())
+            .part(NativeHistoryRows(ticks, 2_000_000_000 * NS, sampled_at=2_000_000_000))
+            .rows
+        )
+        == 0
+    )
 
 
 def test_a_range_reads_window_reaches_the_ea_as_the_broker_bounds_it_reads_across():
-    window = {"symbol": "EURUSD", "date_from": UTC_EPOCH, "date_to": UTC_EPOCH + 60, "flags": 1}
+    window = {
+        "symbol": "EURUSD",
+        "date_from": (UTC_EPOCH) * NS,
+        "date_to": (UTC_EPOCH + 60) * NS,
+        "flags": 1,
+    }
 
     # Mid-July holds no clock change within a day: the window is its broker seconds alone.
     assert broker_arguments(calls.CALLS[Call.COPY_TICKS_RANGE], window, CLOCK) == window | {
-        "date_from": BROKER_EPOCH,
-        "date_to": BROKER_EPOCH + 60,
+        "date_from": (BROKER_EPOCH) * NS,
+        "date_to": (BROKER_EPOCH + 60) * NS,
     }
 
 
@@ -277,9 +393,11 @@ def test_a_100_000_tick_part_asks_the_clock_per_broker_hour_not_per_row():
     ticks = np.zeros(100_000, dtype=_TICKS)
     ticks["time"] = milliseconds // 1000
     ticks["time_msc"] = milliseconds
-    window = {"date_from": start - 6 * 3_600, "date_to": start}
+    window = {"date_from": (start - 6 * 3_600) * NS, "date_to": (start) * NS}
 
-    Results(row, window, clock, RepeatedHours()).part(ticks)
+    Results(row, window, clock, RepeatedHours()).part(
+        NativeHistoryRows(ticks, 2_000_000_000 * NS, sampled_at=2_000_000_000)
+    )
 
     assert clock.asked <= PER_HOUR * broker_hours(ticks["time"])
 
@@ -290,9 +408,15 @@ def test_a_100_000_bar_part_asks_the_clock_per_broker_hour_not_per_row():
     opens = calendar.timegm((2026, 1, 5, 0, 0, 0)) + np.arange(100_000, dtype=np.int64) * 60
     bars = np.zeros(100_000, dtype=_RATES)
     bars["time"] = opens
-    window = {"timeframe": mirror.TIMEFRAME_M1, "date_from": 1, "date_to": 2_000_000_000}
+    window = {
+        "timeframe": mirror.TIMEFRAME_M1,
+        "date_from": (1) * NS,
+        "date_to": (2_000_000_000) * NS,
+    }
 
-    Results(row, window, clock, RepeatedHours()).part(bars)
+    Results(row, window, clock, RepeatedHours()).part(
+        NativeHistoryRows(bars, 2_000_000_000 * NS, sampled_at=2_000_000_000)
+    )
 
     assert clock.asked <= PER_HOUR * broker_hours(opens)
 
@@ -330,41 +454,13 @@ def test_converted_seconds_and_milliseconds_equal_the_clock_read_element_by_elem
     ]
 
 
-def reading_into_one_by_one(seconds, start, end):
-    inside = []
-    for second in seconds.tolist():
-        first, last = CLOCK.occurrences(second)
-        inside.append(start <= first <= end or start <= last <= end)
-    return inside
-
-
-AUTUMN_UTC = calendar.timegm((2026, 11, 1, 0, 0, 0))
-SPRING_UTC = calendar.timegm((2026, 3, 8, 0, 0, 0))
-
-
-@pytest.mark.parametrize(
-    ("span", "start", "end"),
-    [
-        # Inside the repeated hour's second pass, 06:10–06:40Z, and its first, 05:10–05:40Z.
-        ("autumn", AUTUMN_UTC + 6 * 3_600 + 600, AUTUMN_UTC + 6 * 3_600 + 2_400),
-        ("autumn", AUTUMN_UTC + 5 * 3_600 + 600, AUTUMN_UTC + 5 * 3_600 + 2_400),
-        # Across the skipped hour, 06:30–07:30Z.
-        ("spring", SPRING_UTC + 6 * 3_600 + 1_800, SPRING_UTC + 7 * 3_600 + 1_800),
-        ("summer", SPANS["summer"] - 3 * 3_600, SPANS["summer"] - 2 * 3_600),
-    ],
-    ids=["second-pass", "first-pass", "skipped", "summer"],
-)
-def test_the_window_filter_equals_the_clock_read_element_by_element(span, start, end):
-    seconds = np.concatenate([EDGES, per_second(span)])
-
-    assert reading_into(CLOCK, seconds, start, end).tolist() == reading_into_one_by_one(
-        seconds, start, end
-    )
-
-
 def window_about(timeframe, opens):
     """A bar read's arguments, its window a day wider than the broker opens on either side."""
-    return {"timeframe": timeframe, "date_from": opens[0] - 86_400, "date_to": opens[-1] + 86_400}
+    return {
+        "timeframe": timeframe,
+        "date_from": (opens[0] - 86_400) * NS,
+        "date_to": (opens[-1] + 86_400) * NS,
+    }
 
 
 def bars_one_by_one(series, opens):
@@ -389,7 +485,11 @@ def test_converted_bars_equal_the_clock_read_bar_by_bar(span, timeframe):
     row = calls.CALLS[Call.COPY_RATES_RANGE]
     arguments = window_about(timeframe, opens.tolist())
 
-    converted = Results(row, arguments, CLOCK, RepeatedHours()).part(rates)
+    converted = (
+        Results(row, arguments, CLOCK, RepeatedHours())
+        .part(NativeHistoryRows(rates, 2_000_000_000 * NS, sampled_at=2_000_000_000))
+        .rows
+    )
 
     assert converted[["time", "time_close"]].tolist() == bars_one_by_one(series, opens.tolist())
 
@@ -428,8 +528,14 @@ def test_a_repeated_half_hour_is_warned_of_at_its_first_repeated_bar(caplog):
     row = calls.CALLS[Call.COPY_RATES_RANGE]
     arguments = window_about(mirror.TIMEFRAME_M1, opens.tolist())
 
-    converted = Results(row, arguments, LORD_HOWE, RepeatedHours()).part(
-        rates_rows(*opens.tolist())
+    converted = (
+        Results(row, arguments, LORD_HOWE, RepeatedHours())
+        .part(
+            NativeHistoryRows(
+                rates_rows(*opens.tolist()), 2_000_000_000 * NS, sampled_at=2_000_000_000
+            )
+        )
+        .rows
     )
 
     assert converted["time"].tolist() == [LORD_HOWE.to_utc(value) for value in opens.tolist()]
