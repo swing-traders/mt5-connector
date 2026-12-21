@@ -389,6 +389,10 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 
 ## Releases
 
+### 0.30.1+st
+
+- Bracket exits use their persisted position links after restart, preserving cancellation, sibling levels and generations.
+
 ### 0.30.0+st
 
 - Carried from 0.20.3+st: malformed account figures and unknown account modes raise `MalformedAnswer`, a subclass of `MT5ConnectionError`.

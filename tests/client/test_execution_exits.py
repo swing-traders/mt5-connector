@@ -16,6 +16,7 @@ from exec_harness import (
     ours_order,
     ours_position,
 )
+from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.enums import LogLevel
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import (
@@ -29,6 +30,8 @@ from nautilus_trader.execution.messages import (
 from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType
 from nautilus_trader.model.identifiers import InstrumentId, PositionId, TradeId, VenueOrderId
 from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.model.position import Position
+from nautilus_trader.test_kit.mocks.cache_database import MockCacheDatabase
 from nautilus_trader.test_kit.stubs.events import TestEventStubs
 from session_double import verdict_of
 from venue_doubles import trade_result
@@ -478,6 +481,43 @@ async def test_a_restarted_client_derives_the_generation_from_what_nt_kept(exec_
     await submit(restarted, stop(restarted, trigger="1.08200"))
     await restarted.verdict()
     assert restarted.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-3")
+
+
+async def test_a_restored_unfilled_stop_cancels_and_preserves_its_target(exec_venue):
+    h = build_client(exec_venue)
+    position_id = PositionId(str(POSITION))
+    entry = h.place(h.market(), ticket=POSITION, position=POSITION)
+    fill = TestEventStubs.order_filled(entry, h.instruments["EURUSD"], position_id=position_id)
+    entry.apply(fill)
+    h.cache.update_order(entry)
+    position = Position(h.instruments["EURUSD"], fill)
+    stop_order = h.place(stop(h), ticket=f"{POSITION}-SL-1", position=POSITION)
+    h.place(target(h), ticket=f"{POSITION}-TP-1", position=POSITION)
+
+    database = MockCacheDatabase(trader_id=TRADER_ID)
+    for order in h.cache.orders():
+        database.add_order(order, h.cache.position_id(order.client_order_id))
+    database.add_position(position)
+    cache = Cache(database=database)
+    cache.cache_orders()
+    cache.cache_positions()
+    cache.build_index()
+    assert stop_order.position_id is None
+    assert cache.position_id(stop_order.client_order_id) == position_id
+    assert cache.orders_for_position(position_id) == [entry]
+    restarted = build_client(exec_venue, cache=cache)
+    await restarted.connect()
+    restarted.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=1.1))
+
+    await cancel(restarted, stop_order)
+    await restarted.verdict()
+
+    assert [sltp(request) for request in sent_requests(restarted)] == [
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1)
+    ]
+    assert restarted.names() == ["OrderCanceled", "AccountState"]
+    assert restarted.events[0].client_order_id == stop_order.client_order_id
+    assert restarted.events[0].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
 
 
 async def test_a_target_sent_behind_a_stop_in_flight_is_sent_at_once_and_carries_it(

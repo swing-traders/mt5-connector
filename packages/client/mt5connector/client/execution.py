@@ -1216,8 +1216,9 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         was created: its reduce-only orders of this venue sent against the position in that slot."""
         exits = [
             order
-            for order in self._cache.orders_for_position(PositionId(str(identifier)))
-            if order.instrument_id.venue == self.venue and _exit_slot(order) == slot
+            for order in self._cache.orders(venue=self.venue)
+            if self._cache.position_id(order.client_order_id) == PositionId(str(identifier))
+            and _exit_slot(order) == slot
         ]
         return sorted(exits, key=lambda order: (order.ts_init, order.client_order_id.value))
 
