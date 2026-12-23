@@ -210,6 +210,27 @@ int g_identifyFailures = 0;
 // The execution EA's outcome rings, one per symbol a REQUEST transaction named.
 OutcomeRing *g_outcomeRings[];
 
+// How long the execution EA keeps anything of a bracket request it sent.
+#define BRACKET_KEEP_MS 5000
+// A bracket request the execution EA sent whose effect its position does not show yet, in send
+// order: the position's identifier, the request with the exit it is for and the pair it set, and
+// when it was sent, by GetTickCount64.
+struct BracketSent
+{
+    ulong identifier;
+    BracketEntry entry;
+    ulong sentAt;
+};
+BracketSent g_bracketsSent[];
+// What a bracket request the execution EA sent was for, by its request id, until its verdict.
+struct BracketVerdict
+{
+    uint requestId;
+    BracketRecord record;
+    ulong sentAt;
+};
+BracketVerdict g_bracketVerdicts[];
+
 // ── Frames to the hub ────────────────────────────────────────────────────────────────────────────
 
 // When the last build busy went out, on the EA's tick clock; 0 once any other frame has, since that
@@ -1060,7 +1081,9 @@ void ServeQueue()
         if (!r.prepared)
         {
             ResetLastError();
-            if (Role == ROLE_EXECUTION)
+            if (r.call == HUB_CALL_BRACKETS)
+                AnswerBrackets(r.arguments, r.answer);
+            else if (Role == ROLE_EXECUTION)
                 AnswerOutcomes(r.arguments, r.answer);
             else
                 ServeAccount(r.call, r.arguments, r.answer);
@@ -1135,8 +1158,8 @@ void AnswerRow(Answer &answer, const MqlTradeRequest &request, const MqlTradeRes
 
 // Sends a request blind; the row it answers means sent, and the REQUEST transaction carrying its
 // request_id is the venue's verdict. A request the terminal refuses itself is answered with the
-// result and the error that say why.
-void SendRow(Answer &answer, MqlTradeRequest &request)
+// result and the error that say why. Returns the request id of a request sent, else 0.
+uint SendRow(Answer &answer, MqlTradeRequest &request)
 {
     MqlTradeResult result;
     ZeroMemory(result);
@@ -1150,6 +1173,10 @@ void SendRow(Answer &answer, MqlTradeRequest &request)
                     request.symbol, result.retcode, error);
     }
     AnswerRow(answer, request, result, error);
+    uint requestId = 0;
+    if (sent)
+        requestId = result.request_id;
+    return requestId;
 }
 
 // Answers a request the EA does not send because a translation found nothing, with the venue's own
@@ -1335,8 +1362,76 @@ void ServeClose(RequestArguments &arguments, Answer &answer)
         SendDeal(answer, request, side);
 }
 
-// A bracket: both levels of the position's stop loss and take profit, 0 clearing one. The exit's
-// slot and generation name it to the client alone: the venue holds one level per slot.
+// Two levels of one symbol are the same price within half its point.
+bool SameLevel(const double a, const double b, const double point)
+{
+    return MathAbs(a - b) < point / 2;
+}
+
+// Forgets every bracket request sent longer ago than BRACKET_KEEP_MS, in both records.
+void PruneBrackets(const ulong now)
+{
+    for (int i = ArraySize(g_bracketsSent) - 1; i >= 0; i--)
+        if (now - g_bracketsSent[i].sentAt > BRACKET_KEEP_MS)
+            ArrayRemove(g_bracketsSent, i, 1);
+    for (int i = ArraySize(g_bracketVerdicts) - 1; i >= 0; i--)
+        if (now - g_bracketVerdicts[i].sentAt > BRACKET_KEEP_MS)
+            ArrayRemove(g_bracketVerdicts, i, 1);
+}
+
+// Drops from the comparison the position's newest request whose pair it holds, and every request of
+// the position sent before that one: the server applies a position's requests in the order sent.
+void ReadBack(const ulong identifier, const double sl, const double tp, const double point)
+{
+    int newest = -1;
+    for (int i = 0; i < ArraySize(g_bracketsSent); i++)
+        if (g_bracketsSent[i].identifier == identifier
+            && SameLevel(g_bracketsSent[i].entry.sl, sl, point)
+            && SameLevel(g_bracketsSent[i].entry.tp, tp, point))
+            newest = i;
+    for (int i = newest; i >= 0; i--)
+        if (g_bracketsSent[i].identifier == identifier)
+            ArrayRemove(g_bracketsSent, i, 1);
+}
+
+// Keeps a bracket request the terminal sent: in the comparison, and as the record its verdict
+// returns.
+void KeepBracket(const ulong identifier, const uint requestId, RequestArguments &arguments,
+                 const MqlTradeRequest &request)
+{
+    const ulong now = GetTickCount64();
+    BracketSent sent;
+    ZeroMemory(sent);
+    sent.identifier = identifier;
+    sent.entry.request_id = requestId;
+    sent.entry.slot = (int)arguments.Integer(HUB_ARG_BRACKET_SLOT);
+    sent.entry.generation = (uint)arguments.Integer(HUB_ARG_BRACKET_GENERATION);
+    sent.entry.kind = (int)arguments.Integer(HUB_ARG_BRACKET_KIND);
+    sent.entry.volume = arguments.Double(HUB_ARG_BRACKET_VOLUME);
+    sent.entry.sl = request.sl;
+    sent.entry.tp = request.tp;
+    sent.sentAt = now;
+    const int n = ArraySize(g_bracketsSent);
+    ArrayResize(g_bracketsSent, n + 1, 64);
+    g_bracketsSent[n] = sent;
+    BracketVerdict verdict;
+    ZeroMemory(verdict);
+    verdict.requestId = requestId;
+    verdict.record.position = identifier;
+    verdict.record.slot = sent.entry.slot;
+    verdict.record.generation = sent.entry.generation;
+    verdict.record.kind = sent.entry.kind;
+    verdict.record.volume = sent.entry.volume;
+    verdict.sentAt = now;
+    const int m = ArraySize(g_bracketVerdicts);
+    ArrayResize(g_bracketVerdicts, m + 1, 64);
+    g_bracketVerdicts[m] = verdict;
+}
+
+// A bracket: both levels of the position's stop loss and take profit, 0 clearing one, sent only
+// while the pair it expects is the position's overlaid by the bracket requests sent for it that it
+// does not show yet; any other is answered unsent with the venue's requote. The exit's slot and
+// generation name it to the client: the venue holds one level per slot.
 void ServeBracket(RequestArguments &arguments, Answer &answer)
 {
     MqlTradeRequest request;
@@ -1346,12 +1441,53 @@ void ServeBracket(RequestArguments &arguments, Answer &answer)
     request.magic = (ulong)arguments.Integer(HUB_ARG_BRACKET_MAGIC);
     request.sl = arguments.Double(HUB_ARG_BRACKET_SL);
     request.tp = arguments.Double(HUB_ARG_BRACKET_TP);
-    request.position = PositionTicket((ulong)arguments.Integer(HUB_ARG_BRACKET_POSITION));
+    const ulong identifier = (ulong)arguments.Integer(HUB_ARG_BRACKET_POSITION);
+    // Leaves the position selected for the level reads.
+    request.position = PositionTicket(identifier);
+    double point = 0.0;
     if (request.position == 0)
+    {
         StateRow(answer, request, TRADE_RETCODE_POSITION_CLOSED,
                  "Position with the specified POSITION_IDENTIFIER has already been closed");
+    }
+    else if (!SymbolInfoDouble(request.symbol, SYMBOL_POINT, point))
+    {
+        StateRow(answer, request, TRADE_RETCODE_ERROR,
+                 StringFormat("SymbolInfoDouble(SYMBOL_POINT) failed: error %d", GetLastError()));
+    }
     else
-        SendRow(answer, request);
+    {
+        const double heldSl = PositionGetDouble(POSITION_SL);
+        const double heldTp = PositionGetDouble(POSITION_TP);
+        PruneBrackets(GetTickCount64());
+        ReadBack(identifier, heldSl, heldTp, point);
+        double projectedSl = heldSl;
+        double projectedTp = heldTp;
+        for (int i = 0; i < ArraySize(g_bracketsSent); i++)
+        {
+            if (g_bracketsSent[i].identifier == identifier)
+            {
+                projectedSl = g_bracketsSent[i].entry.sl;
+                projectedTp = g_bracketsSent[i].entry.tp;
+            }
+        }
+        const double expectedSl = arguments.Double(HUB_ARG_BRACKET_EXPECTED_SL);
+        const double expectedTp = arguments.Double(HUB_ARG_BRACKET_EXPECTED_TP);
+        if (!SameLevel(expectedSl, projectedSl, point) || !SameLevel(expectedTp, projectedTp, point))
+        {
+            PrintFormat("ticks: '%s' bracket of %I64u expects sl %s tp %s, the position holds sl %s"
+                        " tp %s", request.symbol, identifier, DoubleToString(expectedSl),
+                        DoubleToString(expectedTp), DoubleToString(projectedSl),
+                        DoubleToString(projectedTp));
+            StateRow(answer, request, TRADE_RETCODE_REQUOTE, "Requote");
+        }
+        else
+        {
+            const uint requestId = SendRow(answer, request);
+            if (requestId != 0)
+                KeepBracket(identifier, requestId, arguments, request);
+        }
+    }
 }
 
 void ServeModify(RequestArguments &arguments, Answer &answer)
@@ -1452,6 +1588,85 @@ void AnswerOutcomes(RequestArguments &arguments, Answer &answer)
     }
 }
 
+// Every open position of the symbol, whatever its magic, with the levels it holds and the bracket
+// requests sent for it it does not show yet, each with its age.
+void AnswerBrackets(RequestArguments &arguments, Answer &answer)
+{
+    const string symbol = arguments.String(HUB_ARG_BRACKETS_SYMBOL);
+    double point = 0.0;
+    if (!SymbolInfoDouble(symbol, SYMBOL_POINT, point))
+    {
+        answer.Fail("SymbolInfoDouble(SYMBOL_POINT) failed", GetLastError());
+    }
+    else
+    {
+        const ulong now = GetTickCount64();
+        PruneBrackets(now);
+        HubPropertyFailures failures;
+        for (int i = 0; i < PositionsTotal() && !answer.failed; i++)
+        {
+            // Selects the position for the reads and the writer.
+            const ulong ticket = PositionGetTicket(i);
+            if (ticket > 0 && PositionGetString(POSITION_SYMBOL) == symbol)
+            {
+                const ulong identifier = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+                ReadBack(identifier, PositionGetDouble(POSITION_SL),
+                         PositionGetDouble(POSITION_TP), point);
+                if (WriteBracketPosition(answer.rows, failures))
+                {
+                    uint standing = 0;
+                    for (int k = 0; k < ArraySize(g_bracketsSent); k++)
+                        if (g_bracketsSent[k].identifier == identifier)
+                            standing++;
+                    answer.rows.U32(standing);
+                    for (int k = 0; k < ArraySize(g_bracketsSent); k++)
+                    {
+                        if (g_bracketsSent[k].identifier == identifier)
+                        {
+                            BracketEntry entry = g_bracketsSent[k].entry;
+                            entry.age_ms = (long)(now - g_bracketsSent[k].sentAt);
+                            WriteBracketEntry(answer.rows, entry);
+                        }
+                    }
+                    answer.Record();
+                }
+                else
+                {
+                    answer.FailRead(StringFormat("position %I64u", ticket), failures);
+                }
+            }
+        }
+    }
+}
+
+// The record of the bracket request a verdict answers, which leaves the EA with it; a refusal also
+// takes the request out of the comparison: the server applied nothing of it. Zeros for a request the
+// EA holds no record of.
+void TakeBracketVerdict(const uint requestId, const uint retcode, BracketRecord &record)
+{
+    PruneBrackets(GetTickCount64());
+    for (int i = 0; i < ArraySize(g_bracketVerdicts); i++)
+    {
+        if (g_bracketVerdicts[i].requestId == requestId)
+        {
+            record = g_bracketVerdicts[i].record;
+            ArrayRemove(g_bracketVerdicts, i, 1);
+            break;
+        }
+    }
+    if (retcode != TRADE_RETCODE_DONE && retcode != TRADE_RETCODE_NO_CHANGES)
+    {
+        for (int i = 0; i < ArraySize(g_bracketsSent); i++)
+        {
+            if (g_bracketsSent[i].entry.request_id == requestId)
+            {
+                ArrayRemove(g_bracketsSent, i, 1);
+                break;
+            }
+        }
+    }
+}
+
 void DropAllOutcomes()
 {
     for (int i = 0; i < ArraySize(g_outcomeRings); i++)
@@ -1538,7 +1753,7 @@ void OnRequest(const ulong requestId, const uint count, BinaryReader &reader)
     else if (!HubServes(Role, call))
         SendError(requestId, HUB_ERROR_EA_ERROR, "the call is not served by this EA's role",
                   ERR_FUNCTION_NOT_ALLOWED);
-    else if (Role == ROLE_ACCOUNT || call == HUB_CALL_OUTCOMES)
+    else if (Role == ROLE_ACCOUNT || call == HUB_CALL_OUTCOMES || call == HUB_CALL_BRACKETS)
         StartQueued(requestId, call, count, reader);
     else if (!arguments.Read(call, count, reader))
         SendError(requestId, HUB_ERROR_EA_ERROR, "arguments out of the call's layout",
@@ -4647,20 +4862,26 @@ void OnTick()
     FinishPass(started);
 }
 
-// The execution EA's: every trade transaction of the account, as it arrives, a REQUEST transaction
-// also into its symbol's outcome ring. Every EA receives the account's whole stream; it alone
-// publishes it, so each transaction is published once.
+// The execution EA's: every trade transaction of the account, as it arrives, with the record of the
+// bracket request a REQUEST transaction answers, a REQUEST transaction also into its symbol's
+// outcome ring. Every EA receives the account's whole stream; it alone publishes it, so each
+// transaction is published once.
 void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest &request,
                         const MqlTradeResult &result)
 {
     if (!g_closing && Role == ROLE_EXECUTION)
     {
+        BracketRecord record;
+        ZeroMemory(record);
+        if (trans.type == TRADE_TRANSACTION_REQUEST && request.action == TRADE_ACTION_SLTP)
+            TakeBracketVerdict(result.request_id, result.retcode, record);
         BinaryWriter frame;
         frame.Begin(HUB_FRAME_TRADE_TRANSACTION, 0, 0);
         WriteTradeTransaction(frame, trans);
         WriteTradeRequest(frame, request);
         WriteTradeResult(frame, result);
+        WriteBracketRecord(frame, record);
         frame.Seal(0);
         // MQL5 fills only a request transaction's type; its request names the symbol.
         if (trans.type == TRADE_TRANSACTION_REQUEST)

@@ -12,6 +12,7 @@ from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.common.enums import LogLevel
 from nautilus_trader.common.factories import OrderFactory
 from nautilus_trader.config import InstrumentProviderConfig
+from nautilus_trader.core.fsm import InvalidStateTrigger
 from nautilus_trader.model.currencies import USD
 from nautilus_trader.model.enums import OrderSide, OrderStatus, TimeInForce
 from nautilus_trader.model.identifiers import (
@@ -135,6 +136,8 @@ class Harness:
     factory: OrderFactory
     ledger: list
     instruments: dict
+    # The clock the client, its factory and NT's components read: the wall clock.
+    clock: LiveClock
 
     @property
     def events(self) -> list:
@@ -188,6 +191,14 @@ class Harness:
                 await self.delivered(deal_added(deal))
         finally:
             self.venue.history_deals_get.side_effect = previous
+
+    def advance(self, seconds: float) -> None:
+        """Moves the execution EA's clock on by `seconds`."""
+        self.push.now_ms += int(seconds * 1000)
+
+    def ea_restart(self) -> None:
+        """The execution EA starting again, keeping nothing of the bracket requests it sent."""
+        self.push.ea_restart()
 
     async def verdict(self, retcode=mirror.TRADE_RETCODE_DONE, *, request_id=None, **result):
         """The venue's verdict on the last command answered sent, or on the one sent under
@@ -250,6 +261,25 @@ class Harness:
         )
 
 
+def applying(ledger: list, cache):
+    """NT's engine as a client's events reach it: each recorded in `ledger`, then applied to the
+    order `cache` holds; a transition the order refuses, or a fill it already booked, is not
+    applied."""
+
+    def process(event):
+        ledger.append(event)
+        order = cache.order(event.client_order_id)
+        if order is not None:
+            try:
+                order.apply(event)
+            except (InvalidStateTrigger, KeyError):
+                pass
+            else:
+                cache.update_order(order)
+
+    return process
+
+
 def gtd(day: str = "2026-10-04T00:00:00Z") -> dict:
     return {"time_in_force": TimeInForce.GTD, "expire_time": pd.Timestamp(day)}
 
@@ -262,10 +292,10 @@ def build(venue, *, instruments=None, account=None, cache=None, loads=None, **se
     clock = LiveClock()
     msgbus = MessageBus(trader_id=TRADER_ID, clock=clock)
     ledger = []
-    msgbus.register(endpoint="ExecEngine.process", handler=ledger.append)
     if cache is None:
         cache = TestComponentStubs.cache()
     Portfolio(msgbus, cache, clock)
+    msgbus.register(endpoint="ExecEngine.process", handler=applying(ledger, cache))
     msgbus.subscribe(topic="events.account.*", handler=ledger.append)
     loaded = {item.raw_symbol.value: item for item in (instruments or [instrument()])}
     if loads is None:
@@ -300,7 +330,7 @@ def build(venue, *, instruments=None, account=None, cache=None, loads=None, **se
     factory = OrderFactory(trader_id=TRADER_ID, strategy_id=STRATEGY_ID, clock=clock)
     # The session double logs where the client does, as its own session did.
     push.log = push._log = client.recorded_log
-    return Harness(client, push, venue, conn, cache, factory, ledger, loaded)
+    return Harness(client, push, venue, conn, cache, factory, ledger, loaded, clock)
 
 
 def _history_holding(deal, venue):

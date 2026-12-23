@@ -76,6 +76,7 @@ WEEK = [[[64_800, 0]]] + [[[0, 61_140], [64_800, 0]]] * 4 + [[[0, 61_020]], []]
             zeroed(binary.TRADE_TRANSACTION, symbol="EURUSD", type=10, deal=2**63 - 1),
             zeroed(binary.TRADE_REQUEST, symbol="EURUSD", comment="ünï €"),
             zeroed(binary.TRADE_RESULT, retcode=10009, request_id=7),
+            zeroed(binary.BRACKET_RECORD),
         ),
         binary.ServerTime("EURUSD", 1_752_580_800, 1_752_580_798, 1_752_570_000, False),
         binary.Commissions("EURUSD", SCHEDULE),

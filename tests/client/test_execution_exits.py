@@ -16,6 +16,7 @@ from exec_harness import (
     ours_order,
     ours_position,
 )
+from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.enums import LogLevel
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import (
@@ -29,13 +30,15 @@ from nautilus_trader.execution.messages import (
 from nautilus_trader.model.enums import OrderSide, OrderStatus, OrderType
 from nautilus_trader.model.identifiers import InstrumentId, PositionId, TradeId, VenueOrderId
 from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.model.position import Position
+from nautilus_trader.test_kit.mocks.cache_database import MockCacheDatabase
 from nautilus_trader.test_kit.stubs.events import TestEventStubs
 from session_double import verdict_of
 from venue_doubles import trade_result
 
 from mt5connector.client import execution
 from mt5connector.wire import calls, mirror
-from mt5connector.wire.push_wire import CommandSlot
+from mt5connector.wire.push_wire import BracketKind, CommandSlot
 
 POSITION = 8133477
 
@@ -169,11 +172,7 @@ async def in_flight(h, *commands) -> list[asyncio.Task]:
 
 
 def settle(h):
-    """Applies the order events the client emitted to NT's orders, as the execution engine would."""
-    for event in h.events:
-        order = h.cache.order(event.client_order_id)
-        order.apply(event)
-        h.cache.update_order(order)
+    """Forgets what the client emitted so far, which NT's engine has applied."""
     h.ledger.clear()
 
 
@@ -357,7 +356,7 @@ async def test_a_stop_then_a_moved_stop_succeed_one_another_in_the_positions_one
     exec_venue,
 ):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position())
+    h.venue.positions_get.side_effect = holding(long_position(tp=0.0))
     first = stop(h, trigger="1.08000")
     await submit(h, first)
     assert h.names() == ["OrderSubmitted"]
@@ -366,7 +365,7 @@ async def test_a_stop_then_a_moved_stop_succeed_one_another_in_the_positions_one
     assert h.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
     settle(h)
 
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08))
+    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=0.0))
     second = stop(h, trigger="1.08200")
     await submit(h, second)
     await h.verdict()
@@ -388,24 +387,36 @@ async def test_a_stop_then_a_moved_stop_succeed_one_another_in_the_positions_one
 
 async def test_the_bracket_request_names_the_positions_symbol_and_the_magic(exec_venue):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position())
+    h.venue.positions_get.side_effect = holding(long_position(tp=0.0))
     await submit(h, stop(h))
     (request,) = h.push.sent.values()
     assert (request["symbol"], request["magic"]) == ("EURUSD", MAGIC)
 
 
-async def test_a_target_carries_the_stop_nt_holds_at_its_level_not_the_venues(exec_venue):
+async def test_a_target_is_refused_while_nt_and_the_venue_disagree_on_the_stop_then_carries_it(
+    exec_venue,
+):
     h = build_client(exec_venue)
-    h.place(stop(h, trigger="1.08000"), ticket=f"{POSITION}-SL-1", position=POSITION)
+    stop_order = h.place(stop(h, trigger="1.08000"), ticket=f"{POSITION}-SL-1", position=POSITION)
     await h.connect()
     h.venue.positions_get.side_effect = holding(long_position(sl=1.07, tp=0.0))
     await submit(h, target(h, price="1.10000"))
+    assert sent_requests(h) == []
+    assert h.names() == ["OrderSubmitted", "OrderRejected"]
+    assert h.events[1].reason == "TRADE_RETCODE_REQUOTE: Requote"
+    # NT's order-status reconciliation applying the venue's level.
+    stop_order.apply(
+        TestEventStubs.order_updated(stop_order, trigger_price=Price.from_str("1.07000"))
+    )
+    h.cache.update_order(stop_order)
+    settle(h)
+    await submit(h, target(h, price="1.10000"))
     await h.verdict()
     assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1)
+        (mirror.TRADE_ACTION_SLTP, POSITION, 1.07, 1.1)
     ]
     assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
-    assert h.events[1].venue_order_id == VenueOrderId(f"{POSITION}-TP-1")
+    assert h.events[1].venue_order_id == VenueOrderId(f"{POSITION}-TP-2")
 
 
 async def test_a_target_carries_no_stop_while_nt_holds_none_of_the_position(exec_venue):
@@ -414,7 +425,7 @@ async def test_a_target_carries_no_stop_while_nt_holds_none_of_the_position(exec
     gone = h.place(stop(h, trigger="1.07900"), ticket=f"{POSITION}-SL-1", position=POSITION)
     canceled(h, gone)
     await h.connect()
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=0.0))
+    h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
     await submit(h, target(h, price="1.10000"))
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1)
@@ -480,6 +491,43 @@ async def test_a_restarted_client_derives_the_generation_from_what_nt_kept(exec_
     assert restarted.events[1].venue_order_id == VenueOrderId(f"{POSITION}-SL-3")
 
 
+async def test_a_restored_unfilled_stop_cancels_and_preserves_its_target(exec_venue):
+    h = build_client(exec_venue)
+    position_id = PositionId(str(POSITION))
+    entry = h.place(h.market(), ticket=POSITION, position=POSITION)
+    fill = TestEventStubs.order_filled(entry, h.instruments["EURUSD"], position_id=position_id)
+    entry.apply(fill)
+    h.cache.update_order(entry)
+    position = Position(h.instruments["EURUSD"], fill)
+    stop_order = h.place(stop(h), ticket=f"{POSITION}-SL-1", position=POSITION)
+    h.place(target(h), ticket=f"{POSITION}-TP-1", position=POSITION)
+
+    database = MockCacheDatabase(trader_id=TRADER_ID)
+    for order in h.cache.orders():
+        database.add_order(order, h.cache.position_id(order.client_order_id))
+    database.add_position(position)
+    cache = Cache(database=database)
+    cache.cache_orders()
+    cache.cache_positions()
+    cache.build_index()
+    assert stop_order.position_id is None
+    assert cache.position_id(stop_order.client_order_id) == position_id
+    assert cache.orders_for_position(position_id) == [entry]
+    restarted = build_client(exec_venue, cache=cache)
+    await restarted.connect()
+    restarted.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=1.1))
+
+    await cancel(restarted, stop_order)
+    await restarted.verdict()
+
+    assert [sltp(request) for request in sent_requests(restarted)] == [
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1)
+    ]
+    assert restarted.names() == ["OrderCanceled", "AccountState"]
+    assert restarted.events[0].client_order_id == stop_order.client_order_id
+    assert restarted.events[0].venue_order_id == VenueOrderId(f"{POSITION}-SL-1")
+
+
 async def test_a_target_sent_behind_a_stop_in_flight_is_sent_at_once_and_carries_it(
     exec_venue,
 ):
@@ -536,15 +584,12 @@ async def test_a_target_behind_a_stop_the_venue_refuses_keeps_the_level_it_alrea
     ]
 
 
-async def test_a_target_carries_nts_stop_until_nt_applies_its_rejection(
-    exec_venue,
-):
+async def test_a_target_placed_after_the_stops_refusal_carries_no_stop(exec_venue):
     h = await connected(exec_venue)
     stop_order = stop(h, trigger="1.09000")
     await submit(h, stop_order)
     settle(h)
     (request_id,) = h.push.sent
-    # The stop's verdict reaches the client before NT has applied the rejection.
     h.push.deliver(
         verdict_of(
             h.push.sent[request_id],
@@ -557,9 +602,9 @@ async def test_a_target_carries_nts_stop_until_nt_applies_its_rejection(
 
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 0.0),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 1.1),
+        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
     ]
-    assert stop_order.status == OrderStatus.SUBMITTED
+    assert stop_order.status == OrderStatus.REJECTED
 
 
 async def test_a_target_after_nt_closes_the_placed_stop_carries_no_stop(exec_venue):
@@ -577,93 +622,6 @@ async def test_a_target_after_nt_closes_the_placed_stop_carries_no_stop(exec_ven
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
         (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
-    ]
-
-
-async def test_a_stop_answer_refusal_keeps_the_targets_already_sent_level(exec_venue):
-    h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position(sl=0.0, tp=0.0))
-    h.venue.order_send.side_effect = [
-        trade_result(retcode=mirror.TRADE_RETCODE_CLIENT_DISABLES_AT, comment="AutoTrading off"),
-        trade_result(),
-    ]
-    stop_order = stop(h, trigger="1.08000")
-    tasks = await in_flight(
-        h, submit_command(h, stop_order), submit_command(h, target(h, price="1.10000"))
-    )
-    await asyncio.gather(*tasks)
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 0.0),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.08, 1.1),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("retcode", "stop_event"),
-    [
-        (mirror.TRADE_RETCODE_DONE, "OrderUpdated"),
-        (mirror.TRADE_RETCODE_INVALID_STOPS, "OrderModifyRejected"),
-    ],
-    ids=["amended", "refused"],
-)
-async def test_a_target_amended_during_a_stops_amend_carries_the_amends_level_without_waiting(
-    exec_venue, retcode, stop_event
-):
-    h, stop_order, target_order = await occupied(exec_venue)
-    _, waiting = await in_flight(
-        h,
-        modify_command(stop_order, trigger_price=Price.from_str("1.08300")),
-        modify_command(target_order, price=Price.from_str("1.10500")),
-    )
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.105),
-    ]
-    assert waiting.done()
-
-    await h.verdict(retcode, request_id=1)
-    await waiting
-    await h.verdict(request_id=2)
-
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.105),
-    ]
-    assert h.names() == [stop_event, "AccountState", "OrderUpdated", "AccountState"]
-    assert (h.events[1].client_order_id, h.events[1].price) == (
-        target_order.client_order_id,
-        Price.from_str("1.10500"),
-    )
-
-
-@pytest.mark.parametrize(
-    "retcode",
-    [mirror.TRADE_RETCODE_DONE, mirror.TRADE_RETCODE_INVALID_STOPS],
-    ids=["cleared", "refused"],
-)
-async def test_a_target_placed_during_a_stop_clear_carries_no_stop_without_waiting(
-    exec_venue, retcode
-):
-    h, stop_order, _ = await occupied(exec_venue)
-    moved = target(h, price="1.10500")
-    _, waiting = await in_flight(h, cancel_command(stop_order), submit_command(h, moved))
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.105),
-    ]
-    assert waiting.done()
-
-    await h.verdict(retcode, request_id=1)
-    await waiting
-    await h.verdict(request_id=2)
-
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.105),
-    ]
-    accepted = [event for event in h.events if type(event).__name__ == "OrderAccepted"]
-    assert [(event.client_order_id, event.venue_order_id) for event in accepted] == [
-        (moved.client_order_id, VenueOrderId(f"{POSITION}-TP-2"))
     ]
 
 
@@ -705,70 +663,6 @@ async def test_a_later_stop_refusal_does_not_change_the_targets_sent_levels(exec
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 0.0),
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.09, 1.1),
-    ]
-    assert h.logged(LogLevel.WARNING) == []
-
-
-async def test_a_later_clear_refusal_does_not_change_the_targets_sent_levels(exec_venue):
-    h, stop_order, _ = await occupied(exec_venue)
-    _, waiting = await in_flight(
-        h, cancel_command(stop_order), submit_command(h, target(h, price="1.10500"))
-    )
-    assert waiting.done()
-    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1, comment="Invalid stops")
-
-    await asyncio.wait_for(waiting, timeout=2.0)
-
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 0.0, 1.105),
-    ]
-    assert h.logged(LogLevel.WARNING) == []
-
-
-async def test_a_target_during_two_stop_amends_carries_the_latest_started_level_without_waiting(
-    exec_venue,
-):
-    h, stop_order, target_order = await occupied(exec_venue)
-    *_, waiting = await in_flight(
-        h,
-        modify_command(stop_order, trigger_price=Price.from_str("1.08300")),
-        modify_command(stop_order, trigger_price=Price.from_str("1.08600")),
-        modify_command(target_order, price=Price.from_str("1.10500")),
-    )
-    assert waiting.done()
-    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
-    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=2)
-
-    await asyncio.wait_for(waiting, timeout=2.0)
-
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.086, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.086, 1.105),
-    ]
-    assert h.logged(LogLevel.WARNING) == []
-
-
-async def test_a_target_uses_the_standing_stops_amend_and_ignores_a_closed_stops_amend(
-    exec_venue,
-):
-    h, older_stop, target_order = await occupied(exec_venue)
-    await modify(h, older_stop, trigger_price=Price.from_str("1.08300"))
-    newer_stop = h.place(stop(h, trigger="1.09000"), ticket=f"{POSITION}-SL-2", position=POSITION)
-    await modify(h, newer_stop, trigger_price=Price.from_str("1.09300"))
-    canceled(h, newer_stop)
-    (waiting,) = await in_flight(h, modify_command(target_order, price=Price.from_str("1.10500")))
-    assert waiting.done()
-    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=1)
-    await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, request_id=2)
-
-    await asyncio.wait_for(waiting, timeout=2.0)
-
-    assert [sltp(request) for request in sent_requests(h)] == [
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.093, 1.1),
-        (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 1.105),
     ]
     assert h.logged(LogLevel.WARNING) == []
 
@@ -845,7 +739,7 @@ async def test_a_stop_the_venue_refuses_as_invalid_is_rejected_with_its_retcode_
     exec_venue,
 ):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position())
+    h.venue.positions_get.side_effect = holding(long_position(tp=0.0))
     await submit(h, stop(h))
     await h.verdict(mirror.TRADE_RETCODE_INVALID_STOPS, comment="Invalid stops")
     assert h.names() == ["OrderSubmitted", "OrderRejected", "AccountState"]
@@ -1153,7 +1047,7 @@ async def test_an_amend_clears_the_other_bracket_while_nt_holds_no_order_in_it(e
     h = build_client(exec_venue)
     stop_order = h.place(stop(h), ticket=f"{POSITION}-SL-1", position=POSITION)
     await h.connect()
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=1.1))
+    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=0.0))
     await modify(h, stop_order, trigger_price=Price.from_str("1.08300"))
     assert [sltp(request) for request in sent_requests(h)] == [
         (mirror.TRADE_ACTION_SLTP, POSITION, 1.083, 0.0)
@@ -1185,6 +1079,10 @@ async def test_a_quantity_only_amend_sends_one_bracket_at_both_levels_and_no_cha
                 "slot": CommandSlot.SL,
                 "sl": 1.08,
                 "tp": 1.1,
+                "expected_sl": 1.08,
+                "expected_tp": 1.1,
+                "kind": BracketKind.AMEND,
+                "volume": 0.02,
             },
         )
     ]
@@ -1214,6 +1112,10 @@ async def test_a_level_amend_above_the_positions_volume_moves_the_bracket_and_up
                 "slot": CommandSlot.SL,
                 "sl": 1.083,
                 "tp": 1.1,
+                "expected_sl": 1.08,
+                "expected_tp": 1.1,
+                "kind": BracketKind.AMEND,
+                "volume": 0.02,
             },
         )
     ]
@@ -1905,7 +1807,7 @@ async def test_a_cleared_stop_loss_reports_every_stop_canceled(exec_venue):
 
 
 async def test_reports_of_open_orders_only_leave_the_canceled_stop_out(exec_venue):
-    h, _, second = await two_stops(exec_venue, positions=[long_position(sl=1.08)])
+    h, _, second = await two_stops(exec_venue, positions=[long_position(sl=1.08, tp=0.0)])
     reports = await exit_reports(h, open_only=True)
     assert list(reports) == [second.client_order_id]
 
@@ -2206,8 +2108,8 @@ async def test_a_closed_bracket_reports_the_open_stop_it_awaits_not_a_later_canc
     await connect_with_events(h)
     report = await one_report(h, first)
     assert (report.order_status, report.venue_order_id) == (
-        OrderStatus.ACCEPTED,
-        VenueOrderId(f"{POSITION}-SL-1"),
+        OrderStatus.FILLED,
+        VenueOrderId("9901"),
     )
     assert [(fill.client_order_id, fill.venue_order_id) for fill in fills(h)] == [
         (first.client_order_id, VenueOrderId("9901"))
@@ -2394,19 +2296,24 @@ async def test_a_stop_its_bracket_executed_in_part_reports_once_while_it_stands(
 # ── Requests whose answer was lost ───────────────────────────────────────────
 
 
-async def test_a_stop_whose_answer_was_lost_is_unknown_to_reports_while_the_venue_holds_its_level(
+async def test_a_stop_whose_answer_was_lost_is_reported_accepted_at_the_level_the_venue_holds(
     exec_venue,
 ):
     h = await connected(exec_venue)
-    h.venue.positions_get.side_effect = holding(long_position())
+    h.venue.positions_get.side_effect = holding(long_position(tp=0.0))
     order = stop(h, trigger="1.08000")
     await submit(h, order)
     await h.verdict(mirror.TRADE_RETCODE_CONNECTION, comment="No connection")
     settle(h)
     assert order.status == OrderStatus.SUBMITTED
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08))
-    assert await one_report(h, order) is None
-    assert order.client_order_id not in await exit_reports(h)
+    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=0.0))
+    report = await one_report(h, order)
+    assert (report.order_status, report.venue_order_id, report.trigger_price) == (
+        OrderStatus.ACCEPTED,
+        VenueOrderId(f"{POSITION}-SL-1"),
+        Price.from_str("1.08000"),
+    )
+    assert (await exit_reports(h))[order.client_order_id].order_status == OrderStatus.ACCEPTED
 
 
 async def test_a_bracket_deal_while_down_of_a_stop_whose_answer_was_lost_is_reconciliations(
@@ -2418,7 +2325,7 @@ async def test_a_bracket_deal_while_down_of_a_stop_whose_answer_was_lost_is_reco
     order.apply(TestEventStubs.order_submitted(order, account_id=ACCOUNT_ID))
     h.cache.update_order(order)
     deals = [opening_deal(), bracket_deal(ticket=7101, order=9901, volume=0.005)]
-    exec_venue.positions_get.side_effect = holding(long_position(sl=1.08, volume=0.005))
+    exec_venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=0.0, volume=0.005))
     exec_venue.history_deals_get.side_effect = history(deals, position_deals=deals)
     await h.connect()
     await turn(h)
@@ -2426,35 +2333,33 @@ async def test_a_bracket_deal_while_down_of_a_stop_whose_answer_was_lost_is_reco
     h.venue.history_orders_get.return_value = (execution_order(volume_initial=0.005),)
     assert [
         (report.venue_order_id, report.client_order_id) for report in await order_reports(h)
-    ] == [(VenueOrderId("9901"), None)]
-    assert await one_report(h, order) is None
+    ] == [(VenueOrderId("9901"), None), (VenueOrderId(f"{POSITION}-SL-1"), order.client_order_id)]
+    report = await one_report(h, order)
+    assert (report.order_status, report.venue_order_id, report.trigger_price) == (
+        OrderStatus.ACCEPTED,
+        VenueOrderId(f"{POSITION}-SL-1"),
+        Price.from_str("1.08000"),
+    )
 
 
 # ── Bracket requests the venue answers with no changes ───────────────────────
 
 
-async def test_a_stop_set_to_the_level_the_venue_already_holds_is_accepted_on_no_changes(
+async def test_a_stop_expecting_nts_stop_while_the_venue_holds_another_is_requoted_and_reported(
     exec_venue,
 ):
     h = build_client(exec_venue)
     earlier = h.place(stop(h, trigger="1.07900"), ticket=f"{POSITION}-SL-1", position=POSITION)
     await h.connect()
-    h.venue.positions_get.side_effect = holding(long_position(sl=1.08))
-    resent = stop(h, trigger="1.08000")
-    await submit(h, resent)
-    await h.verdict(mirror.TRADE_RETCODE_NO_CHANGES, comment="No changes")
-    assert h.names() == ["OrderSubmitted", "OrderAccepted", "OrderCanceled", "AccountState"]
-    accepted, canceled = h.events[1:]
-    assert (accepted.client_order_id, accepted.venue_order_id) == (
-        resent.client_order_id,
-        VenueOrderId(f"{POSITION}-SL-2"),
-    )
-    assert canceled.client_order_id == earlier.client_order_id
-    settle(h)
-    report = await one_report(h, resent)
+    h.venue.positions_get.side_effect = holding(long_position(sl=1.08, tp=0.0))
+    await submit(h, stop(h, trigger="1.08000"))
+    assert sent_requests(h) == []
+    assert h.names() == ["OrderSubmitted", "OrderRejected"]
+    assert h.events[1].reason == "TRADE_RETCODE_REQUOTE: Requote"
+    report = await one_report(h, earlier)
     assert (report.order_status, report.venue_order_id, report.trigger_price) == (
         OrderStatus.ACCEPTED,
-        VenueOrderId(f"{POSITION}-SL-2"),
+        VenueOrderId(f"{POSITION}-SL-1"),
         Price.from_str("1.08000"),
     )
 

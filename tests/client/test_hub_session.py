@@ -150,6 +150,7 @@ async def test_connect_says_hello_and_subscribes_what_is_wanted_under_op_ids(hub
             zeroed(binary.TRADE_TRANSACTION, type=TransactionType.DEAL_ADD),
             zeroed(binary.TRADE_REQUEST),
             zeroed(binary.TRADE_RESULT),
+            zeroed(binary.BRACKET_RECORD),
         ),
     ],
     ids=["ticks", "bar", "transaction"],
@@ -1133,6 +1134,7 @@ def request_transaction(
         zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
         zeroed(binary.TRADE_REQUEST, symbol=symbol),
         zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 

@@ -1,24 +1,14 @@
 """The NT execution client for an MT5 hedging account: one trader's orders and position exits at the
 venue, the order events the venue confirms, and the reports NT's reconciliation reads.
 
-State, none of which survives a restart on its own — connect rebuilds it from NT's cache and the
-venue:
+The client keeps no order state of its own: every level, generation, occupant and ticket it states
+or derives is read from NT's cache when a command or a transaction is handled, and the venue's
+verdict on a request names its order through the execution EA's record of the request or MT5's echo
+of it. Beside its connection it keeps only what overrides no truth and no restart needs:
 
-- the ticket index, venue order ticket ↔ client order id: rebuilt at connect from every ticket NT's
-  orders hold or held as their venue order id, extended by each accepted submit, each comment the
-  digest lane matches and each execution an exit takes the ticket of;
-- the deals already seen;
-- the tickets of the orders whose end the client emitted;
-- the tickets no NT order explains, logged once each;
-- the commands in flight: those whose immediate answer is outstanding, in the order they started,
-  and those the terminal sent, by request id, until their verdict — kept across a disconnect, since
-  the session settles them at its next connect;
-- the start sequence of each command and the last proven level per position and bracket slot,
-  cleared on disconnect; a lost outcome forgets that slot's proof;
-- the verdicts of this trader's requests no command awaited when they came, held only for an
-  unanswered command naming their order comment, order ticket or bracket position;
-- the handling of each pushed transaction still reading the venue, and the orders whose accept is
-  in flight, so a verdict the terminal delivers again starts no second one;
+- the deals already seen, the tickets of the orders whose end it emitted, and the tickets no NT
+  order explains, logged once each: MT5 delivers some transactions more than once;
+- the handling of each pushed transaction still reading the venue;
 - whether an account report is owed, when the next one is due, and whether the last one went
   unanswered.
 
@@ -113,6 +103,7 @@ from mt5connector.client.hub import SESSION_MARGIN_S
 from mt5connector.client.parsing import InstrumentAny, finite_decimal
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import (
+    BracketKind,
     CommandKind,
     CommandSide,
     CommandSlot,
@@ -275,13 +266,13 @@ class _Sent:
     result: binary.CommandResult | None = None
 
 
-@dataclass(eq=False)
-class _Pending:
-    """A command in flight, from its start to its verdict."""
+@dataclass(frozen=True)
+class _Commanded:
+    """What a command does to one order, as the command in hand or the venue's verdict on its
+    request states it."""
 
     command: Command
     order: Order
-    sequence: int
     slot: Slot | None = None
     identifier: int | None = None
     level: Price | None = None
@@ -289,15 +280,6 @@ class _Pending:
     ticket: int | None = None
     price: Price | None = None
     trigger: Price | None = None
-
-
-@dataclass(frozen=True)
-class _Held:
-    """A verdict of this trader's that no command awaited when it came."""
-
-    request: dict
-    result: dict
-    taken: float
 
 
 _ORDER_STATES = {
@@ -366,9 +348,6 @@ _BRACKET_COMMANDS = frozenset({Command.BRACKET, Command.AMEND, Command.CLEAR})
 # The answers to a command whose request went out, and those to one that never reached the venue.
 _LOST_ANSWERS = (ResponseLost, ProtocolError, HubTimeout, EaGone)
 _UNSENT_ANSWERS = (EaError, Overflow, NotReady, Syncing, NotSent, NotServed, NoPublisher)
-# A verdict no command awaited is held this long at most: an answer that could still claim it would
-# have come within the command's deadline and the session's margin.
-_UNCLAIMED_S = calls.COMMAND_DEADLINE_S + SESSION_MARGIN_S
 # A deals recovery is a read: one answered later is dropped, and its consumer asks again.
 _RECOVERY_DEADLINE_S = calls.READ_DEADLINE_S + SESSION_MARGIN_S
 # The recovery reads a client has in flight at once: each holds one of its connection's pending
@@ -415,6 +394,16 @@ _DEAL_REASONS = {
 }
 # A stop-out is the venue closing the position itself, never its stop loss executing.
 _BRACKET_SLOTS = {Reason.SL: Slot.SL, Reason.TP: Slot.TP}
+# The exit states that hold or may hold their slot at the venue: NT caches an order before it hands
+# it over, and a pending cancel's request clears the slot.
+_LIVE_EXIT_STATUSES = frozenset(
+    {
+        OrderStatus.SUBMITTED,
+        OrderStatus.ACCEPTED,
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.PENDING_UPDATE,
+    }
+)
 
 
 class MT5LiveExecutionClient(LiveExecutionClient):
@@ -455,18 +444,10 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         self._account_task: asyncio.Task | None = None
         # The task NT runs `_connect` as, while it runs, for a disconnect to end.
         self._connecting: asyncio.Task | None = None
-        self._client_order_ids: dict[int, ClientOrderId] = {}
-        self._tickets: dict[ClientOrderId, int] = {}
         self._seen_deals: set[int] = set()
         self._ended: set[int] = set()
         self._unresolved: set[int] = set()
-        self._unanswered: list[_Pending] = []
-        self._pending: dict[int, _Pending] = {}
-        self._command_sequence = 0
-        self._proven: dict[tuple[int, Slot], Price | None] = {}
-        self._held: dict[int, _Held] = {}
         self._handlers: set[asyncio.Task] = set()
-        self._accepting: set[ClientOrderId] = set()
         self._recovering: set[asyncio.Task] = set()
         self._account_owed = False
         self._account_due_ns = 0
@@ -506,7 +487,6 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             for instrument in self._provider.list_all():
                 register_venue_currency(instrument.quote_currency)
 
-            self._index_nt_orders()
             await self._take_in_venue()
             await self._refresh_account()
             self._account_unanswered = False
@@ -530,8 +510,8 @@ class MT5LiveExecutionClient(LiveExecutionClient):
     async def _disconnect(self) -> None:
         """Ends a connect still under way, which stops taking the trade transactions it took, or
         stops the account loop and stops taking them; then stops the handling of every pushed
-        transaction and drops the client's view of the venue. The shared session stays connected,
-        and the commands the terminal sent stay in it, for the verdicts asked at the next connect.
+        transaction and forgets the transactions it saw. The shared session stays connected, and
+        the commands the terminal sent stay in it, for the verdicts asked at the next connect.
         Raises RuntimeError on a client never connected."""
         if self._connecting is not None:
             self._connecting.cancel()
@@ -551,10 +531,6 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             raise RuntimeError("execution client: not connected")
         for task in self._handlers:
             task.cancel()
-        self._held.clear()
-        self._proven.clear()
-        self._client_order_ids.clear()
-        self._tickets.clear()
         self._seen_deals.clear()
         self._ended.clear()
         self._unresolved.clear()
@@ -567,27 +543,6 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             self._msgbus.unsubscribe(topic=recovery_topic(self.venue), handler=self._on_recovery)
         await self._conn.session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
         self._conn.detach_trades()
-
-    def _index_nt_orders(self) -> None:
-        """Rebuilds the ticket index from every ticket NT's orders at this venue hold or held as
-        their venue order id, so an exit keeps each execution its bracket took; an order the venue
-        never accepted has none and is reconciliation's to resolve."""
-        self._client_order_ids.clear()
-        self._tickets.clear()
-        for order in self._cache.orders(venue=self.venue):
-            self._index_nt_order(order)
-
-    def _index_nt_order(self, order: Order) -> None:
-        venue_order_ids = [
-            venue_order_id
-            for venue_order_id in (*order.venue_order_ids, order.venue_order_id)
-            if venue_order_id is not None
-        ]
-        for venue_order_id in venue_order_ids:
-            if venue_order_id.value.isdigit():
-                self._index(int(venue_order_id.value), order.client_order_id)
-            else:
-                self._log.debug(f"{venue_order_id!r} is not a venue ticket")
 
     async def _take_in_venue(self) -> None:
         """Marks every deal in the history over the lookback as seen, so no push emits one present
@@ -642,21 +597,21 @@ class MT5LiveExecutionClient(LiveExecutionClient):
     def _on_push_frame(self, frame: object) -> None:
         """Feeds a pushed trade transaction to the entry point its type names, as it arrives."""
         if isinstance(frame, binary.TradeTransaction):
-            self._on_transaction(frame.transaction, frame.request, frame.result)
+            self._on_transaction(frame)
         else:
             raise ValueError(f"a {type(frame).__name__} frame on the execution channel")
 
-    def _on_transaction(self, transaction: dict, request: dict, result: dict) -> None:
+    def _on_transaction(self, frame: binary.TradeTransaction) -> None:
         """A deal the venue added fills its order, an order the venue deleted or moved to its
-        history ends, and a request of this trader's settles the command it answers or links the
-        ticket it placed; no other transaction carries an event."""
-        kind = TransactionType(transaction["type"])
+        history ends, and the verdict on a request of this trader's is applied to the order it
+        answers; no other transaction carries an event."""
+        kind = TransactionType(frame.transaction["type"])
         if kind == TransactionType.DEAL_ADD:
-            self._on_deal_added(transaction["deal"])
+            self._on_deal_added(frame.transaction["deal"])
         elif kind in (TransactionType.ORDER_DELETE, TransactionType.HISTORY_ADD):
-            self._on_order_left(transaction["order"])
-        elif kind == TransactionType.REQUEST:
-            self._on_request(request, result)
+            self._on_order_left(frame.transaction["order"])
+        elif kind == TransactionType.REQUEST and frame.request["magic"] == self._magic:
+            self._on_request(frame)
 
     def _handle(self, handling) -> asyncio.Task:
         """Runs a transaction's handling that reads the venue as a task of its own."""
@@ -707,72 +662,105 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         if historical and historical[0].magic == self._magic and ticket not in self._ended:
             self._emit_end(historical[0])
 
-    def _on_request(self, request: dict, result: dict) -> None:
-        """Settles the command a request of this trader's answers by its request id. One no command
-        awaits is held only for an unanswered command naming the same order or bracket position,
-        and taken to the digest lane otherwise."""
-        if request["magic"] == self._magic:
-            self._release_held()
-            pending = self._pending.pop(result["request_id"], None)
-            if pending is not None:
-                self._settle(pending, result)
-            elif self._claimable(request):
-                self._held[result["request_id"]] = _Held(request, result, self._loop.time())
-            else:
-                self._link(request, result)
+    def _on_request(self, frame: binary.TradeTransaction) -> None:
+        """Applies the venue's verdict on a request of this trader's to the order it answers: a
+        bracket's through the execution EA's record of the request, a modify's or removal's through
+        the ticket it names, and a placement's through the order comment it carries. A verdict
+        naming no order of NT's emits nothing."""
+        action = frame.request["action"]
+        commanded = None
+        if action == mirror.TRADE_ACTION_SLTP:
+            commanded = self._recorded_bracket(frame.request, frame.record)
+        elif action in (mirror.TRADE_ACTION_MODIFY, mirror.TRADE_ACTION_REMOVE):
+            commanded = self._ticketed(frame.request)
+        else:
+            commanded = self._commented(frame.request)
+        if commanded is not None:
+            self._settle(commanded, frame.result)
 
-    def _claimable(self, request: dict) -> bool:
-        if request["action"] == mirror.TRADE_ACTION_SLTP:
-            # A bracket command learns its position's ticket from its answer's echoed request alone:
-            # a re-opened position's ticket is not its identifier.
-            return any(pending.command in _BRACKET_COMMANDS for pending in self._unanswered)
-        elif request["action"] in (mirror.TRADE_ACTION_REMOVE, mirror.TRADE_ACTION_MODIFY):
-            return any(
-                pending.command in (Command.REMOVE, Command.MODIFY)
-                and pending.ticket == request["order"]
-                for pending in self._unanswered
+    def _recorded_bracket(self, request: dict, record: dict) -> _Commanded | None:
+        """The bracket command the execution EA's record of a request names: the exit by its
+        position, slot and generation, what it did, and an amend's volume and level. None for a
+        request the EA holds no record of, which is left to the reports; raises MT5OrderError for a
+        record naming an exit NT does not hold."""
+        if record["position"] == 0:
+            self._log.info(
+                f"bracket verdict on request of position {request['position']}: no record at the "
+                "EA, left to reconciliation"
+            )
+            return None
+        identifier = record["position"]
+        if CommandSlot(record["slot"]) == CommandSlot.SL:
+            slot = Slot.SL
+        else:
+            slot = Slot.TP
+        order = self._exit_of(identifier, slot, record["generation"])
+        kind = BracketKind(record["kind"])
+        if kind == BracketKind.SET:
+            return _Commanded(Command.BRACKET, order, slot=slot, identifier=identifier)
+        elif kind == BracketKind.AMEND:
+            instrument = self._instrument(order.instrument_id.symbol.value)
+            quantity = None
+            if record["volume"] != 0:
+                quantity = instrument.make_qty(record["volume"])
+            if slot == Slot.SL:
+                level = instrument.make_price(request["sl"])
+            else:
+                level = instrument.make_price(request["tp"])
+            return _Commanded(
+                Command.AMEND,
+                order,
+                slot=slot,
+                identifier=identifier,
+                level=level,
+                quantity=quantity,
             )
         else:
-            return any(
-                pending.command == Command.PLACE
-                and order_comment(pending.order.client_order_id) == request["comment"]
-                for pending in self._unanswered
+            return _Commanded(Command.CLEAR, order, slot=slot, identifier=identifier)
+
+    def _exit_of(self, identifier: int, slot: Slot, generation: int) -> Order:
+        """NT's exit of a position's slot by its generation: a placed exit's place among the slot's
+        exits NT created, or the order NT created from the slot's report under generation 0. Raises
+        MT5OrderError for one NT does not hold."""
+        order = None
+        if generation >= 1:
+            exits = self._exits(identifier, slot)
+            if generation <= len(exits):
+                order = exits[generation - 1]
+        else:
+            client_order_id = self._cache.client_order_id(
+                _ExitId(identifier, slot, generation).venue_order_id
             )
+            if client_order_id is not None:
+                order = self._cache.order(client_order_id)
+        if order is None:
+            raise MT5OrderError(
+                f"the EA's record names {_ExitId(identifier, slot, generation).venue_order_id}, "
+                "which NT does not hold"
+            )
+        return order
 
-    def _release_held(self) -> None:
-        """Takes to the digest lane each held verdict no outstanding answer can claim: every one
-        whose own key has no unanswered command, and those held past the bound."""
-        now = self._loop.time()
-        for request_id, held in list(self._held.items()):
-            if not self._claimable(held.request) or now - held.taken > _UNCLAIMED_S:
-                del self._held[request_id]
-                self._link(held.request, held.result)
+    def _ticketed(self, request: dict) -> _Commanded | None:
+        """The modify or removal of the NT order under the ticket a request names, a modify at the
+        prices the request lays out for the order's type."""
+        ticket = request["order"]
+        order = self._order_of_ticket(ticket)
+        if order is None:
+            return None
+        elif request["action"] == mirror.TRADE_ACTION_REMOVE:
+            return _Commanded(Command.REMOVE, order, ticket=ticket)
+        else:
+            instrument = self._instrument(order.instrument_id.symbol.value)
+            price, trigger = _requested_prices(request, order.order_type, instrument)
+            return _Commanded(Command.MODIFY, order, ticket=ticket, price=price, trigger=trigger)
 
-    def _link(self, request: dict, result: dict) -> None:
-        """Indexes the ticket a completed request placed when the index lacks it and the request's
-        comment is the digest of an in-flight NT order — the link a lost answer leaves undone — and
-        accepts that order while NT holds it submitted and no accept of it is in flight."""
-        if result["retcode"] in _DONE_RETCODES:
-            self._index_by_comment(result["order"], request["comment"])
-            order = self._indexed_order(result["order"])
-            if (
-                order is not None
-                and order.status == OrderStatus.SUBMITTED
-                and order.client_order_id not in self._accepting
-            ):
-                client_order_id = order.client_order_id
-                self._accepting.add(client_order_id)
-                accepting = self._handle(self._accept_placed(order, result["order"]))
-                # A callback, not a `finally`: a handling cancelled before it starts runs no code.
-                accepting.add_done_callback(lambda _: self._accepting.discard(client_order_id))
-
-    async def _accept_placed(self, order: Order, ticket: int) -> None:
-        """Accepts an order under the ticket the venue placed it as, when the venue set it up and NT
-        still holds the order submitted once the read returns; one the venue holds no record of yet
-        is reconciliation's to accept."""
-        venue_order = await self._venue_order(ticket, self._deferring_read)
-        if venue_order is not None and order.status == OrderStatus.SUBMITTED:
-            self._accept(order, venue_order)
+    def _commented(self, request: dict) -> _Commanded | None:
+        """The placement of NT's order whose digest a request's comment carries, whatever state NT
+        holds it in: its fill or end can come before the verdict."""
+        for order in self._cache.orders(venue=self.venue):
+            if order_comment(order.client_order_id) == request["comment"]:
+                return _Commanded(Command.PLACE, order)
+        return None
 
     async def _on_deal(self, deal) -> None:
         """Emits the fill a deal carries under the venue order the deal executed: a bracket's deal
@@ -790,8 +778,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             if booked is None:
                 order = self._bracket_owner(deal)
         elif fill:
-            await self._learn_ticket(deal.order, self._deferring_read)
-            order = self._indexed_order(deal.order)
+            order = await self._order_of_execution(deal.order, self._deferring_read)
         if order is not None:
             fields = self._fill_fields(order, execution, deal)
             if slot is not None and self._cache.venue_order_id(order.client_order_id) != execution:
@@ -807,9 +794,8 @@ class MT5LiveExecutionClient(LiveExecutionClient):
 
     def _bind_to_execution(self, order: Order, execution: VenueOrderId, ts_event: int) -> None:
         """Gives an exit the ticket of the order the venue executed its bracket with, in NT's index
-        and the client's, then as its venue order id: NT applies a fill only under that id."""
+        then as its venue order id: NT applies a fill only under that id."""
         self._cache.add_venue_order_id(order.client_order_id, execution, overwrite=True)
-        self._index(int(execution.value), order.client_order_id)
         self.generate_order_updated(
             order.strategy_id,
             order.instrument_id,
@@ -828,13 +814,14 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             self._log.info(f"order {ticket}: no order of this trader matches it")
 
     def _emit_end(self, venue_order) -> None:
-        """Ends the NT order behind a venue order its history ended other than filled, through the
-        index or the digest its comment carries, unless NT has closed it already. One matching no NT
-        order is logged once."""
+        """Ends the NT order behind a venue order its history ended other than filled, through NT's
+        order under its ticket or the in-flight one whose digest its comment carries, unless NT has
+        closed it already. One matching no NT order is logged once."""
         state = _order_state(venue_order)
         if state in _ENDS:
-            self._index_by_comment(venue_order.ticket, venue_order.comment)
-            order = self._indexed_order(venue_order.ticket)
+            order = self._order_of_ticket(venue_order.ticket)
+            if order is None:
+                order = self._in_flight_order(venue_order.comment)
             if order is None:
                 self._log_unresolved(venue_order.ticket)
             elif not order.is_closed:
@@ -1004,7 +991,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 "expiry": _expiry(order),
                 "deviation": self._config.deviation_points,
             }
-            await self._command([self._started(Command.PLACE, order)], calls.Call.SUBMIT, intent)
+            await self._command([_Commanded(Command.PLACE, order)], calls.Call.SUBMIT, intent)
 
     def _reject(self, order: Order, reason: str) -> None:
         self.generate_order_rejected(
@@ -1045,72 +1032,74 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 "volume": order.quantity.as_double(),
                 "deviation": self._config.deviation_points,
             }
-            await self._command([self._started(Command.PLACE, order)], calls.Call.CLOSE, intent)
+            await self._command([_Commanded(Command.PLACE, order)], calls.Call.CLOSE, intent)
 
     async def _place_bracket(self, order: Order, identifier: int, slot: Slot, level: Price) -> None:
-        pending = self._started(Command.BRACKET, order, slot=slot, identifier=identifier)
         generation = self._exits(identifier, slot).index(order) + 1
-        await self._bracket_command(pending, generation, level)
+        commanded = _Commanded(
+            Command.BRACKET, order, slot=slot, identifier=identifier, level=level
+        )
+        await self._bracket_command(commanded, generation, self._expected(commanded))
 
     async def _bracket_command(
-        self, pending: _Pending, generation: int, level: Price | None
+        self, commanded: _Commanded, generation: int, expected: dict[Slot, Price | None]
     ) -> None:
-        """Sends a started bracket command as the bracket intent of the exit it addresses, setting
-        its slot to `level`, None clearing it, beside the other slot's level."""
+        """Sends a bracket command as the bracket intent of the exit it addresses: the pair the
+        position is expected to hold, and that pair with the command's slot set to its level, None
+        clearing it."""
         try:
             self._conn.ensure_connected()
-            other = self._other_level(pending, pending.identifier)
         except MT5ConnectionError as exc:
-            self._finished(pending)
-            self._rejected(pending, f"not sent: {exc}")
-        except BaseException:
-            self._finished(pending)
-            raise
+            self._rejected(commanded, f"not sent: {exc}")
         else:
-            intent = {
-                "symbol": pending.order.instrument_id.symbol.value,
-                "magic": self._magic,
-                "position": pending.identifier,
-                "generation": generation,
-            }
-            if pending.slot == Slot.SL:
-                intent |= {
-                    "slot": CommandSlot.SL,
-                    "sl": _sent_price(level),
-                    "tp": _sent_price(other),
-                }
+            sets = expected | {commanded.slot: commanded.level}
+            if commanded.command == Command.BRACKET:
+                kind = BracketKind.SET
+            elif commanded.command == Command.AMEND:
+                kind = BracketKind.AMEND
             else:
-                intent |= {
-                    "slot": CommandSlot.TP,
-                    "sl": _sent_price(other),
-                    "tp": _sent_price(level),
-                }
-            await self._command([pending], calls.Call.BRACKET, intent)
+                kind = BracketKind.CLEAR
+            volume = 0.0
+            if commanded.quantity is not None:
+                volume = commanded.quantity.as_double()
+            intent = {
+                "symbol": commanded.order.instrument_id.symbol.value,
+                "magic": self._magic,
+                "position": commanded.identifier,
+                "slot": _command_slot(commanded.slot),
+                "generation": generation,
+                "sl": _sent_price(sets[Slot.SL]),
+                "tp": _sent_price(sets[Slot.TP]),
+                "expected_sl": _sent_price(expected[Slot.SL]),
+                "expected_tp": _sent_price(expected[Slot.TP]),
+                "kind": kind,
+                "volume": volume,
+            }
+            await self._command([commanded], calls.Call.BRACKET, intent)
 
-    def _other_level(self, pending: _Pending, identifier: int) -> Price | None:
-        """The other slot's latest intended level, else its proven level or NT's standing level."""
-        slot = _other_slot(pending.slot)
-        key = (identifier, slot)
-        for exit_order in reversed(self._exits(identifier, slot)):
-            placing = self._placing(exit_order)
-            if not exit_order.is_closed and (
-                exit_order.status != OrderStatus.INITIALIZED
-                or placing is not None
-                or key in self._proven
-            ):
-                changing = [
-                    command
-                    for command in (*self._unanswered, *self._pending.values())
-                    if command.command in (Command.AMEND, Command.CLEAR)
-                    and command.order.client_order_id == exit_order.client_order_id
+    def _expected(self, commanded: _Commanded) -> dict[Slot, Price | None]:
+        """The level NT's cache says the venue holds in each slot of the commanded exit's position:
+        the other slot's newest live exit's; in the commanded slot, a placement's newest live exit
+        before it, the one it displaces, and an amend's or clear's own exit, which occupies it at
+        the level the cache last learned. None where no exit stands."""
+        expected = {}
+        for slot in (Slot.SL, Slot.TP):
+            standing = None
+            if slot != commanded.slot or commanded.command == Command.BRACKET:
+                live = [
+                    order
+                    for order in self._bracket_exits(commanded.identifier, slot)
+                    if order.status in _LIVE_EXIT_STATUSES and order is not commanded.order
                 ]
-                if changing:
-                    return max(changing, key=attrgetter("sequence")).level
-                elif key in self._proven:
-                    return self._proven[key]
-                else:
-                    return _exit_level(exit_order)
-        return None
+                if live:
+                    standing = live[-1]
+            else:
+                standing = commanded.order
+            if standing is None:
+                expected[slot] = None
+            else:
+                expected[slot] = _exit_level(standing)
+        return expected
 
     async def _modify_exit(self, order: Order, exit_id: _ExitId, command: ModifyOrder) -> None:
         """Moves the bracket an exit occupies to the level the modify states, or sets it again at
@@ -1120,29 +1109,15 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         if refusal is not None:
             self._modify_rejected(order, order.venue_order_id, refusal)
         else:
-            level = _stated(_stated_level(command, exit_id.slot), self._own_level(order))
-            pending = self._started(
+            commanded = _Commanded(
                 Command.AMEND,
                 order,
                 slot=exit_id.slot,
                 identifier=exit_id.identifier,
                 quantity=command.quantity,
-                level=level,
+                level=_stated(_stated_level(command, exit_id.slot), _exit_level(order)),
             )
-            await self._bracket_command(pending, exit_id.generation, level)
-
-    def _own_level(self, order: Order) -> Price:
-        """An exit's latest intended level: an amend of it in flight's, else NT's."""
-        amending = [
-            command
-            for command in (*self._unanswered, *self._pending.values())
-            if command.command == Command.AMEND
-            and command.order.client_order_id == order.client_order_id
-        ]
-        if amending:
-            return max(amending, key=attrgetter("sequence")).level
-        else:
-            return _exit_level(order)
+            await self._bracket_command(commanded, exit_id.generation, self._expected(commanded))
 
     def _exit_updated(
         self, order: Order, slot: Slot, quantity: Quantity | None, level: Price | None
@@ -1165,10 +1140,10 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         if refusal is not None:
             self._cancel_rejected(order, order.venue_order_id, refusal)
         else:
-            pending = self._started(
+            commanded = _Commanded(
                 Command.CLEAR, order, slot=exit_id.slot, identifier=exit_id.identifier
             )
-            await self._bracket_command(pending, exit_id.generation, None)
+            await self._bracket_command(commanded, exit_id.generation, self._expected(commanded))
 
     def _not_occupying(self, order: Order, exit_id: _ExitId) -> str | None:
         """None while an exit order occupies its position's bracket for a cancel or modify; else why
@@ -1178,8 +1153,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         else:
             occupant = self._commanded_occupant(exit_id.identifier, exit_id.slot)
             if occupant.client_order_id != order.client_order_id:
-                successor = self._exit_venue_order_id(occupant, exit_id.identifier, exit_id.slot)
-                return f"{successor} took its place"
+                return f"{self._exit_id_for(occupant).venue_order_id} took its place"
             else:
                 return None
 
@@ -1189,7 +1163,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         no one's place."""
         standing = [
             order
-            for order in self._exits(identifier, slot)
+            for order in self._bracket_exits(identifier, slot)
             if order.status != OrderStatus.INITIALIZED and not order.is_closed
         ]
         return standing[-1]
@@ -1216,44 +1190,44 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         was created: its reduce-only orders of this venue sent against the position in that slot."""
         exits = [
             order
-            for order in self._cache.orders_for_position(PositionId(str(identifier)))
-            if order.instrument_id.venue == self.venue and _exit_slot(order) == slot
+            for order in self._cache.orders(venue=self.venue)
+            if self._cache.position_id(order.client_order_id) == PositionId(str(identifier))
+            and _exit_slot(order) == slot
         ]
         return sorted(exits, key=lambda order: (order.ts_init, order.client_order_id.value))
 
-    def _stands(self, order: Order) -> bool:
-        """Whether an exit holds or may hold its bracket: NT has not closed it, and one NT holds
-        unsubmitted only while this client places it — NT caches an order before it hands it over
-        and applies the submit the client emits after."""
-        return not order.is_closed and (
-            order.status != OrderStatus.INITIALIZED or self._placing(order) is not None
-        )
+    def _bracket_exits(self, identifier: int, slot: Slot) -> list[Order]:
+        """Every order NT holds or held in a slot of a position's bracket, by generation: its exits
+        sent against the position, and an order NT created from the slot's report, whose generation
+        is 0."""
+        orders = {order.client_order_id: order for order in self._exits(identifier, slot)}
+        for order in _bracket_orders(
+            self._cache.orders(venue=self.venue), identifier, slot
+        ).values():
+            orders.setdefault(order.client_order_id, order)
+        return sorted(orders.values(), key=lambda order: self._exit_id_for(order).generation)
 
-    def _placements(self) -> dict[ClientOrderId, _Pending]:
-        """The commands in flight placing an exit, by the exit's client order id."""
-        return {
-            pending.order.client_order_id: pending
-            for pending in (*self._unanswered, *self._pending.values())
-            if pending.command == Command.BRACKET
-        }
+    def _exit_id_for(self, order: Order) -> _ExitId | None:
+        """An exit's synthetic id: the one it holds or held as its venue order id, else its place
+        among the exits sent against its position in its slot; None for any other order."""
+        exit_id = _exit_id_of(order)
+        slot = _exit_slot(order)
+        position_id = self._cache.position_id(order.client_order_id)
+        if exit_id is None and slot is not None and position_id is not None:
+            if position_id.value.isdigit():
+                identifier = int(position_id.value)
+                generation = self._exits(identifier, slot).index(order) + 1
+                exit_id = _ExitId(identifier, slot, generation)
+        return exit_id
 
-    def _placing(self, order: Order) -> _Pending | None:
-        """The command in flight placing an exit, if any."""
-        return self._placements().get(order.client_order_id)
-
-    def _displaced(self, order: Order, identifier: int, slot: Slot) -> Order | None:
-        """The exit a placement took its bracket from: the latest standing before it in its slot."""
-        exits = self._exits(identifier, slot)
-        for earlier in reversed(exits[: exits.index(order)]):
-            if self._stands(earlier):
-                return earlier
-        return None
-
-    def _exit_venue_order_id(self, order: Order, identifier: int, slot: Slot) -> VenueOrderId:
-        """An exit's synthetic venue order id, its generation its place among every exit NT holds of
-        the slot, so exits in flight together take distinct ids and a restart derives the same."""
-        generation = self._exits(identifier, slot).index(order) + 1
-        return _ExitId(identifier, slot, generation).venue_order_id
+    def _displaced(self, order: Order, identifier: int, slot: Slot) -> list[Order]:
+        """The exits a placement took its bracket from: every one standing before it in its slot."""
+        exits = self._bracket_exits(identifier, slot)
+        return [
+            earlier
+            for earlier in exits[: exits.index(order)]
+            if earlier.status != OrderStatus.INITIALIZED and not earlier.is_closed
+        ]
 
     # ── Modify ────────────────────────────────────────────────────────────────
 
@@ -1261,7 +1235,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         """Moves a pending order's prices at the venue, which cannot change an order's quantity, and
         an exit's level in its position's bracket."""
         order = self._cache.order(command.client_order_id)
-        exit_id = _exit_id_of(order)
+        exit_id = self._exit_id_for(order)
         ticket = self._ticket(order)
         if exit_id is not None:
             await self._modify_exit(order, exit_id, command)
@@ -1297,10 +1271,10 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 "trigger": _sent_price(trigger),
                 "expiry": _expiry(order),
             }
-            pending = self._started(
+            commanded = _Commanded(
                 Command.MODIFY, order, ticket=ticket, price=price, trigger=trigger
             )
-            await self._command([pending], calls.Call.MODIFY, intent)
+            await self._command([commanded], calls.Call.MODIFY, intent)
 
     def _modify_rejected(
         self, order: Order, venue_order_id: VenueOrderId | None, reason: str
@@ -1320,7 +1294,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         """Removes a pending order from the venue, and an exit from its position's bracket; a cancel
         never closes a position."""
         order = self._cache.order(command.client_order_id)
-        exit_id = _exit_id_of(order)
+        exit_id = self._exit_id_for(order)
         if exit_id is not None:
             await self._cancel_exit(order, exit_id)
         else:
@@ -1375,10 +1349,10 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                     "magic": self._magic,
                     "tickets": tuple(ticket for _, ticket in named),
                 }
-                pendings = [
-                    self._started(Command.REMOVE, order, ticket=ticket) for order, ticket in named
+                commanded = [
+                    _Commanded(Command.REMOVE, order, ticket=ticket) for order, ticket in named
                 ]
-                await self._command(pendings, calls.Call.CANCEL, intent)
+                await self._command(commanded, calls.Call.CANCEL, intent)
 
     def _cancel_rejected(
         self, order: Order, venue_order_id: VenueOrderId | None, reason: str
@@ -1394,101 +1368,70 @@ class MT5LiveExecutionClient(LiveExecutionClient):
 
     # ── Commands ──────────────────────────────────────────────────────────────
 
-    def _started(self, command: Command, order: Order, **fields) -> _Pending:
-        """A command started, unanswered until the terminal answers its request."""
-        self._command_sequence += 1
-        pending = _Pending(command, order, self._command_sequence, **fields)
-        self._unanswered.append(pending)
-        return pending
-
-    def _finished(self, pending: _Pending) -> None:
-        """Ends a started command whose request was not sent."""
-        self._unanswered.remove(pending)
-        self._release_held()
-
-    async def _command(self, pendings: list[_Pending], call: calls.Call, intent: dict) -> None:
-        """Sends a command's intent, one started pending per venue action it takes, and takes the
-        answer's row for each: a row sent awaits its verdict, a bracket's "no changes" is done, one
+    async def _command(self, commanded: list[_Commanded], call: calls.Call, intent: dict) -> None:
+        """Sends a command's intent and takes the answer's row for each venue action it takes: a
+        row sent emits nothing, its verdict naming its order; a bracket's "no changes" is done, one
         refused or never sent is rejected, and one whose answer was lost emits nothing, left to NT's
         in-flight check."""
-        try:
-            outcomes = await self._sent(pendings, call, intent)
-        except BaseException:
-            for pending in pendings:
-                self._finished(pending)
-            raise
-        for pending, sent in zip(pendings, outcomes, strict=True):
-            self._unanswered.remove(pending)
-            if sent.outcome == SendOutcome.SENT:
-                self._sent_for_verdict(pending, sent.result.result["request_id"])
-            else:
-                self._release_held()
-                self._answered_unsent(pending, sent)
+        outcomes = await self._sent(commanded, call, intent)
+        for action, sent in zip(commanded, outcomes, strict=True):
+            if sent.outcome == SendOutcome.DONE:
+                self._done(action, sent.result.result["order"])
+            elif sent.outcome == SendOutcome.REFUSED:
+                self._rejected(action, sent.reason)
+                self._account_owed = True
+            elif sent.outcome == SendOutcome.NOT_SENT:
+                self._rejected(action, sent.reason)
+            elif sent.outcome == SendOutcome.LOST:
+                self._log.warning(
+                    f"{action.order.client_order_id!r} {action.command}: {sent.reason}; {_LOST}"
+                )
 
-    def _sent_for_verdict(self, pending: _Pending, request_id: int) -> None:
-        """Settles a command the terminal sent with the verdict held for it, else keeps it for its
-        verdict, once the held verdicts no answer can claim any more are released."""
-        held = self._held.pop(request_id, None)
-        self._release_held()
-        if held is not None:
-            self._settle(pending, held.result)
-        else:
-            self._pending[request_id] = pending
-
-    def _answered_unsent(self, pending: _Pending, sent: _Sent) -> None:
-        """Emits what a row the terminal did not send proves: done for a bracket the venue already
-        holds, a refusal or a request that never reached the venue rejects the command, and a lost
-        answer emits nothing. A refusal owes the account turn a report."""
-        if sent.outcome == SendOutcome.DONE:
-            self._done(pending, sent.result.result["order"])
-        elif sent.outcome == SendOutcome.REFUSED:
-            self._rejected(pending, sent.reason)
-            self._account_owed = True
-        elif sent.outcome == SendOutcome.NOT_SENT:
-            self._rejected(pending, sent.reason)
-        else:
-            if pending.command in _BRACKET_COMMANDS:
-                self._proven.pop((pending.identifier, pending.slot), None)
-            self._log.warning(
-                f"{pending.order.client_order_id!r} {pending.command}: {sent.reason}; {_LOST}"
-            )
-
-    def _settle(self, pending: _Pending, result: dict) -> None:
+    def _settle(self, commanded: _Commanded, result: dict) -> None:
         """Emits what the venue's verdict on a command proves: what the command did, its refusal, or
-        nothing for a verdict that proves neither."""
-        outcome = _verdict(pending.command, result["retcode"])
+        nothing for a verdict that proves neither. A verdict on an order NT holds closed, or a
+        refusal of a placement NT no longer holds submitted, emits nothing: its fill, end or
+        acceptance came first."""
+        outcome = _verdict(commanded.command, result["retcode"])
         reason = _retcode_reason(result["retcode"], result["comment"])
-        if outcome == SendOutcome.DONE:
-            self._done(pending, result["order"])
+        order = commanded.order
+        if (
+            outcome == SendOutcome.DONE
+            and order.is_closed
+            and commanded.command not in (Command.PLACE, Command.BRACKET)
+        ):
+            self._log.debug(
+                f"{order.client_order_id!r}: its verdict found it {order.status_string()}"
+            )
+        elif outcome == SendOutcome.DONE:
+            self._done(commanded, result["order"])
         elif outcome == SendOutcome.LOST:
-            if pending.command in _BRACKET_COMMANDS:
-                self._proven.pop((pending.identifier, pending.slot), None)
-            self._log.warning(
-                f"{pending.order.client_order_id!r} {pending.command}: {reason}; {_LOST}"
+            self._log.warning(f"{order.client_order_id!r} {commanded.command}: {reason}; {_LOST}")
+        elif order.is_closed or (
+            commanded.command in (Command.PLACE, Command.BRACKET)
+            and order.status != OrderStatus.SUBMITTED
+        ):
+            self._log.debug(
+                f"{order.client_order_id!r}: its refusal found it {order.status_string()}"
             )
         else:
-            self._rejected(pending, reason)
+            self._rejected(commanded, reason)
             self._handle(self._refresh_account())
 
-    def _done(self, pending: _Pending, ticket: int) -> None:
-        """Emits what a command the venue completed did; `ticket` is the order a placement
-        placed."""
+    def _done(self, commanded: _Commanded, ticket: int) -> None:
+        """Emits what a command the venue completed did, and reports the account after it;
+        `ticket` is the order a placement placed. A placement NT holds otherwise than submitted
+        emits nothing and owes no report."""
         ts_event = self._clock.timestamp_ns()
-        if pending.command == Command.BRACKET:
-            self._proven[(pending.identifier, pending.slot)] = _exit_level(pending.order)
-        elif pending.command in (Command.AMEND, Command.CLEAR):
-            self._proven[(pending.identifier, pending.slot)] = pending.level
-        if pending.command == Command.PLACE:
-            self._index(ticket, pending.order.client_order_id)
-            self._accepted(pending.order, VenueOrderId(str(ticket)), ts_event)
-        elif pending.command == Command.BRACKET:
-            venue_order_id = self._exit_venue_order_id(
-                pending.order, pending.identifier, pending.slot
-            )
-            self._accepted(pending.order, venue_order_id, ts_event)
+        order = commanded.order
+        emitted = True
+        if commanded.command == Command.PLACE:
+            emitted = self._accepted(order, VenueOrderId(str(ticket)), ts_event)
+        elif commanded.command == Command.BRACKET:
+            emitted = self._accepted(order, self._exit_id_for(order).venue_order_id, ts_event)
             # The venue holds one bracket of each kind: setting it took the place of the last.
-            displaced = self._displaced(pending.order, pending.identifier, pending.slot)
-            if displaced is not None:
+            for displaced in self._displaced(order, commanded.identifier, commanded.slot):
+                emitted = True
                 self.generate_order_canceled(
                     displaced.strategy_id,
                     displaced.instrument_id,
@@ -1496,48 +1439,48 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                     displaced.venue_order_id,
                     ts_event,
                 )
-        elif pending.command == Command.AMEND:
-            self._exit_updated(pending.order, pending.slot, pending.quantity, pending.level)
-        elif pending.command == Command.CLEAR:
+        elif commanded.command == Command.AMEND:
+            self._exit_updated(order, commanded.slot, commanded.quantity, commanded.level)
+        elif commanded.command == Command.CLEAR:
             self.generate_order_canceled(
-                pending.order.strategy_id,
-                pending.order.instrument_id,
-                pending.order.client_order_id,
-                pending.order.venue_order_id,
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                order.venue_order_id,
                 ts_event,
             )
-        elif pending.command == Command.MODIFY:
+        elif commanded.command == Command.MODIFY:
             self.generate_order_updated(
-                pending.order.strategy_id,
-                pending.order.instrument_id,
-                pending.order.client_order_id,
-                VenueOrderId(str(pending.ticket)),
-                pending.order.quantity,
-                pending.price,
-                pending.trigger,
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                VenueOrderId(str(commanded.ticket)),
+                order.quantity,
+                commanded.price,
+                commanded.trigger,
                 ts_event,
             )
-        elif pending.ticket not in self._ended:
+        elif commanded.ticket in self._ended:
             # Its ORDER_DELETE and HISTORY_ADD come before or after the verdict; the end is emitted
             # once.
-            self._ended.add(pending.ticket)
+            emitted = False
+        else:
+            self._ended.add(commanded.ticket)
             self.generate_order_canceled(
-                pending.order.strategy_id,
-                pending.order.instrument_id,
-                pending.order.client_order_id,
-                VenueOrderId(str(pending.ticket)),
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                VenueOrderId(str(commanded.ticket)),
                 ts_event,
             )
-        self._handle(self._refresh_account())
+        if emitted:
+            self._handle(self._refresh_account())
 
-    def _accepted(self, order: Order, venue_order_id: VenueOrderId, ts_event: int) -> None:
-        """Accepts an order the venue completed, unless NT holds it filled or ended already: its
-        fill's deal or its end can come before the verdict, and NT accepts no order after either."""
-        if order.is_closed:
-            self._log.debug(
-                f"{order.client_order_id!r}: its verdict found it {order.status_string()} already"
-            )
-        elif order.status != OrderStatus.PARTIALLY_FILLED:
+    def _accepted(self, order: Order, venue_order_id: VenueOrderId, ts_event: int) -> bool:
+        """Accepts an order the venue placed while NT holds it submitted, answering whether it did;
+        NT holding it otherwise has applied its acceptance, fill or end already, which can come
+        before the verdict."""
+        if order.status == OrderStatus.SUBMITTED:
             self.generate_order_accepted(
                 order.strategy_id,
                 order.instrument_id,
@@ -1545,39 +1488,49 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 venue_order_id,
                 ts_event,
             )
-
-    def _rejected(self, pending: _Pending, reason: str) -> None:
-        """Rejects a command as the event of its kind: the order's, its modify's or its cancel's."""
-        if pending.command in (Command.PLACE, Command.BRACKET):
-            self._reject(pending.order, reason)
-        elif pending.command == Command.AMEND:
-            self._modify_rejected(pending.order, pending.order.venue_order_id, reason)
-        elif pending.command == Command.MODIFY:
-            self._modify_rejected(pending.order, VenueOrderId(str(pending.ticket)), reason)
-        elif pending.command == Command.CLEAR:
-            self._cancel_rejected(pending.order, pending.order.venue_order_id, reason)
+            return True
         else:
-            self._cancel_rejected(pending.order, VenueOrderId(str(pending.ticket)), reason)
+            self._log.debug(
+                f"{order.client_order_id!r}: its verdict found it {order.status_string()} already"
+            )
+            return False
 
-    async def _sent(self, pendings: list[_Pending], call: calls.Call, intent: dict) -> list[_Sent]:
+    def _rejected(self, commanded: _Commanded, reason: str) -> None:
+        """Rejects a command as the event of its kind: the order's, its modify's or its cancel's."""
+        order = commanded.order
+        if commanded.command in (Command.PLACE, Command.BRACKET):
+            self._reject(order, reason)
+        elif commanded.command == Command.AMEND:
+            self._modify_rejected(order, order.venue_order_id, reason)
+        elif commanded.command == Command.MODIFY:
+            self._modify_rejected(order, VenueOrderId(str(commanded.ticket)), reason)
+        elif commanded.command == Command.CLEAR:
+            self._cancel_rejected(order, order.venue_order_id, reason)
+        else:
+            self._cancel_rejected(order, VenueOrderId(str(commanded.ticket)), reason)
+
+    async def _sent(
+        self, commanded: list[_Commanded], call: calls.Call, intent: dict
+    ) -> list[_Sent]:
         """Sends an intent on the hub session and classifies what each row of the answer proves, a
-        row per pending in order; the same for every pending when no rows came. Raises MT5OrderError
-        for an answer of another row count, and RuntimeError on a session not connected."""
+        row per venue action in order; the same for every action when no rows came. Raises
+        MT5OrderError for an answer of another row count, and RuntimeError on a session not
+        connected."""
         try:
             answered = await self._conn.session.request(call, **intent)
         except _LOST_ANSWERS as exc:
-            return [_Sent(SendOutcome.LOST, str(exc)) for _ in pendings]
+            return [_Sent(SendOutcome.LOST, str(exc)) for _ in commanded]
         except _UNSENT_ANSWERS as exc:
-            return [_Sent(SendOutcome.NOT_SENT, f"not sent: {exc}") for _ in pendings]
+            return [_Sent(SendOutcome.NOT_SENT, f"not sent: {exc}") for _ in commanded]
         else:
-            if len(answered.result) != len(pendings):
+            if len(answered.result) != len(commanded):
                 raise MT5OrderError(
                     f"{call.name.lower()}: {len(answered.result)} rows answer "
-                    f"{len(pendings)} venue actions"
+                    f"{len(commanded)} venue actions"
                 )
             return [
-                _row_sent(pending.command, row)
-                for pending, row in zip(pendings, answered.result, strict=True)
+                _row_sent(action.command, row)
+                for action, row in zip(commanded, answered.result, strict=True)
             ]
 
     # ── Reports ───────────────────────────────────────────────────────────────
@@ -1595,9 +1548,12 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         self._conn.ensure_connected()
         exit_order = self._exit_named(command)
         exit_report = None
+        pending = False
         if exit_order is not None:
-            exit_report = await self._exit_report(exit_order)
-        if exit_report is not None:
+            exit_report, pending = await self._exit_state(exit_order)
+        if pending:
+            return None
+        elif exit_report is not None:
             return exit_report
         else:
             return await self._ticket_report(command, exit_order)
@@ -1640,10 +1596,13 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 reports.append(self._venue_order_report(venue_order))
             else:
                 executed[exit_order.client_order_id] = exit_order
-        exit_reports = {
-            report.client_order_id: report
-            for report in await self._exit_reports(command.instrument_id)
-        }
+        exit_reports = {}
+        unknown = []
+        for report in await self._exit_reports(command.instrument_id):
+            if report.client_order_id is None:
+                unknown.append(report)
+            else:
+                exit_reports[report.client_order_id] = report
         missing = [
             exit_order
             for client_order_id, exit_order in executed.items()
@@ -1653,8 +1612,9 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         exit_reports.update(
             (order.client_order_id, report)
             for order, report in zip(missing, completed, strict=True)
+            if report is not None
         )
-        for report in exit_reports.values():
+        for report in (*exit_reports.values(), *unknown):
             if report.is_open or not command.open_only:
                 reports.append(report)
 
@@ -1780,8 +1740,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
 
     def _exit_named(self, command: GenerateOrderStatusReport) -> Order | None:
         """NT's exit order a report command names: by its client order id, a venue order id NT
-        indexes it under, or the synthetic id it holds or held, which NT's index no longer carries
-        once rebuilt after the order took its execution's ticket."""
+        indexes it under, or the synthetic id it holds, held or takes from its place in its slot."""
         client_order_id = command.client_order_id
         if client_order_id is None:
             client_order_id = self._cache.client_order_id(command.venue_order_id)
@@ -1790,92 +1749,113 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         if client_order_id is not None:
             order = self._cache.order(client_order_id)
         elif exit_id is not None:
-            in_bracket = _bracket_orders(
-                self._cache.orders(venue=self.venue), exit_id.identifier, exit_id.slot
-            )
-            order = in_bracket.get(exit_id.generation)
-        if order is not None and _exit_id_of(order) is not None:
+            for exit_order in self._bracket_exits(exit_id.identifier, exit_id.slot):
+                if self._exit_id_for(exit_order) == exit_id:
+                    order = exit_order
+        if order is not None and self._exit_id_for(order) is not None:
             return order
         else:
             return None
 
-    async def _exit_report(self, order: Order) -> OrderStatusReport | None:
-        """An exit order's report from the bracket it occupied; None when the bracket reports
-        nothing for it, or the venue knows nothing of its position."""
-        exit_id = _exit_id_of(order)
-        position = await self._position(exit_id.identifier, order.instrument_id.symbol.value)
-        reports = await self._bracket_reports(
-            exit_id.identifier, exit_id.slot, self._cache.orders(venue=self.venue), position
+    async def _exit_state(self, order: Order) -> tuple[OrderStatusReport | None, bool]:
+        """An exit order's report from the bracket it occupied, None when the venue knows nothing
+        of its position; and whether the execution EA holds a request of it the position does not
+        show yet, which leaves nothing to report."""
+        exit_id = self._exit_id_for(order)
+        holdings = await self._holdings(order.instrument_id.symbol.value)
+        holding = holdings.get(exit_id.identifier)
+        pending = holding is not None and any(
+            entry.slot == _command_slot(exit_id.slot) and entry.generation == exit_id.generation
+            for entry in holding.entries
         )
+        reports = await self._bracket_reports(exit_id.identifier, exit_id.slot, holding)
+        found = None
         for report in reports:
             if report.client_order_id == order.client_order_id:
-                return report
-        return None
+                found = report
+        return found, pending
 
     async def _exit_reports(self, instrument_id: InstrumentId | None) -> list[OrderStatusReport]:
-        """The exit orders NT holds open, each reported from the bracket it occupies."""
-        orders = self._cache.orders(venue=self.venue, instrument_id=instrument_id)
+        """The exits NT holds not closed, each reported from the bracket it occupies, and each level
+        a position of this trader's holds that no exit of NT's explains."""
         brackets = set()
-        for order in orders:
-            exit_id = _exit_id_of(order)
-            if exit_id is not None and order.is_open:
+        symbols = set()
+        for order in self._cache.orders(venue=self.venue, instrument_id=instrument_id):
+            exit_id = self._exit_id_for(order)
+            if exit_id is not None and not order.is_closed:
                 brackets.add((exit_id.identifier, exit_id.slot))
+                symbols.add(order.instrument_id.symbol.value)
+        for position in await self._venue_positions(instrument_id):
+            if position.magic == self._magic:
+                symbols.add(position.symbol)
+        holdings = {}
+        for read in await _fan_out(*(self._holdings(symbol) for symbol in sorted(symbols))):
+            holdings |= read
+        for identifier, holding in holdings.items():
+            if holding.magic == self._magic:
+                for slot in (Slot.SL, Slot.TP):
+                    if _level(holding, slot) != 0:
+                        brackets.add((identifier, slot))
         reports = []
-        if brackets:
-            positions = {
-                position.identifier: position
-                for position in await self._venue_positions(instrument_id)
-            }
-            reads = []
-            for identifier, slot in sorted(brackets):
-                position = positions.get(identifier)
-                if position is not None and self._provider.get_instrument(position.symbol) is None:
-                    self._log.debug(
-                        f"Skipping bracket report for instrument not loaded: {position.symbol}"
-                    )
-                    continue
-                reads.append(self._bracket_reports(identifier, slot, orders, position))
-            for bracket in await _fan_out(*reads):
-                reports += bracket
+        reads = []
+        for identifier, slot in sorted(brackets):
+            holding = holdings.get(identifier)
+            if holding is not None and self._provider.get_instrument(holding.symbol) is None:
+                self._log.debug(
+                    f"Skipping bracket report for instrument not loaded: {holding.symbol}"
+                )
+                continue
+            reads.append(self._bracket_reports(identifier, slot, holding))
+        for bracket in await _fan_out(*reads):
+            reports += bracket
         return reports
 
     async def _bracket_reports(
-        self, identifier: int, slot: Slot, orders: list[Order], position
+        self, identifier: int, slot: Slot, holding
     ) -> list[OrderStatusReport]:
-        """Reports the exit orders among `orders` in one bracket of a position from what the venue
-        holds for it, open or closed; a position the venue knows nothing of reports nothing."""
-        in_bracket = _bracket_orders(orders, identifier, slot)
+        """Reports the exit orders of one bracket of a position from what the venue holds for it,
+        open or closed; a position the venue knows nothing of reports nothing."""
+        exits = self._bracket_exits(identifier, slot)
         deals = ()
-        if position is None:
+        if holding is None:
             deals = await self._read(calls.Call.HISTORY_DEALS_GET, position=identifier)
         closing = _closing_deal(deals)
-        if position is not None:
-            return self._open_bracket_reports(identifier, slot, in_bracket, position)
+        if holding is not None:
+            return self._open_bracket_reports(identifier, slot, exits, holding)
         elif closing is not None:
-            return self._closed_bracket_reports(identifier, slot, in_bracket, deals, closing)
+            return self._closed_bracket_reports(identifier, slot, exits, deals, closing)
         else:
             return []
 
     def _open_bracket_reports(
-        self, identifier: int, slot: Slot, in_bracket: dict[int, Order], position
+        self, identifier: int, slot: Slot, exits: list[Order], holding
     ) -> list[OrderStatusReport]:
-        """An open position's bracket: while the venue sets it, the latest order NT holds open
-        occupies it at the venue's level; every other order NT holds open is canceled."""
-        held = {generation: order for generation, order in in_bracket.items() if order.is_open}
-        level = _level(position, slot)
+        """An open position's bracket. An exit whose request the execution EA holds unread by the
+        position is not reported yet; of the others, the newest occupies the slot at the venue's
+        level while the venue sets it, any before it was displaced, and with the slot empty one
+        submitted was rejected and one accepted canceled. A level no exit of NT's explains is
+        reported as an order NT does not know."""
+        held = [order for order in exits if not order.is_closed]
+        requested = {
+            entry.generation for entry in holding.entries if entry.slot == _command_slot(slot)
+        }
+        settled = [order for order in held if self._exit_id_for(order).generation not in requested]
+        level = _level(holding, slot)
         ts_last = self._clock.timestamp_ns()
-        occupant = None
-        standing = None
-        if level != 0 and held:
-            occupant = held[max(held)]
-            standing = self._instrument(position.symbol).make_price(level)
         reports = []
-        for order in held.values():
-            if order is occupant:
+        if level != 0 and not settled:
+            reports.append(self._unknown_exit_report(identifier, slot, holding, ts_last))
+        for order in settled:
+            if level != 0 and order is settled[-1]:
+                standing = self._instrument(holding.symbol).make_price(level)
                 reports.append(
                     self._exit_order_report(
                         identifier, slot, order, _standing_status(order), ts_last, level=standing
                     )
+                )
+            elif level == 0 and order is settled[-1] and order.status == OrderStatus.SUBMITTED:
+                reports.append(
+                    self._exit_order_report(identifier, slot, order, OrderStatus.REJECTED, ts_last)
                 )
             else:
                 reports.append(
@@ -1883,14 +1863,60 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 )
         return reports
 
+    def _unknown_exit_report(
+        self, identifier: int, slot: Slot, holding, ts_last: int
+    ) -> OrderStatusReport:
+        """The report of a level a position holds that no exit of NT's explains, under its slot's
+        generation-zero id: a reduce-only exit of the position's volume at that level."""
+        instrument = self._instrument(holding.symbol)
+        level = instrument.make_price(_level(holding, slot))
+        if holding.type == mirror.POSITION_TYPE_BUY:
+            side = OrderSide.SELL
+        elif holding.type == mirror.POSITION_TYPE_SELL:
+            side = OrderSide.BUY
+        else:
+            raise MT5OrderError(f"position {identifier}: type {holding.type} is unknown")
+        if slot == Slot.SL:
+            order_type = OrderType.STOP_MARKET
+            price = None
+            trigger = level
+            trigger_type = TriggerType.DEFAULT
+        else:
+            order_type = OrderType.LIMIT
+            price = level
+            trigger = None
+            trigger_type = TriggerType.NO_TRIGGER
+        return OrderStatusReport(
+            account_id=self.account_id,
+            instrument_id=instrument.id,
+            venue_order_id=_ExitId(identifier, slot, 0).venue_order_id,
+            venue_position_id=PositionId(str(identifier)),
+            order_side=side,
+            order_type=order_type,
+            time_in_force=TimeInForce.GTC,
+            order_status=OrderStatus.ACCEPTED,
+            quantity=instrument.make_qty(holding.volume),
+            filled_qty=Quantity.zero(instrument.size_precision),
+            report_id=UUID4(),
+            ts_accepted=holding.time_update_msc * 1_000_000,
+            ts_last=ts_last,
+            ts_init=self._clock.timestamp_ns(),
+            client_order_id=None,
+            price=price,
+            trigger_price=trigger,
+            trigger_type=trigger_type,
+            post_only=False,
+            reduce_only=True,
+        )
+
     def _closed_bracket_reports(
-        self, identifier: int, slot: Slot, in_bracket: dict[int, Order], deals, closing
+        self, identifier: int, slot: Slot, exits: list[Order], deals, closing
     ) -> list[OrderStatusReport]:
         """A closed position's bracket. When its own deals closed the position, the order bound to
         the execution that closed it reports FILLED by its executions' deals, and until an order is
-        bound the occupant stands at its own level; every other order NT holds open, and every one
-        when another deal closed the position, is canceled."""
-        held = {generation: order for generation, order in in_bracket.items() if order.is_open}
+        bound the occupant stands at its own level; every other order NT holds not closed, and every
+        one when another deal closed the position, is canceled."""
+        held = [order for order in exits if not order.is_closed]
         bound = None
         occupant = None
         if _bracket_slot(closing) == slot:
@@ -1899,10 +1925,10 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             if bound is not None and _exit_id(bound.venue_order_id) is not None:
                 bound = None
             if bound is None and held:
-                occupant = held[max(held)]
+                occupant = held[-1]
         ts_last = closing.time_msc * 1_000_000
         reports = []
-        for order in in_bracket.values():
+        for order in exits:
             if order is bound:
                 instrument = self._instrument(order.instrument_id.symbol.value)
                 filled, avg_px = _execution_fills(self._executions(deals, order), instrument)
@@ -1923,7 +1949,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                         identifier, slot, order, _standing_status(order), ts_last
                     )
                 )
-            elif order.is_open:
+            elif not order.is_closed:
                 reports.append(
                     self._exit_order_report(identifier, slot, order, OrderStatus.CANCELED, ts_last)
                 )
@@ -1952,10 +1978,13 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             filled_qty = order.filled_qty
         else:
             filled_qty = filled
+        venue_order_id = order.venue_order_id
+        if venue_order_id is None:
+            venue_order_id = self._exit_id_for(order).venue_order_id
         return OrderStatusReport(
             account_id=self.account_id,
             instrument_id=order.instrument_id,
-            venue_order_id=order.venue_order_id,
+            venue_order_id=venue_order_id,
             venue_position_id=PositionId(str(identifier)),
             order_side=order.side,
             order_type=order.order_type,
@@ -1991,7 +2020,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
 
     def _bound_exit(self, ticket: int) -> Order | None:
         """The exit order whose bracket the venue executed with the order under a ticket."""
-        order = self._indexed_order(ticket)
+        order = self._order_of_ticket(ticket)
         if order is not None and _exit_id_of(order) is not None:
             return order
         else:
@@ -2001,7 +2030,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         """The deals among `deals` that executed an exit's bracket for it: those of the tickets
         bound to it, but those NT booked to another order of the bracket."""
         orders = self._cache.orders(venue=self.venue)
-        slot = _exit_id_of(order).slot
+        slot = self._exit_id_for(order).slot
         executions = []
         for deal in deals:
             booked = _booked(orders, deal, slot)
@@ -2009,13 +2038,14 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 executions.append(deal)
         return executions
 
-    async def _executed_exit_report(self, order: Order) -> OrderStatusReport:
-        """The report of an exit the venue executed: from the bracket it occupied while the bracket
-        reports it; else filled when its executions filled it and canceled when they did not, since
-        its bracket no longer holds it."""
-        report = await self._exit_report(order)
-        if report is None:
-            exit_id = _exit_id_of(order)
+    async def _executed_exit_report(self, order: Order) -> OrderStatusReport | None:
+        """The report of an exit the venue executed: nothing while the execution EA holds a request
+        of it; from the bracket it occupied while the bracket reports it; else filled when its
+        executions filled it and canceled when they did not, since its bracket no longer holds
+        it."""
+        report, pending = await self._exit_state(order)
+        if report is None and not pending:
+            exit_id = self._exit_id_for(order)
             deals = await self._read(calls.Call.HISTORY_DEALS_GET, position=exit_id.identifier)
             executions = self._executions(deals, order)
             instrument = self._instrument(order.instrument_id.symbol.value)
@@ -2036,10 +2066,17 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         return report
 
     def _report_ticket(self, command: GenerateOrderStatusReport) -> int | None:
+        """The ticket a report command names, else the one NT's order of its client order id
+        holds."""
+        order = None
+        if command.client_order_id is not None:
+            order = self._cache.order(command.client_order_id)
         if command.venue_order_id is not None and command.venue_order_id.value.isdigit():
             return int(command.venue_order_id.value)
+        elif order is not None:
+            return self._ticket(order)
         else:
-            return self._tickets.get(command.client_order_id)
+            return None
 
     def _lookback(self) -> tuple[int, int]:
         """The config's lookback up to now, in epoch seconds."""
@@ -2164,9 +2201,9 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         )
 
     async def _deal_order(self, deal) -> tuple[ClientOrderId | None, OrderType | None]:
-        """The client order id and order type behind a deal: NT's indexed order's, else the venue
-        order's type with the in-flight NT order its comment digests, if any."""
-        order = self._indexed_order(deal.order)
+        """The client order id and order type behind a deal: NT's order under its ticket, else the
+        venue order's type with the in-flight NT order its comment digests, if any."""
+        order = self._order_of_ticket(deal.order)
         if order is not None:
             return order.client_order_id, order.order_type
         venue_order = await self._venue_order(deal.order, self._read)
@@ -2178,39 +2215,41 @@ class MT5LiveExecutionClient(LiveExecutionClient):
 
     # ── Identity ──────────────────────────────────────────────────────────────
 
-    def _index(self, ticket: int, client_order_id: ClientOrderId) -> None:
-        self._client_order_ids[ticket] = client_order_id
-        self._tickets[client_order_id] = ticket
+    def _order_of_ticket(self, ticket: int) -> Order | None:
+        """NT's order under a venue ticket: the one NT indexes under it, else the exit that held it
+        before its bracket's next execution took another."""
+        venue_order_id = VenueOrderId(str(ticket))
+        client_order_id = self._cache.client_order_id(venue_order_id)
+        if client_order_id is not None:
+            return self._cache.order(client_order_id)
+        for order in self._cache.orders(venue=self.venue):
+            if venue_order_id in order.venue_order_ids:
+                return order
+        return None
 
-    async def _learn_ticket(self, ticket: int, read) -> None:
-        """Indexes a ticket the index lacks when its venue order's comment is the digest of an
-        in-flight NT order."""
-        if ticket not in self._client_order_ids:
+    async def _order_of_execution(self, ticket: int, read) -> Order | None:
+        """NT's order under a ticket, else the in-flight one whose digest the comment of the venue
+        order under it carries."""
+        order = self._order_of_ticket(ticket)
+        if order is None:
             venue_order = await self._venue_order(ticket, read)
             if venue_order is not None:
-                self._index_by_comment(ticket, venue_order.comment)
+                order = self._in_flight_order(venue_order.comment)
+        return order
 
-    def _index_by_comment(self, ticket: int, comment: str) -> None:
-        """Indexes a ticket the index lacks when the comment its venue order carries is the digest
-        of an in-flight NT order."""
-        if ticket not in self._client_order_ids:
-            client_order_id = self._in_flight_by_comment().get(comment)
-            if client_order_id is not None:
-                self._index(ticket, client_order_id)
-
-    def _indexed_order(self, ticket: int) -> Order | None:
-        client_order_id = self._client_order_ids.get(ticket)
+    def _in_flight_order(self, comment: str) -> Order | None:
+        client_order_id = self._in_flight_by_comment().get(comment)
         if client_order_id is not None:
             return self._cache.order(client_order_id)
         else:
             return None
 
     def _client_order_id_of(self, venue_order) -> ClientOrderId | None:
-        """The client order id of a venue order: the index's, else that of the in-flight NT order
-        its comment digests."""
-        client_order_id = self._client_order_ids.get(venue_order.ticket)
-        if client_order_id is not None:
-            return client_order_id
+        """The client order id of a venue order: NT's order's under its ticket, else that of the
+        in-flight NT order its comment digests."""
+        order = self._order_of_ticket(venue_order.ticket)
+        if order is not None:
+            return order.client_order_id
         else:
             return self._in_flight_by_comment().get(venue_order.comment)
 
@@ -2222,11 +2261,14 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         return {order_comment(order.client_order_id): order.client_order_id for order in orders}
 
     def _ticket(self, order: Order) -> int | None:
-        """The venue ticket of an NT order: its venue order id, else the index's."""
-        if order.venue_order_id is not None and order.venue_order_id.value.isdigit():
-            return int(order.venue_order_id.value)
+        """The venue ticket of an NT order: its venue order id, else the one NT indexes for it."""
+        venue_order_id = order.venue_order_id
+        if venue_order_id is None or not venue_order_id.value.isdigit():
+            venue_order_id = self._cache.venue_order_id(order.client_order_id)
+        if venue_order_id is not None and venue_order_id.value.isdigit():
+            return int(venue_order_id.value)
         else:
-            return self._tickets.get(order.client_order_id)
+            return None
 
     # ── Venue reads ───────────────────────────────────────────────────────────
 
@@ -2250,17 +2292,12 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         else:
             return None
 
-    async def _position(self, identifier: int, symbol: str):
-        """The venue's open position under an identifier, at whatever ticket the venue holds it
-        under now — a service operation can move a position to a new ticket while its identifier
-        stays — or None when it holds none."""
-        for position in await self._read(calls.Call.POSITIONS_GET, ticket=identifier):
-            if position.identifier == identifier:
-                return position
-        for position in await self._read(calls.Call.POSITIONS_GET, symbol=symbol):
-            if position.identifier == identifier:
-                return position
-        return None
+    async def _holdings(self, symbol: str) -> dict[int, calls.BracketPosition]:
+        """The symbol's open positions, whatever magic each carries, by identifier, with the levels
+        each holds and the execution EA's bracket requests it does not show yet, in one snapshot:
+        a service operation can move a position to a new ticket while its identifier stays."""
+        holdings = await self._read(calls.Call.BRACKETS, symbol=symbol)
+        return {holding.identifier: holding for holding in holdings}
 
     async def _venue_positions(self, instrument_id: InstrumentId | None) -> tuple:
         """The venue's open positions, of the instrument when one is named."""
@@ -2501,11 +2538,11 @@ def _exit_slot(order: Order) -> Slot | None:
         return None
 
 
-def _other_slot(slot: Slot) -> Slot:
+def _command_slot(slot: Slot) -> CommandSlot:
     if slot == Slot.SL:
-        return Slot.TP
+        return CommandSlot.SL
     else:
-        return Slot.SL
+        return CommandSlot.TP
 
 
 def _exit_level(order: Order) -> Price:
@@ -2681,6 +2718,19 @@ def _report_prices(
         )
     else:
         return None, None
+
+
+def _requested_prices(
+    request: dict, order_type: OrderType, instrument: InstrumentAny
+) -> tuple[Price | None, Price | None]:
+    """The limit price and trigger a modify request laid out for an order's type: a limit's price
+    and a stop's trigger in its price, a stop-limit's limit in its stoplimit price."""
+    if order_type == OrderType.LIMIT:
+        return instrument.make_price(request["price"]), None
+    elif order_type == OrderType.STOP_MARKET:
+        return None, instrument.make_price(request["price"])
+    else:
+        return instrument.make_price(request["stoplimit"]), instrument.make_price(request["price"])
 
 
 def _last_update_ms(venue_order) -> int:

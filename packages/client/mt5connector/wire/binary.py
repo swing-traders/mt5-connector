@@ -27,8 +27,9 @@ from .push_wire import (
     Subscription,
 )
 
-# History window metadata is part of the binary contract; peers must share this version.
-VERSION = 4
+# History window metadata and a transaction's bracket record are part of the binary contract; peers
+# must share this version.
+VERSION = 5
 # version, kind, flags, correlation id, count, payload length
 HEADER = struct.Struct("<BBHQII")
 
@@ -179,6 +180,48 @@ TRADE_REQUEST = layout(mirror.STRUCTS[mirror.StructName.TRADE_REQUEST], name="Mq
 # MqlTradeResult: the package's OrderSendResult without the request the package appends to it.
 TRADE_RESULT = layout(_SEND_RESULT, name="MqlTradeResult", without=frozenset(_SEND_RESULT.nested))
 TRADE_TRANSACTION = Layout("MqlTradeTransaction", TRANSACTION_MEMBERS, TRANSACTION_EPOCHS)
+# The execution EA's record of the bracket request a transaction answers: the exit's position
+# identifier, slot and generation, what the request did, and an amend's volume; zeros where the EA
+# holds none.
+BRACKET_RECORD = Layout(
+    "BracketRecord",
+    (
+        mirror.Member("position", mirror.MqlType.ULONG, "position"),
+        mirror.Member("slot", mirror.MqlType.INT, "slot"),
+        mirror.Member("generation", mirror.MqlType.UINT, "generation"),
+        mirror.Member("kind", mirror.MqlType.INT, "kind"),
+        mirror.Member("volume", mirror.MqlType.DOUBLE, "volume"),
+    ),
+    {},
+)
+_POSITION = mirror.STRUCTS[mirror.StructName.TRADE_POSITION]
+_BRACKET_POSITION_FIELDS = frozenset(
+    {"identifier", "ticket", "symbol", "magic", "type", "volume", "sl", "tp", "time_update_msc"}
+)
+# An open position as the execution EA's brackets read answers it, with the levels it holds.
+BRACKET_POSITION = layout(
+    _POSITION,
+    name="BracketPosition",
+    without=frozenset(
+        member.name for member in _POSITION.members if member.name not in _BRACKET_POSITION_FIELDS
+    ),
+)
+# A bracket request of the position's the execution EA sent whose effect the position does not
+# show yet, and how long ago it was sent.
+BRACKET_ENTRY = Layout(
+    "BracketEntry",
+    (
+        mirror.Member("request_id", mirror.MqlType.UINT, "request_id"),
+        mirror.Member("slot", mirror.MqlType.INT, "slot"),
+        mirror.Member("generation", mirror.MqlType.UINT, "generation"),
+        mirror.Member("kind", mirror.MqlType.INT, "kind"),
+        mirror.Member("volume", mirror.MqlType.DOUBLE, "volume"),
+        mirror.Member("sl", mirror.MqlType.DOUBLE, "sl"),
+        mirror.Member("tp", mirror.MqlType.DOUBLE, "tp"),
+        mirror.Member("age_ms", mirror.MqlType.LONG, "age_ms"),
+    ),
+    {},
+)
 _SYMBOL_INFO = mirror.STRUCTS[mirror.StructName.SYMBOL_INFO]
 # A symbol in the terminal's listing: its name and its definition, without the market state a symbol
 # outside Market Watch refuses.
@@ -313,11 +356,13 @@ class Bar:
 
 @dataclass(frozen=True)
 class TradeTransaction:
-    """The three structs one OnTradeTransaction call receives."""
+    """The three structs one OnTradeTransaction call receives, and the execution EA's record of the
+    bracket request it answers."""
 
     transaction: dict[str, object]
     request: dict[str, object]
     result: dict[str, object]
+    record: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -670,10 +715,12 @@ def read_pod(reader: Reader, layout_: struct.Struct, array: mirror.Array) -> dic
 
 
 def write_transaction(writer: Writer, transaction: TradeTransaction) -> None:
-    """Packs the three structs one OnTradeTransaction call receives, back to back."""
+    """Packs the three structs one OnTradeTransaction call receives and the bracket record, back to
+    back."""
     write_record(writer, TRADE_TRANSACTION, transaction.transaction)
     write_record(writer, TRADE_REQUEST, transaction.request)
     write_record(writer, TRADE_RESULT, transaction.result)
+    write_record(writer, BRACKET_RECORD, transaction.record)
 
 
 def read_transaction(reader: Reader) -> TradeTransaction:
@@ -681,7 +728,24 @@ def read_transaction(reader: Reader) -> TradeTransaction:
         read_record(reader, TRADE_TRANSACTION),
         read_record(reader, TRADE_REQUEST),
         read_record(reader, TRADE_RESULT),
+        read_record(reader, BRACKET_RECORD),
     )
+
+
+def write_holding(writer: Writer, holding: dict) -> None:
+    """Packs a position of the brackets read: its record, then the count of its entries and each."""
+    write_record(writer, BRACKET_POSITION, holding["position"])
+    writer.u32(len(holding["entries"]))
+    for entry in holding["entries"]:
+        write_record(writer, BRACKET_ENTRY, entry)
+
+
+def read_holding(reader: Reader) -> dict:
+    position = read_record(reader, BRACKET_POSITION)
+    entries = tuple(
+        read_record(reader, BRACKET_ENTRY) for _ in range(reader.u32("BracketPosition.entries"))
+    )
+    return {"position": position, "entries": entries}
 
 
 def write_command_result(writer: Writer, row: CommandResult) -> None:

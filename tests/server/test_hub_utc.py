@@ -119,6 +119,7 @@ def test_a_transaction_is_of_its_own_symbol_but_a_request_of_its_requests(
         zeroed(binary.TRADE_TRANSACTION, symbol=symbol, type=int(kind)),
         zeroed(binary.TRADE_REQUEST, symbol=request_symbol),
         zeroed(binary.TRADE_RESULT),
+        zeroed(binary.BRACKET_RECORD),
     )
 
     passed = published(frame, CLOCK, RepeatedHours())
@@ -131,11 +132,41 @@ def test_a_transactions_expirations_reach_true_utc_and_zero_stays_zero():
         zeroed(binary.TRADE_TRANSACTION, symbol="EURUSD", time_expiration=BROKER_EPOCH),
         zeroed(binary.TRADE_REQUEST, symbol="EURUSD", expiration=0),
         zeroed(binary.TRADE_RESULT),
+        zeroed(binary.BRACKET_RECORD),
     )
 
     passed = published(frame, CLOCK, RepeatedHours()).frame
 
     assert (passed.transaction["time_expiration"], passed.request["expiration"]) == (UTC_EPOCH, 0)
+
+
+def test_a_transactions_bracket_record_reaches_its_consumers_and_its_outcome_as_the_ea_sent_it():
+    record = {"position": 9001, "slot": 1, "generation": 2, "kind": 1, "volume": 0.0}
+    frame = binary.TradeTransaction(
+        zeroed(binary.TRADE_TRANSACTION, type=int(TransactionType.REQUEST)),
+        zeroed(binary.TRADE_REQUEST, symbol="EURUSD", action=mirror.TRADE_ACTION_SLTP),
+        zeroed(binary.TRADE_RESULT, request_id=41),
+        record,
+    )
+    outcomes = Results(calls.CALLS[Call.OUTCOMES], {}, CLOCK, RepeatedHours())
+
+    assert published(frame, CLOCK, RepeatedHours()).frame.record == record
+    assert [outcome.record for outcome in outcomes.part([frame])] == [record]
+
+
+def test_a_brackets_answer_reaches_true_utc_with_its_entries_as_the_ea_sent_them():
+    entry = zeroed(binary.BRACKET_ENTRY, request_id=41, slot=1, generation=1, kind=1, tp=1.1)
+    holding = {
+        "position": zeroed(
+            binary.BRACKET_POSITION, identifier=9001, tp=1.1, time_update_msc=BROKER_EPOCH * 1000
+        ),
+        "entries": (entry,),
+    }
+
+    (converted,) = Results(calls.CALLS[Call.BRACKETS], {}, CLOCK, RepeatedHours()).part([holding])
+
+    assert converted["position"]["time_update_msc"] == UTC_EPOCH * 1000
+    assert converted["entries"] == (entry,)
 
 
 def test_an_epoch_in_the_brokers_repeated_hour_reads_as_its_first_occurrence_with_one_warning(

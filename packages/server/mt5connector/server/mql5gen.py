@@ -198,7 +198,31 @@ _WRITERS = (
         _Fields("trans"),
         None,
     ),
+    _Writer(
+        "WriteBracketRecord",
+        binary.BRACKET_RECORD,
+        "const BracketRecord &record",
+        _Fields("record"),
+        None,
+    ),
+    _Writer(
+        "WriteBracketPosition",
+        binary.BRACKET_POSITION,
+        "",
+        _Properties("PositionGet"),
+        "The open position last selected, with the levels it holds.",
+    ),
+    _Writer(
+        "WriteBracketEntry",
+        binary.BRACKET_ENTRY,
+        "const BracketEntry &entry",
+        _Fields("entry"),
+        None,
+    ),
 )
+
+# The records the execution EA keeps of its bracket requests, declared as the wire lays them out.
+_KEPT = (binary.BRACKET_RECORD, binary.BRACKET_ENTRY)
 
 _HEADER = (
     "// hub_wire.mqh: the EA's half of the hub protocol, written from the wire inventory by\n"
@@ -251,6 +275,7 @@ def render() -> str:
         _defers(),
         _series(),
         _PROPERTY_FAILURE,
+        *(_struct(layout) for layout in _KEPT),
         *(_writer(writer) for writer in _WRITERS),
     ]
     return "\n\n".join(sections) + "\n"
@@ -435,6 +460,13 @@ void HubPropertyFailed(HubPropertyFailures &failures, const string property)
     }
     failures.count++;
 }"""
+
+
+def _struct(layout: binary.Layout) -> str:
+    fields = "\n".join(
+        f"    {member.declared.value} {member.property};" for member in layout.members
+    )
+    return f"struct {layout.name}\n{{\n{fields}\n}};"
 
 
 def _write(member: mirror.Member, value: str) -> str:

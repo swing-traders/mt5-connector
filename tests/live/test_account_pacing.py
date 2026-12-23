@@ -14,6 +14,7 @@ from test_spawner_live import scenario as scenario
 from functional.categories import Category
 from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.push_wire import (
+    BracketKind,
     ChartRole,
     CommandKind,
     CommandSide,
@@ -169,6 +170,10 @@ async def account_pacing(scenario, *, require_multipart=True):
                 generation=1,
                 sl=0.0,
                 tp=0.0,
+                expected_sl=0.0,
+                expected_tp=0.0,
+                kind=BracketKind.CLEAR,
+                volume=0.0,
             )
             assert len(bracket.result) == 1
             assert bracket.result[0].error or bracket.result[0].result["retcode"] > 0

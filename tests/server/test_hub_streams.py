@@ -88,6 +88,7 @@ def transaction(symbol="EURUSD", kind=TransactionType.DEAL_ADD, request_symbol="
         | {"price": 1.085, "volume": 0.01, "position": 9001, "time_expiration": expiration},
         zeroed(binary.TRADE_REQUEST, symbol=request_symbol, expiration=expiration),
         zeroed(binary.TRADE_RESULT),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 

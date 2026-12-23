@@ -11,6 +11,7 @@ from mt5connector.wire.binary import CodecError, Writer
 from mt5connector.wire.history_result import HistoryRows
 from mt5connector.wire.history_wire import BARS, TICK_TIMEFRAME, Series
 from mt5connector.wire.push_wire import (
+    BracketKind,
     ChartRole,
     CommandKind,
     CommandSide,
@@ -40,7 +41,7 @@ HISTORY_DEALS_CALLS = {Call.HISTORY_DEALS_RECOVER}
 PUBLISHER_CALLS = {Call.SYMBOL_INFO, Call.SYMBOL_INFO_TICK}
 # The order intents, the execution EA's commands.
 COMMAND_CALLS = {Call.SUBMIT, Call.CLOSE, Call.BRACKET, Call.MODIFY, Call.CANCEL}
-EXECUTION_CALLS = COMMAND_CALLS | {Call.OUTCOMES}
+EXECUTION_CALLS = COMMAND_CALLS | {Call.OUTCOMES, Call.BRACKETS}
 HUB_CALLS = {Call.COMMISSION_SCHEDULE, Call.TRADING_SESSIONS}
 
 
@@ -94,7 +95,7 @@ def test_margin_rates_decode_in_the_eight_terminal_order_kinds_order():
     assert result.sell_stop_limit_maintenance == 16.0
 
 
-def test_the_registry_serves_the_twenty_two_calls():
+def test_the_registry_serves_the_twenty_three_calls():
     assert {call.name.lower() for call in calls.CALLS} == {
         "account_info",
         "terminal_info",
@@ -118,6 +119,7 @@ def test_the_registry_serves_the_twenty_two_calls():
         "trading_sessions",
         "symbol_margin_rate",
         "history_deals_recover",
+        "brackets",
     }
 
 
@@ -217,8 +219,13 @@ def test_a_command_waits_under_the_command_deadline_the_history_under_its_own_th
                 ("generation", ArgType.INTEGER, True),
                 ("sl", ArgType.DOUBLE, True),
                 ("tp", ArgType.DOUBLE, True),
+                ("expected_sl", ArgType.DOUBLE, True),
+                ("expected_tp", ArgType.DOUBLE, True),
+                ("kind", ArgType.INTEGER, True),
+                ("volume", ArgType.DOUBLE, True),
             ],
         ),
+        (Call.BRACKETS, [("symbol", ArgType.STRING, True)]),
         (
             Call.MODIFY,
             [
@@ -285,6 +292,7 @@ def test_an_integer_tick_selection_travels_unchanged(flags):
         (Call.MODIFY, calls.Shape.COMMAND_RESULTS, None),
         (Call.CANCEL, calls.Shape.COMMAND_RESULTS, None),
         (Call.OUTCOMES, calls.Shape.TRANSACTIONS, None),
+        (Call.BRACKETS, calls.Shape.BRACKETS, None),
         (Call.SYMBOL_INFO_TICK, calls.Shape.TICK, None),
         (Call.COPY_TICKS_RANGE, calls.Shape.TICKS, None),
         (Call.COPY_RATES_RANGE, calls.Shape.RATES, None),
@@ -402,8 +410,13 @@ def test_a_request_is_routed_by_its_calls_symbol(call, arguments, symbol):
                 "generation": 2,
                 "sl": 1.07,
                 "tp": 0.0,
+                "expected_sl": 1.07,
+                "expected_tp": 1.1,
+                "kind": BracketKind.CLEAR,
+                "volume": 0.0,
             },
         ),
+        (Call.BRACKETS, {"symbol": "EURUSD"}),
         (Call.CANCEL, {"symbol": "EURUSD", "magic": 1, "tickets": (1, 2**64 - 1)}),
         (Call.OUTCOMES, {"symbol": "EURUSD", "request_ids": (1, 2, 4_294_967_295)}),
         (Call.COMMISSION_SCHEDULE, {"symbol": "ünïcødé"}),
@@ -440,6 +453,10 @@ def test_a_calls_arguments_round_trip(call, arguments):
                 "generation": 1,
                 "sl": 1,
                 "tp": 0.0,
+                "expected_sl": 0.0,
+                "expected_tp": 0.0,
+                "kind": BracketKind.SET,
+                "volume": 0.0,
             },
             "bracket.sl: 1 is not a float",
         ),
@@ -509,6 +526,35 @@ def test_an_intents_side_kind_and_slot_arrive_as_their_members():
     decoded = calls.decode_arguments(row, binary.Request(1, Call.MODIFY, count, body))
 
     assert decoded["kind"] is CommandKind.STOP
+
+
+def test_a_brackets_kind_arrives_as_its_member_and_one_no_member_has_is_refused():
+    row = calls.CALLS[Call.BRACKET]
+    intent = {
+        "symbol": "EURUSD",
+        "magic": 1,
+        "position": 9001,
+        "slot": 0,
+        "generation": 1,
+        "sl": 1.07,
+        "tp": 0.0,
+        "expected_sl": 0.0,
+        "expected_tp": 0.0,
+        "volume": 0.0,
+    }
+    amend = calls.encode_arguments(row, intent | {"kind": 2})
+    unknown = calls.encode_arguments(row, intent | {"kind": 4})
+
+    decoded = calls.decode_arguments(row, binary.Request(1, Call.BRACKET, *amend))
+
+    assert [(kind.name, kind.value) for kind in BracketKind] == [
+        ("SET", 1),
+        ("AMEND", 2),
+        ("CLEAR", 3),
+    ]
+    assert decoded["kind"] is BracketKind.AMEND
+    with pytest.raises(CodecError, match="kind 4 is not a BracketKind"):
+        calls.decode_arguments(row, binary.Request(1, Call.BRACKET, *unknown))
 
 
 def test_an_intent_naming_a_kind_no_member_has_is_refused_on_arrival():
@@ -588,6 +634,7 @@ def outcome(
             expiration=60,
         ),
         zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id, comment="expiration"),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 
@@ -611,10 +658,86 @@ def test_an_eas_outcomes_are_read_as_the_three_structs_of_each_transaction_back_
         binary.write_record(writer, binary.TRADE_TRANSACTION, outcome(request_id).transaction)
         binary.write_record(writer, binary.TRADE_REQUEST, outcome(request_id).request)
         binary.write_record(writer, binary.TRADE_RESULT, outcome(request_id).result)
+        binary.write_record(writer, binary.BRACKET_RECORD, outcome(request_id).record)
 
     held = calls.read_ea_result(row, binary.Answer(1, 0, True, 0, 2, writer.payload()))
 
     assert held == [outcome(7), outcome(9)]
+
+
+def test_an_outcome_carries_the_eas_record_of_its_request_and_zeros_where_it_holds_none():
+    row = calls.CALLS[Call.OUTCOMES]
+    record = {"position": 9001, "slot": 1, "generation": 3, "kind": 2, "volume": 0.07}
+    recorded = binary.TradeTransaction(
+        outcome(7).transaction, outcome(7).request, outcome(7).result, record
+    )
+
+    answer = _answer(Call.OUTCOMES, [recorded, outcome(9)])
+
+    read = calls.typed(row, calls.joined(row, [calls.read_hub_result(row, answer)]))
+
+    assert read == (recorded, outcome(9))
+    assert read[1].record == zeroed(binary.BRACKET_RECORD)
+
+
+def holding(identifier: int, *entries) -> dict:
+    """A position of the execution EA's brackets read, with its standing bracket requests."""
+    return {
+        "position": zeroed(
+            binary.BRACKET_POSITION,
+            identifier=identifier,
+            ticket=identifier + 1,
+            magic=2**62,
+            volume=0.1,
+            sl=1.07,
+            tp=1.1,
+            time_update_msc=1_760_000_000_123,
+        ),
+        "entries": tuple(entries),
+    }
+
+
+def bracket_entry(request_id: int, **fields) -> dict:
+    return zeroed(binary.BRACKET_ENTRY, request_id=request_id, **fields)
+
+
+def test_the_brackets_read_carries_each_position_with_its_standing_requests_across_parts():
+    row = calls.CALLS[Call.BRACKETS]
+    first = holding(
+        9001,
+        bracket_entry(41, slot=0, generation=2, kind=1, sl=1.072, tp=1.1, age_ms=12),
+        bracket_entry(42, slot=1, generation=1, kind=3, sl=1.072, tp=0.0, age_ms=3),
+    )
+    second = holding(9002)
+    parts = [
+        calls.read_hub_result(row, binary.Answer(1, 0, False, 0, *_brackets([first]))),
+        calls.read_hub_result(row, binary.Answer(1, 1, True, 0, *_brackets([second]))),
+    ]
+
+    held = calls.typed(row, calls.joined(row, parts))
+
+    assert [(position.identifier, position.tp) for position in held] == [(9001, 1.1), (9002, 1.1)]
+    assert [(entry.request_id, entry.slot, entry.generation) for entry in held[0].entries] == [
+        (41, 0, 2),
+        (42, 1, 1),
+    ]
+    assert held[0].entries[1].kind == BracketKind.CLEAR
+    assert held[1].entries == ()
+
+
+def test_an_eas_brackets_answer_is_read_as_each_position_then_its_entries_on_the_brokers_clock():
+    row = calls.CALLS[Call.BRACKETS]
+    value = [holding(9001, bracket_entry(41, slot=1, generation=1, kind=1, tp=1.1))]
+    count, body = _brackets(value)
+
+    read = calls.read_ea_result(row, binary.Answer(1, 0, True, 0, count, body))
+
+    assert read == value
+    assert binary.BRACKET_POSITION.epochs == {"time_update_msc": mirror.EpochUnit.MILLISECONDS}
+
+
+def _brackets(value) -> tuple[int, bytes]:
+    return calls.write_result(calls.CALLS[Call.BRACKETS], value)
 
 
 def command_result(order: int, retcode=mirror.TRADE_RETCODE_PLACED, error=0):

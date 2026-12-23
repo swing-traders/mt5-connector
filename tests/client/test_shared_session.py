@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import pytest
-from exec_harness import STRATEGY_ID, TRADER_ID, RecordedExecClient, ours_deal
+from exec_harness import STRATEGY_ID, TRADER_ID, RecordedExecClient, applying, ours_deal
 from hub_double import HubDouble, eventually, zeroed
 from nautilus_trader.common import SocketState, SocketStateChanged
 from nautilus_trader.common.component import LiveClock, MessageBus
@@ -23,7 +23,7 @@ from nautilus_trader.data.messages import RequestBars, SubscribeBars, SubscribeQ
 from nautilus_trader.execution.messages import SubmitOrder
 from nautilus_trader.model.data import Bar, BarType, MarkPriceUpdate, QuoteTick
 from nautilus_trader.model.enums import OrderSide
-from nautilus_trader.model.identifiers import ClientId, InstrumentId
+from nautilus_trader.model.identifiers import ClientId, InstrumentId, PositionId, VenueOrderId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.portfolio.portfolio import Portfolio
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
@@ -111,7 +111,7 @@ class NodeHub(HubDouble):
                 return [self.deals[ticket]._asdict()]
             else:
                 return []
-        elif call is Call.SUBMIT:
+        elif call in (Call.SUBMIT, Call.BRACKET):
             (request,) = ea_requests(call, arguments, {})
             return [binary.CommandResult(request, self.order_results.pop(0)._asdict(), 0)]
         elif call is Call.OUTCOMES:
@@ -328,7 +328,7 @@ async def _node(hub: NodeHub, *, clock=None) -> Node:
     DataEngine(msgbus, cache, clock)
     Portfolio(msgbus, cache, clock)
     ledger: list = []
-    msgbus.register(endpoint="ExecEngine.process", handler=ledger.append)
+    msgbus.register(endpoint="ExecEngine.process", handler=applying(ledger, cache))
     conn = MT5Connection(config)
     await conn.connect()
     provider = MT5InstrumentProvider(conn, venue=MT5_VENUE, clock=clock, config=EURUSD_ONLY)
@@ -832,6 +832,48 @@ async def test_an_execution_client_attached_again_asks_the_outcome_it_missed_and
     await node.ticks()
     await eventually(lambda: node.quotes() == 2)
     assert len(node.hub.connections) == 1
+
+
+async def test_a_brackets_outcome_asked_again_settles_its_exit_by_the_record_it_carries(node):
+    position = 8133477
+    order = node.factory.stop_market(
+        EURUSD,
+        OrderSide.SELL,
+        Quantity.from_str("0.01"),
+        Price.from_str("1.08000"),
+        reduce_only=True,
+    )
+    node.hub.order_results.append(trade_result(request_id=STOP_REQUEST))
+    node.cache.add_order(order, PositionId(str(position)))
+    await node.exec._submit_order(
+        SubmitOrder(
+            trader_id=TRADER_ID,
+            strategy_id=STRATEGY_ID,
+            order=order,
+            command_id=UUID4(),
+            ts_init=0,
+            position_id=PositionId(str(position)),
+        )
+    )
+    await node.exec._disconnect()
+    record = {"position": position, "slot": 0, "generation": 1, "kind": 1, "volume": 0.0}
+    sent = verdict_of(
+        {"action": mirror.TRADE_ACTION_SLTP, "magic": node.exec._magic, "symbol": "EURUSD"},
+        STOP_REQUEST,
+        mirror.TRADE_RETCODE_DONE,
+    )
+    node.hub.outcomes = [
+        binary.TradeTransaction(sent.transaction, sent.request, sent.result, record)
+    ]
+
+    await node.exec._connect()
+    await eventually(lambda: "OrderAccepted" in node.names())
+
+    (accepted,) = [event for event in node.ledger if type(event).__name__ == "OrderAccepted"]
+    assert (accepted.client_order_id, accepted.venue_order_id) == (
+        order.client_order_id,
+        VenueOrderId(f"{position}-SL-1"),
+    )
 
 
 async def test_an_outcome_recovered_while_the_execution_client_is_away_is_held_and_handed_first(

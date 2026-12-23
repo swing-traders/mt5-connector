@@ -54,6 +54,7 @@ def transaction(symbol="EURUSD", kind=TransactionType.DEAL_ADD, request_symbol="
         zeroed(binary.TRADE_TRANSACTION, deal=7001, order=9001, symbol=symbol, type=int(kind)),
         zeroed(binary.TRADE_REQUEST, symbol=request_symbol),
         zeroed(binary.TRADE_RESULT, request_id=41),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 
@@ -268,6 +269,10 @@ async def test_an_order_to_the_execution_ea_under_an_ea_wide_hold_is_refused_and
                 "generation": 2,
                 "sl": 1.08,
                 "tp": 0.0,
+                "expected_sl": 1.07,
+                "expected_tp": 0.0,
+                "kind": 1,
+                "volume": 0.0,
             },
         ),
         (

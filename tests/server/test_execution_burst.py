@@ -77,6 +77,7 @@ async def serve_orders(execution: FakeEa, held: dict[int, dict], closed: list) -
                 zeroed(
                     binary.TRADE_RESULT, retcode=mirror.TRADE_RETCODE_DONE, request_id=request_id
                 ),
+                zeroed(binary.BRACKET_RECORD),
             )
         )
 
@@ -233,6 +234,7 @@ def test_burst_judges_entry_records_and_received_verdict_frames(
                 request_id=record.request_id,
                 retcode=mirror.TRADE_RETCODE_DONE,
             ),
+            zeroed(binary.BRACKET_RECORD),
         )
         burst.nodes[record.node].take(frame)
         if repeated:
@@ -243,6 +245,7 @@ def test_burst_judges_entry_records_and_received_verdict_frames(
                 zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
                 zeroed(binary.TRADE_REQUEST, magic=MAGIC, symbol=burst.symbols[0]),
                 zeroed(binary.TRADE_RESULT, request_id=999, retcode=mirror.TRADE_RETCODE_DONE),
+                zeroed(binary.BRACKET_RECORD),
             )
         )
 
@@ -286,6 +289,7 @@ async def test_an_entry_requires_placed_and_done_and_refuses_10024(sent, verdict
             zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
             zeroed(binary.TRADE_REQUEST, magic=MAGIC, symbol="EURUSD"),
             zeroed(binary.TRADE_RESULT, request_id=77, retcode=verdict),
+            zeroed(binary.BRACKET_RECORD),
         )
     )
     entry = burst.entry(1, 0, 0)

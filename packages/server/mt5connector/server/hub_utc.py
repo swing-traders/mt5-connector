@@ -154,6 +154,7 @@ def _transaction(
         conversion.record(TRANSACTION_EPOCHS, frame.transaction, f"{where}.transaction"),
         conversion.record(binary.TRADE_REQUEST.epochs, frame.request, f"{where}.request"),
         frame.result,
+        frame.record,
     )
 
 

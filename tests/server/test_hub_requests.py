@@ -1523,6 +1523,7 @@ async def test_with_order_logging_off_no_transaction_source_is_logged(caplog):
                 zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
                 zeroed(binary.TRADE_REQUEST, comment="one"),
                 zeroed(binary.TRADE_RESULT, request_id=11),
+                zeroed(binary.BRACKET_RECORD),
             )
         )
         await consumer.received()
@@ -1550,6 +1551,7 @@ async def test_transaction_sources_identify_each_serving_execution_connection(ca
             zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
             zeroed(binary.TRADE_REQUEST, symbol="EURUSD"),
             zeroed(binary.TRADE_RESULT, request_id=11),
+            zeroed(binary.BRACKET_RECORD),
         )
 
         await execution.send(frame)
@@ -1600,6 +1602,7 @@ async def test_outcomes_reach_the_consumer_as_the_transactions_held_with_epochs_
                 request_id=11,
                 comment="Invalid expiration",
             ),
+            zeroed(binary.BRACKET_RECORD),
         )
 
         await consumer.ask(6, Call.OUTCOMES, symbol="EURUSD", request_ids=(11, 12))
@@ -1616,6 +1619,7 @@ async def test_outcomes_reach_the_consumer_as_the_transactions_held_with_epochs_
                 held.transaction | {"time_expiration": UTC_EPOCH},
                 held.request | {"expiration": UTC_EPOCH},
                 held.result,
+                held.record,
             )
         ]
         await consumer.close()
@@ -2007,6 +2011,7 @@ def _record(call: Call, n: int):
             zeroed(binary.TRADE_TRANSACTION, type=TransactionType.REQUEST),
             zeroed(binary.TRADE_REQUEST, symbol="EURUSD"),
             zeroed(binary.TRADE_RESULT, request_id=n),
+            zeroed(binary.BRACKET_RECORD),
         )
     else:
         return zeroed(row.layout, ticket=n)
