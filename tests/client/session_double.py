@@ -7,7 +7,18 @@ from dataclasses import dataclass
 from mt5connector.client.connection import ConnectionState, MT5Connection
 from mt5connector.client.hub import Answered, HubSession
 from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import CommandKind, CommandSide, TransactionType
+from mt5connector.wire.push_wire import (
+    BracketKind,
+    CommandKind,
+    CommandSide,
+    CommandSlot,
+    TransactionType,
+)
+
+# The execution EA keeps nothing of a bracket request longer than this.
+BRACKET_KEEP_MS = 5000
+# Half a point of the five-digit pairs the doubles quote.
+_HALF_POINT = 0.000005
 
 
 class SessionDouble:
@@ -67,6 +78,26 @@ class ExecSession(SessionDouble):
         # identifier itself.
         self.tickets: dict[int, int] = {}
         self._next_request_id = 1
+        # The execution EA's tick clock, in milliseconds, which only a test moves.
+        self.now_ms = 0
+        # The EA's bracket requests whose effect the position does not show yet, in send order, and
+        # the record of each bracket request by request id until its verdict.
+        self.brackets: list[dict] = []
+        self.records: dict[int, dict] = {}
+        # The bracket intent the terminal is sending, whose verdict the EA records even before the
+        # send returns; and the request ids whose verdict the EA already published.
+        self._sending: dict | None = None
+        self._published: set[int] = set()
+        self._refused: set[int] = set()
+        # The levels the venue applied to each position, by identifier, from the bracket requests it
+        # completed, and the venue double's answer they were applied over: a test stating the
+        # position anew states its levels too.
+        self.applied: dict[int, tuple[float, float]] = {}
+        self._applied_over: tuple | None = None
+        # The order the EA sent each bracket request in, and the latest one applied per position:
+        # MT5 applies one terminal's requests for a position in the order they were sent.
+        self._sent_order: dict[int, int] = {}
+        self._applied_order: dict[int, int] = {}
 
     async def connect(self):
         if self.connected:
@@ -92,14 +123,206 @@ class ExecSession(SessionDouble):
         row = calls.CALLS[call]
         calls.encode_arguments(row, arguments)
         self.requests.append((call, arguments))
-        if row.wait is calls.Wait.COMMAND:
+        if call is calls.Call.BRACKET:
+            (request,) = ea_requests(call, arguments, self.tickets)
+            result = (self._bracket_row(request, arguments),)
+        elif row.wait is calls.Wait.COMMAND:
             result = tuple(
                 self._row(request) for request in ea_requests(call, arguments, self.tickets)
             )
+        elif call is calls.Call.BRACKETS:
+            result = self._brackets(arguments["symbol"])
+        elif call is calls.Call.POSITIONS_GET:
+            result = self._positions(**arguments)
         else:
             result = getattr(self.venue, call.name.lower())(**arguments)
         await asyncio.sleep(0)
         return Answered(result, 0)
+
+    def deliver(self, frame):
+        """Hands the frame over as the execution EA publishes it: a bracket's verdict with the EA's
+        record of its request, which leaves the EA with it, a refusal taking the request out of the
+        comparison too."""
+        if (
+            isinstance(frame, binary.TradeTransaction)
+            and frame.transaction["type"] == TransactionType.REQUEST
+            and frame.request["action"] == mirror.TRADE_ACTION_SLTP
+        ):
+            if frame.result["retcode"] in (
+                mirror.TRADE_RETCODE_DONE,
+                mirror.TRADE_RETCODE_NO_CHANGES,
+            ):
+                self._apply(frame.request, frame.result["request_id"])
+            if frame.record["position"] == 0:
+                frame = self._recorded(frame)
+        super().deliver(frame)
+
+    def _apply(self, request: dict, request_id: int) -> None:
+        """The venue completing a bracket request: its position holds both levels it set, unless a
+        request sent after it has been applied already."""
+        identifiers = {ticket: identifier for identifier, ticket in self.tickets.items()}
+        if self._applied_over != self._statement():
+            self.applied.clear()
+            self._applied_order.clear()
+            self._applied_over = self._statement()
+        identifier = identifiers.get(request["position"], request["position"])
+        sent = self._sent_order.get(request_id, len(self._sent_order) + 1)
+        if sent > self._applied_order.get(identifier, 0):
+            self._applied_order[identifier] = sent
+            self.applied[identifier] = (request["sl"], request["tp"])
+
+    def _statement(self) -> tuple:
+        return (
+            id(self.venue.positions_get.side_effect),
+            id(self.venue.positions_get.return_value),
+        )
+
+    def _positions(self, **arguments) -> tuple:
+        """The venue double's positions, each holding the levels the venue applied since the
+        double's answer was stated."""
+        positions = self.venue.positions_get(**arguments)
+        if self._applied_over != self._statement():
+            return tuple(positions)
+        held = []
+        for position in positions:
+            if position.identifier in self.applied:
+                sl, tp = self.applied[position.identifier]
+                held.append(position._replace(sl=sl, tp=tp))
+            else:
+                held.append(position)
+        return tuple(held)
+
+    def _recorded(self, frame: binary.TradeTransaction) -> binary.TradeTransaction:
+        request_id = frame.result["request_id"]
+        self._prune()
+        record = self.records.pop(request_id, None)
+        if record is None and self._sending is not None and request_id not in self._published:
+            record = _record(self._sending)
+        if record is not None:
+            self._published.add(request_id)
+            frame = binary.TradeTransaction(
+                frame.transaction, frame.request, frame.result, record["record"]
+            )
+        if frame.result["retcode"] not in (
+            mirror.TRADE_RETCODE_DONE,
+            mirror.TRADE_RETCODE_NO_CHANGES,
+        ):
+            self.brackets = [entry for entry in self.brackets if entry["request_id"] != request_id]
+            self._refused.add(request_id)
+        return frame
+
+    def ea_restart(self):
+        """The execution EA starting again: everything it kept of its bracket requests is gone."""
+        self.brackets.clear()
+        self.records.clear()
+
+    def _prune(self):
+        self.brackets = [
+            entry for entry in self.brackets if self.now_ms - entry["sent_at"] <= BRACKET_KEEP_MS
+        ]
+        self.records = {
+            request_id: record
+            for request_id, record in self.records.items()
+            if self.now_ms - record["sent_at"] <= BRACKET_KEEP_MS
+        }
+
+    def _position(self, symbol: str, identifier: int):
+        for position in self._positions(symbol=symbol):
+            if position.identifier == identifier:
+                return position
+        return None
+
+    def _read_back(self, position) -> None:
+        """Drops the position's newest request whose pair it holds, and every one of the position's
+        sent before it."""
+        newest = None
+        for index, entry in enumerate(self.brackets):
+            if entry["identifier"] == position.identifier and _same(
+                entry, position.sl, position.tp
+            ):
+                newest = index
+        if newest is not None:
+            self.brackets = [
+                entry
+                for index, entry in enumerate(self.brackets)
+                if index > newest or entry["identifier"] != position.identifier
+            ]
+
+    def _bracket_row(self, request: dict, arguments: dict) -> binary.CommandResult:
+        """The execution EA's row for a bracket intent: stated 10004 unsent when the pair it expects
+        is not the position's overlaid by the EA's requests it does not show yet, else the venue's
+        answer, a request sent kept in both of the EA's records."""
+        position = self._position(arguments["symbol"], arguments["position"])
+        sent_pair = None
+        if position is not None:
+            self._prune()
+            self._read_back(position)
+            sent_pair = (position.sl, position.tp)
+            for entry in self.brackets:
+                if entry["identifier"] == arguments["position"]:
+                    sent_pair = (entry["sl"], entry["tp"])
+        if sent_pair is not None and not _same(
+            {"sl": arguments["expected_sl"], "tp": arguments["expected_tp"]}, *sent_pair
+        ):
+            result = zeroed(binary.TRADE_RESULT) | {
+                "retcode": mirror.TRADE_RETCODE_REQUOTE,
+                "comment": "Requote",
+            }
+            return binary.CommandResult(request, result, 0)
+        self._sending = arguments
+        try:
+            answered = self._row(request)
+        finally:
+            self._sending = None
+        request_id = answered.result["request_id"]
+        if answered.result["retcode"] == mirror.TRADE_RETCODE_PLACED:
+            self._sent_order[request_id] = len(self._sent_order) + 1
+            if request_id not in self._refused:
+                self.brackets.append(
+                    {
+                        "identifier": arguments["position"],
+                        "request_id": request_id,
+                        "slot": int(arguments["slot"]),
+                        "generation": arguments["generation"],
+                        "kind": int(arguments["kind"]),
+                        "volume": arguments["volume"],
+                        "sl": arguments["sl"],
+                        "tp": arguments["tp"],
+                        "sent_at": self.now_ms,
+                    }
+                )
+            if request_id not in self._published:
+                self.records[request_id] = _record(arguments) | {"sent_at": self.now_ms}
+        return answered
+
+    def _brackets(self, symbol: str) -> tuple:
+        """The brackets read: every open position of the symbol with the EA's requests for it the
+        position does not show yet."""
+        self._prune()
+        holdings = []
+        for position in self._positions(symbol=symbol):
+            self._read_back(position)
+            entries = tuple(
+                calls.BracketEntry(
+                    request_id=entry["request_id"],
+                    slot=CommandSlot(entry["slot"]),
+                    generation=entry["generation"],
+                    kind=BracketKind(entry["kind"]),
+                    volume=entry["volume"],
+                    sl=entry["sl"],
+                    tp=entry["tp"],
+                    age_ms=self.now_ms - entry["sent_at"],
+                )
+                for entry in self.brackets
+                if entry["identifier"] == position.identifier
+            )
+            holdings.append(
+                calls.BracketPosition(
+                    **{name: getattr(position, name) for name in binary.BRACKET_POSITION.fields},
+                    entries=entries,
+                )
+            )
+        return tuple(holdings)
 
     def _row(self, request: dict) -> binary.CommandResult:
         answered = self.venue.order_send(request)
@@ -112,6 +335,23 @@ class ExecSession(SessionDouble):
                     self._next_request_id += 1
                 self.sent[answered.request_id] = request
             return binary.CommandResult(request, answered._asdict(), 0)
+
+
+def _same(entry: dict, sl: float, tp: float) -> bool:
+    return abs(entry["sl"] - sl) < _HALF_POINT and abs(entry["tp"] - tp) < _HALF_POINT
+
+
+def _record(arguments: dict) -> dict:
+    """The record the execution EA keeps of a bracket intent it sent, as its verdict carries it."""
+    return {
+        "record": {
+            "position": arguments["position"],
+            "slot": int(arguments["slot"]),
+            "generation": arguments["generation"],
+            "kind": int(arguments["kind"]),
+            "volume": arguments["volume"],
+        }
+    }
 
 
 @dataclass(frozen=True)

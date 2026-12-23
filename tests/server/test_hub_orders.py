@@ -268,6 +268,10 @@ async def test_an_order_to_the_execution_ea_under_an_ea_wide_hold_is_refused_and
                 "generation": 2,
                 "sl": 1.08,
                 "tp": 0.0,
+                "expected_sl": 1.07,
+                "expected_tp": 0.0,
+                "kind": 1,
+                "volume": 0.0,
             },
         ),
         (

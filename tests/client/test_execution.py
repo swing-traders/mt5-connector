@@ -521,6 +521,7 @@ async def test_an_entry_whose_answer_was_lost_is_accepted_by_its_requests_commen
     h.venue.orders_get.side_effect = resting(
         ours_order(ticket=5004, time_setup_msc=1_760_000_002_000)
     )
+    before = h.clock.timestamp_ns()
     await h.delivered(
         request_done(
             5004,
@@ -531,11 +532,10 @@ async def test_an_entry_whose_answer_was_lost_is_accepted_by_its_requests_commen
             request_id=41,
         )
     )
-    assert h.names() == ["OrderSubmitted", "OrderAccepted"]
-    assert (h.events[1].venue_order_id, h.events[1].ts_event) == (
-        VenueOrderId("5004"),
-        1_760_000_002_000_000_000,
-    )
+    after = h.clock.timestamp_ns()
+    assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
+    assert h.events[1].venue_order_id == VenueOrderId("5004")
+    assert before <= h.events[1].ts_event <= after
 
 
 async def test_a_no_connection_verdict_emits_nothing_but_one_warning(h):
@@ -574,7 +574,7 @@ async def test_a_verdict_held_for_a_command_whose_answer_was_lost_goes_to_the_co
     h.venue.orders_get.side_effect = resting(ours_order(ticket=5004, comment=comment))
     await submitted(h, order)
     await h.drained()
-    assert h.names() == ["OrderSubmitted", "OrderAccepted"]
+    assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
     assert h.events[1].venue_order_id == VenueOrderId("5004")
     assert len(h.logged(LogLevel.WARNING)) == 1
 
@@ -603,7 +603,7 @@ async def test_a_verdict_no_unanswered_command_claims_is_linked_at_once(h, monke
         await h.delivered(
             request_done(5004, execution.order_comment(lost.client_order_id), MAGIC, request_id=77)
         )
-        assert h.names() == ["OrderSubmitted", "OrderAccepted"]
+        assert h.names() == ["OrderSubmitted", "OrderAccepted", "AccountState"]
         linked = [event for event in h.events if event.client_order_id == lost.client_order_id]
         assert [type(event).__name__ for event in linked] == ["OrderAccepted"]
         assert not command.done()

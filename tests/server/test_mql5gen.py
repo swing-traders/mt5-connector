@@ -46,6 +46,9 @@ WRITERS = {
     "WriteTradeRequest": ("MqlTradeRequest", "request", None, None),
     "WriteTradeResult": ("MqlTradeResult", "result", None, None),
     "WriteTradeTransaction": ("MqlTradeTransaction", "trans", None, None),
+    "WriteBracketRecord": ("BracketRecord", "record", None, None),
+    "WriteBracketPosition": ("BracketPosition", "PositionGet", "", Failure.ANSWERED),
+    "WriteBracketEntry": ("BracketEntry", "entry", None, None),
 }
 _LAYOUTS = {
     layout.name: layout
@@ -54,6 +57,9 @@ _LAYOUTS = {
         binary.TRADE_REQUEST,
         binary.TRADE_RESULT,
         binary.TRADE_TRANSACTION,
+        binary.BRACKET_RECORD,
+        binary.BRACKET_POSITION,
+        binary.BRACKET_ENTRY,
     )
 }
 _FAMILY = {
@@ -307,7 +313,7 @@ def test_the_protocols_codes_are_the_wire_packages(text):
         f"HUB_ERROR_{kind.name}": kind.value for kind in binary.EA_ERRORS
     }
     assert enum(text, "ENUM_HUB_CALL") == {f"HUB_CALL_{call.name}": call.value for call in Call}
-    assert (values["HUB_VERSION"], values["HUB_HEADER_SIZE"]) == ("4", "20")
+    assert (values["HUB_VERSION"], values["HUB_HEADER_SIZE"]) == ("5", "20")
     assert (values["HUB_FLAG_OK"], values["HUB_FLAG_LAST"]) == ("1", "2")
     assert (values["HUB_TICK_SIZE"], values["HUB_RATES_SIZE"]) == ("60", "60")
     assert values["HUB_PART_BYTES"] == "1000000"
@@ -447,6 +453,7 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
         "MODIFY",
         "CANCEL",
         "OUTCOMES",
+        "BRACKETS",
     }
     assert serves["ROLE_PUBLISHER"] == {
         "SYMBOL_INFO",
@@ -455,6 +462,28 @@ def test_each_role_serves_the_calls_the_registry_gives_it(text):
         "ORDERS_GET",
         "SYMBOL_MARGIN_RATE",
     }
+
+
+def test_the_bracket_records_an_ea_keeps_are_declared_with_their_members_mql5_types(text):
+    for layout in (binary.BRACKET_RECORD, binary.BRACKET_ENTRY):
+        body = re.search(
+            rf"^struct {layout.name}\n\{{\n(.*?)\n\}};", text, re.MULTILINE | re.DOTALL
+        ).group(1)
+
+        assert re.findall(r"^    (\w+) (\w+);$", body, re.MULTILINE) == [
+            (member.declared.value, member.property) for member in layout.members
+        ]
+
+
+def test_a_bracket_states_its_expectation_kind_and_volume_after_its_levels(text):
+    values = defines(text)
+
+    assert [
+        values[f"HUB_ARG_BRACKET_{name}"]
+        for name in ("SL", "TP", "EXPECTED_SL", "EXPECTED_TP", "KIND", "VOLUME")
+    ] == ["5", "6", "7", "8", "9", "10"]
+    assert values["HUB_ARG_BRACKETS_SYMBOL"] == "0"
+    assert enum(text, "ENUM_HUB_CALL")["HUB_CALL_BRACKETS"] == 28
 
 
 def test_each_served_calls_arguments_are_read_by_their_registry_index_and_type(text):

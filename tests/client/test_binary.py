@@ -169,7 +169,9 @@ def zeroed(layout: binary.Layout, **values) -> dict:
     return record | values
 
 
-def header(kind, payload=b"", *, version=4, flags=0, correlation=0, count=0, length=None):
+def header(
+    kind, payload=b"", *, version=binary.VERSION, flags=0, correlation=0, count=0, length=None
+):
     if length is None:
         length = len(payload)
     return binary.HEADER.pack(version, kind, flags, correlation, count, length) + payload
@@ -182,7 +184,7 @@ def test_the_header_is_twenty_bytes_and_no_frame_opens_as_json():
     raw = binary.encode(binary.Ack(7))
 
     assert binary.HEADER.size == 20
-    assert raw[0] == binary.VERSION == 4
+    assert raw[0] == binary.VERSION == 5
     assert chr(raw[0]) not in ' \t\r\n{["-0123456789tfn'
     with pytest.raises(ValueError):
         json.loads(raw)
@@ -353,6 +355,13 @@ TRANSACTION = binary.TradeTransaction(
     zeroed(binary.TRADE_REQUEST, symbol="EURUSD", comment="nt-ünï €", magic=2**62),
     zeroed(binary.TRADE_RESULT, retcode=10009, request_id=4_000_000_000),
 )
+# A bracket's verdict with the execution EA's record of its request: the exit's id, kind, volume.
+RECORDED_TRANSACTION = binary.TradeTransaction(
+    TRANSACTION.transaction,
+    TRANSACTION.request | {"action": 6},
+    TRANSACTION.result,
+    {"position": 2**62 + 5, "slot": 1, "generation": 4_000_000_000, "kind": 2, "volume": 0.07},
+)
 
 
 @pytest.mark.parametrize(
@@ -365,6 +374,7 @@ TRANSACTION = binary.TradeTransaction(
         binary.Ticks("EURUSD.a", tick_rows(tick(1), tick(2))),
         binary.Bar("EURUSD", Series.M5, bar()),
         TRANSACTION,
+        RECORDED_TRANSACTION,
         binary.Answer(2**63, 0, True, 0, 1, b"\x01" + b"\x00" * 7),
         binary.Answer(3, 4, False, 4301, 2, b"rows"),
         binary.Answer(3, 0, True, 0, error=binary.AnswerError(ErrorKind.SYNCING, "s", 5_000)),
@@ -379,6 +389,7 @@ TRANSACTION = binary.TradeTransaction(
         "ticks",
         "bar",
         "transaction",
+        "transaction-with-its-record",
         "answer-ok",
         "answer-part",
         "answer-deferring",
@@ -458,7 +469,8 @@ def test_a_string_past_its_length_prefix_is_refused():
     ("raw", "sender", "message"),
     [
         (b"\x02\x04\x00", Sender.HUB, "offset 0: 3 bytes hold no header"),
-        (header(FrameKind.ACK, version=1), Sender.HUB, "offset 0: version 1 is not 4"),
+        (header(FrameKind.ACK, version=1), Sender.HUB, "offset 0: version 1 is not 5"),
+        (header(FrameKind.ACK, version=4), Sender.HUB, "offset 0: version 4 is not 5"),
         (header(FrameKind.ACK, length=4), Sender.HUB, "offset 16: a payload of 4 bytes"),
         (header(FrameKind.HELLO), Sender.HUB, "offset 1: a hello frame from the hub"),
         (header(FrameKind.ACK, flags=1), Sender.HUB, "offset 2: flags 0x1 on a ack frame"),
@@ -499,6 +511,7 @@ def test_a_string_past_its_length_prefix_is_refused():
     ids=[
         "short",
         "version-1",
+        "version-4",
         "length",
         "hello-from-hub",
         "flags",

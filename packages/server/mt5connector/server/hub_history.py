@@ -67,6 +67,16 @@ class Results:
                 )
                 for row in value
             ]
+        elif self._row.shape is calls.Shape.BRACKETS:
+            converted = [
+                holding
+                | {
+                    "position": conversion.record(
+                        binary.BRACKET_POSITION.epochs, holding["position"], where
+                    )
+                }
+                for holding in value
+            ]
         else:
             converted = [_transaction(conversion, transaction, where) for transaction in value]
         return converted

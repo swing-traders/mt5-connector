@@ -389,9 +389,10 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 
 ## Releases
 
-### 0.30.1+st
+### 0.31.0+st
 
 - Bracket exits use their persisted position links after restart, preserving cancellation, sibling levels and generations.
+- Each bracket request states the stop and target the position is expected to hold, read from NautilusTrader's cache; the execution EA sends it only while the position, overlaid by its own requests not yet shown, holds that pair, answers any other with the venue's requote unsent, and returns its record of the request with the verdict, so the client keeps no order state and reports every exit, pending or settled, from the EA's snapshot of the position. The hub protocol is wire version 5.
 
 ### 0.30.0+st
 

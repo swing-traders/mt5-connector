@@ -185,14 +185,6 @@ async def test_fills_book_through_the_index_rebuilt_from_nts_orders(exec_venue):
     h.venue.history_orders_get.assert_not_called()
 
 
-async def test_a_venue_order_id_that_is_not_a_ticket_is_left_out_of_the_index(exec_venue):
-    h = build(exec_venue)
-    h.place(h.limit(), ticket="9001-SL-1")
-    await h.connect()
-    debug = h.logged(LogLevel.DEBUG)
-    assert len([line for line in debug if "9001-SL-1" in line]) == 1
-
-
 # ── Pushed deals ─────────────────────────────────────────────────────────────
 
 
@@ -417,14 +409,11 @@ async def test_a_submit_whose_fill_nt_booked_before_its_verdict_is_not_accepted_
         ),
     )
     await h.deals_added(ours_deal(ticket=7501, order=9500, volume=volume))
-    (fill,) = fills(h)
-    order.apply(fill)
-    h.cache.update_order(order)
     assert order.status == status
 
     await h.verdict(order=9500, deal=7501)
 
-    assert h.names() == ["OrderSubmitted", "OrderFilled", "AccountState"]
+    assert h.names() == ["OrderSubmitted", "OrderFilled"]
 
 
 @pytest.mark.parametrize(
@@ -456,15 +445,11 @@ async def test_an_entry_the_history_ends_before_its_verdict_is_not_accepted_by_t
     h.venue.history_orders_get.return_value = (ended,)
     await h.delivered(order_left(TransactionType.HISTORY_ADD, ended))
     assert h.names()[-1] == end
-    # As the engine applies the end the client emitted.
-    for event in h.events[1:]:
-        order.apply(event)
-    h.cache.update_order(order)
     h.ledger.clear()
 
     await h.verdict(order=9600)
 
-    assert h.names() == ["AccountState"]
+    assert h.names() == []
     assert [line for line in h.logged(LogLevel.DEBUG) if repr(order.client_order_id) in line]
 
 
@@ -582,7 +567,7 @@ async def test_a_deal_of_an_unknown_ticket_books_to_its_order_once_the_request_l
     (report,) = await fill_reports(h)
 
     assert unlinked == []
-    assert h.names() == []
+    assert h.names() == ["OrderAccepted", "AccountState"]
     assert len([line for line in h.logged(LogLevel.INFO) if "9100" in line]) == 1
     assert (report.client_order_id, report.venue_order_id, report.venue_position_id) == (
         order.client_order_id,
@@ -603,16 +588,10 @@ async def test_a_deal_before_the_accept_fills_and_the_request_then_accepts(exec_
     await h.deals_added(ours_deal(ticket=7501, order=9500, volume=0.005))
     await h.delivered(request_done(9500, comment, MAGIC, action=mirror.TRADE_ACTION_PENDING))
 
-    assert h.names() == ["OrderFilled", "OrderAccepted"]
-    accepted = h.events[1]
-    assert (accepted.client_order_id, accepted.venue_order_id, accepted.ts_event) == (
-        order.client_order_id,
-        VenueOrderId("9500"),
-        1_760_000_002_000_000_000,
-    )
+    assert h.names() == ["OrderFilled"]
 
 
-async def test_an_order_filled_while_its_requests_link_reads_the_venue_is_not_accepted(
+async def test_a_requests_verdict_accepts_its_submitted_order_without_reading_the_venue(
     exec_venue,
 ):
     h = build(exec_venue)
@@ -637,8 +616,8 @@ async def test_an_order_filled_while_its_requests_link_reads_the_venue_is_not_ac
     h.venue.orders_get.side_effect = filled_during_the_read
     await h.delivered(request_done(9500, comment, MAGIC, action=mirror.TRADE_ACTION_PENDING))
 
-    assert order.status == OrderStatus.FILLED
-    assert h.names() == []
+    assert order.status == OrderStatus.ACCEPTED
+    assert h.names() == ["OrderAccepted", "AccountState"]
 
 
 async def test_a_verdict_the_terminal_repeats_accepts_its_placed_order_once(exec_venue):
@@ -649,12 +628,12 @@ async def test_a_verdict_the_terminal_repeats_accepts_its_placed_order_once(exec
     h.venue.orders_get.side_effect = resting_by_ticket(ours_order(ticket=9500, comment=comment))
     verdict = request_done(9500, comment, MAGIC, action=mirror.TRADE_ACTION_PENDING)
 
-    # The terminal hands one verdict over again before the first one's accept has read the venue.
+    # The terminal hands one verdict over twice.
     h.push.deliver(verdict)
     h.push.deliver(verdict)
     await h.drained()
 
-    assert h.names() == ["OrderAccepted"]
+    assert h.names() == ["OrderAccepted", "AccountState"]
     assert h.events[0].venue_order_id == VenueOrderId("9500")
 
 
@@ -670,11 +649,16 @@ async def test_a_request_of_an_order_nt_holds_accepted_emits_nothing(exec_venue)
 
 
 @pytest.mark.parametrize(
-    ("magic", "retcode"),
-    [(MAGIC + 1, mirror.TRADE_RETCODE_DONE), (MAGIC, mirror.TRADE_RETCODE_REJECT)],
+    ("magic", "retcode", "emitted"),
+    [
+        (MAGIC + 1, mirror.TRADE_RETCODE_DONE, []),
+        (MAGIC, mirror.TRADE_RETCODE_REJECT, ["OrderRejected", "AccountState"]),
+    ],
     ids=["another-trader", "refused"],
 )
-async def test_another_traders_or_a_refused_request_links_nothing(exec_venue, magic, retcode):
+async def test_another_traders_request_links_nothing_and_a_refused_one_rejects_its_order(
+    exec_venue, magic, retcode, emitted
+):
     h = build(exec_venue)
     order = h.place(h.market(), status=OrderStatus.SUBMITTED)
     await h.connect()
@@ -684,7 +668,7 @@ async def test_another_traders_or_a_refused_request_links_nothing(exec_venue, ma
     h.venue.history_deals_get.return_value = (ours_deal(ticket=7101, order=9100),)
     (report,) = await fill_reports(h)
 
-    assert h.names() == []
+    assert h.names() == emitted
     assert report.client_order_id is None
 
 
@@ -842,13 +826,6 @@ async def test_a_pending_order_placed_after_connect_is_ended_by_its_transactions
         )
     )
     await h.verdict(mirror.TRADE_RETCODE_PLACED, order=9401)
-    # As the engine applies the acceptance the client emitted.
-    order.apply(
-        TestEventStubs.order_accepted(
-            order, account_id=ACCOUNT_ID, venue_order_id=VenueOrderId("9401")
-        )
-    )
-    h.cache.update_order(order)
     h.ledger.clear()
     ended = ours_order(ticket=9401, state=mirror.ORDER_STATE_CANCELED)
     h.venue.history_orders_get.return_value = (ended,)
@@ -880,7 +857,7 @@ async def test_an_order_whose_end_the_history_reports_before_its_removals_verdic
     await h.delivered(order_left(TransactionType.ORDER_DELETE, ended))
     await h.verdict(order=9400)
 
-    assert h.names() == ["OrderCanceled", "AccountState"]
+    assert h.names() == ["OrderCanceled"]
 
 
 async def test_an_order_this_client_cancelled_is_not_cancelled_again_by_its_transactions(

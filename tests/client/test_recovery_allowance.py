@@ -9,15 +9,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from exec_harness import build, ours_deal
+from exec_harness import MAGIC, build, ours_deal
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import SubmitOrder
 from nautilus_trader.model.enums import OrderStatus
-from session_double import deal_added
+from nautilus_trader.model.identifiers import VenueOrderId
+from session_double import deal_added, request_done
+from venue_doubles import account_info
 
 from mt5connector.client.events import DealsRecovery, deals_topic, recovery_topic
+from mt5connector.client.execution import order_comment
 from mt5connector.client.hub import SESSION_MARGIN_S, HubSession
-from mt5connector.wire import calls
+from mt5connector.wire import calls, mirror
 
 # The hub's own doubles live beside its tests.
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
@@ -139,7 +142,23 @@ async def test_two_held_recoveries_and_a_burst_leave_an_order_and_a_fills_deal_r
         await asyncio.wait_for(asyncio.gather(*h.client._handlers - h.client._recovering), 5)
 
         assert "OrderRejected" not in h.names()
-        assert 41 in h.client._pending
+        # MT5's verdict on the order sent under request 41, which placed it as ticket 9002.
+        h.conn._on_frame(
+            request_done(
+                9002,
+                order_comment(order.client_order_id),
+                MAGIC,
+                action=mirror.TRADE_ACTION_PENDING,
+                request_id=41,
+            )
+        )
+        reported = await next_request(account, Call.ACCOUNT_INFO)
+        await account.send(answer(reported.request_id, Call.ACCOUNT_INFO, account_info()._asdict()))
+        await asyncio.wait_for(asyncio.gather(*h.client._handlers - h.client._recovering), 5)
+        assert (order.status, order.venue_order_id) == (OrderStatus.ACCEPTED, VenueOrderId("9002"))
+        assert [
+            event.client_order_id for event in h.events if type(event).__name__ == "OrderAccepted"
+        ] == [order.client_order_id]
         assert [
             event.client_order_id for event in h.events if type(event).__name__ == "OrderFilled"
         ] == [resting.client_order_id]

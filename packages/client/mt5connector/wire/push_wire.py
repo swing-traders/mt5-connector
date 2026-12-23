@@ -105,6 +105,14 @@ class CommandSlot(IntEnum):
     TP = 1
 
 
+class BracketKind(IntEnum):
+    """What a bracket intent does to its exit: places it, amends it, or clears its slot."""
+
+    SET = 1
+    AMEND = 2
+    CLEAR = 3
+
+
 class CommissionMode(StrEnum):
     """How a commission tier states its value: ENUM_SYMBOL_COMMISSION_MODE."""
 

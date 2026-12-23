@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import pytest
 from certification import SAFETY_TIMEOUT_S, ProbeCommand, health, until, with_chart_service
 from test_hub_certification import symbols_for
-from test_hub_live import refused_order
+from test_hub_live import MAGIC, refused_order, verdict_of
 from test_spawner_live import never_charted
 from test_spawner_live import scenario as scenario
 
@@ -23,9 +23,16 @@ from functional.settings import Redactor, load
 from mt5connector.client.config import MT5Config
 from mt5connector.client.connection import MT5Connection
 from mt5connector.client.errors import EaError, NoPublisher, NotReady, NotServed
-from mt5connector.wire import binary, calls
+from mt5connector.wire import binary, calls, mirror
 from mt5connector.wire.history_wire import Series
-from mt5connector.wire.push_wire import CommandKind, Stream, Subscription
+from mt5connector.wire.push_wire import (
+    BracketKind,
+    CommandKind,
+    CommandSide,
+    CommandSlot,
+    Stream,
+    Subscription,
+)
 
 
 def burst_for(control, url, *, nodes, symbols, rounds):
@@ -285,3 +292,225 @@ async def test_waits_client_connects_as_a_fresh_hub_starts(tmp_path):
             finally:
                 save_logs(runtime, name, tmp_path)
                 runtime.cleanup()
+
+
+# A second trader's magic, whose levels no exit of the first trader's explains.
+OTHER_MAGIC = MAGIC + 1
+
+
+async def _opened(session, owner, info):
+    """A minimum-volume market buy of the symbol opened under MAGIC, as the venue holds it."""
+    sent = await session.submit(
+        symbol=info.name,
+        magic=MAGIC,
+        comment="bracket-entry",
+        side=CommandSide.BUY,
+        kind=CommandKind.MARKET,
+        volume=info.volume_min,
+        price=0.0,
+        trigger=0.0,
+        expiry=0,
+        deviation=50,
+    )
+    (row,) = sent.result
+    filled = await owner.first(verdict_of(row.result["request_id"]), SAFETY_TIMEOUT_S)
+    (deal,) = (
+        await session.deferring(calls.Call.HISTORY_DEALS_GET, ticket=filled.result["deal"])
+    ).result
+
+    async def held():
+        return await _holding(session, info.name, deal.position_id)
+
+    return await until(held, lambda holding: holding is not None, SAFETY_TIMEOUT_S, "the entry")
+
+
+async def _holding(session, symbol, identifier):
+    for holding in (await session.deferring(calls.Call.BRACKETS, symbol=symbol)).result:
+        if holding.identifier == identifier:
+            return holding
+    return None
+
+
+def _bracket(info, position, **fields):
+    """A bracket intent for the position: a placement of the stop's first generation unless
+    `fields` say otherwise."""
+    return {
+        "symbol": info.name,
+        "magic": MAGIC,
+        "position": position.identifier,
+        "slot": CommandSlot.SL,
+        "generation": 1,
+        "sl": 0.0,
+        "tp": 0.0,
+        "expected_sl": 0.0,
+        "expected_tp": 0.0,
+        "kind": BracketKind.SET,
+        "volume": 0.0,
+    } | fields
+
+
+def _levels(info, position):
+    """A stop and a target 200 points from the position's open price."""
+    distance = 200 * info.point
+    return (
+        round(position.price_open - distance, info.digits),
+        round(position.price_open + distance, info.digits),
+    )
+
+
+async def _flatten(session, owner, info):
+    for position in (await session.deferring(calls.Call.POSITIONS_GET, symbol=info.name)).result:
+        if position.magic == MAGIC:
+            (row,) = (
+                await session.close(
+                    symbol=info.name,
+                    magic=MAGIC,
+                    comment="bracket-flat",
+                    position=position.identifier,
+                    side=CommandSide.SELL,
+                    volume=position.volume,
+                    deviation=50,
+                )
+            ).result
+            await owner.first(verdict_of(row.result["request_id"]), SAFETY_TIMEOUT_S)
+
+
+async def _scenario_symbol(session, control):
+    symbol = (await symbols_for(session, 1, control))[0]
+    await session.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
+    return next(
+        row
+        for row in (await session.deferring(calls.Call.SYMBOLS_GET)).result
+        if row.name == symbol
+    )
+
+
+async def _position(session, info, identifier):
+    for position in (await session.deferring(calls.Call.POSITIONS_GET, symbol=info.name)).result:
+        if position.identifier == identifier:
+            return position
+    return None
+
+
+@pytest.mark.category(Category.EXECUTION)
+async def test_execution_an_entrys_stop_and_target_sent_back_to_back_are_both_applied(scenario):
+    session, owner, control, _ = scenario
+    info = await _scenario_symbol(session, control)
+    try:
+        holding = await _opened(session, owner, info)
+        position = await _position(session, info, holding.identifier)
+        sl, tp = _levels(info, position)
+
+        stop_sent, target_sent = await asyncio.gather(
+            session.bracket(**_bracket(info, position, sl=sl)),
+            session.bracket(
+                **_bracket(info, position, slot=CommandSlot.TP, sl=sl, tp=tp, expected_sl=sl)
+            ),
+        )
+        verdicts = [
+            await owner.first(verdict_of(sent.result[0].result["request_id"]), SAFETY_TIMEOUT_S)
+            for sent in (stop_sent, target_sent)
+        ]
+        again = await session.bracket(
+            **_bracket(
+                info,
+                position,
+                slot=CommandSlot.TP,
+                sl=sl,
+                tp=tp,
+                expected_sl=sl,
+                expected_tp=tp,
+                generation=2,
+            )
+        )
+        if again.result[0].result["retcode"] == mirror.TRADE_RETCODE_PLACED:
+            await owner.first(verdict_of(again.result[0].result["request_id"]), SAFETY_TIMEOUT_S)
+        settled = await _holding(session, info.name, position.identifier)
+
+        assert [sent.result[0].result["retcode"] for sent in (stop_sent, target_sent)] == [
+            mirror.TRADE_RETCODE_PLACED
+        ] * 2
+        assert [
+            (verdict.record["position"], verdict.record["slot"], verdict.record["generation"])
+            for verdict in verdicts
+        ] == [(position.identifier, CommandSlot.SL, 1), (position.identifier, CommandSlot.TP, 1)]
+        assert [verdict.result["retcode"] for verdict in verdicts] == [
+            mirror.TRADE_RETCODE_DONE
+        ] * 2
+        assert settled.entries == ()
+        assert (settled.sl, settled.tp) == (sl, tp)
+    finally:
+        await _flatten(session, owner, info)
+        await session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
+
+
+@pytest.mark.category(Category.EXECUTION)
+async def test_execution_a_bracket_expecting_levels_the_position_does_not_hold_is_not_sent(
+    scenario,
+):
+    session, owner, control, _ = scenario
+    info = await _scenario_symbol(session, control)
+    try:
+        holding = await _opened(session, owner, info)
+        position = await _position(session, info, holding.identifier)
+        sl, tp = _levels(info, position)
+        (placed,) = (await session.bracket(**_bracket(info, position, sl=sl))).result
+        await owner.first(verdict_of(placed.result["request_id"]), SAFETY_TIMEOUT_S)
+
+        (stale,) = (
+            await session.bracket(
+                **_bracket(info, position, slot=CommandSlot.TP, sl=0.0, tp=tp, generation=1)
+            )
+        ).result
+        unchanged = await _position(session, info, position.identifier)
+        (current,) = (
+            await session.bracket(
+                **_bracket(info, position, slot=CommandSlot.TP, sl=sl, tp=tp, expected_sl=sl)
+            )
+        ).result
+
+        assert (stale.result["retcode"], stale.error) == (mirror.TRADE_RETCODE_REQUOTE, 0)
+        assert (unchanged.sl, unchanged.tp) == (sl, 0.0)
+        assert current.result["retcode"] == mirror.TRADE_RETCODE_PLACED
+    finally:
+        await _flatten(session, owner, info)
+        await session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
+
+
+@pytest.mark.category(Category.EXECUTION)
+async def test_execution_a_level_another_magic_set_is_read_and_cleared_by_its_slot(scenario):
+    session, owner, control, _ = scenario
+    info = await _scenario_symbol(session, control)
+    try:
+        holding = await _opened(session, owner, info)
+        position = await _position(session, info, holding.identifier)
+        _, tp = _levels(info, position)
+        (theirs,) = (
+            await session.bracket(
+                **_bracket(info, position, magic=OTHER_MAGIC, slot=CommandSlot.TP, tp=tp)
+            )
+        ).result
+        await owner.first(verdict_of(theirs.result["request_id"]), SAFETY_TIMEOUT_S)
+        read = await _holding(session, info.name, position.identifier)
+
+        (cleared,) = (
+            await session.bracket(
+                **_bracket(
+                    info,
+                    position,
+                    slot=CommandSlot.TP,
+                    generation=0,
+                    expected_tp=tp,
+                    kind=BracketKind.CLEAR,
+                )
+            )
+        ).result
+        verdict = await owner.first(verdict_of(cleared.result["request_id"]), SAFETY_TIMEOUT_S)
+        after = await _position(session, info, position.identifier)
+
+        assert (read.tp, read.entries) == (tp, ())
+        assert verdict.record["generation"] == 0 and verdict.record["kind"] == BracketKind.CLEAR
+        assert after.tp == 0.0
+    finally:
+        await _flatten(session, owner, info)
+        await session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))

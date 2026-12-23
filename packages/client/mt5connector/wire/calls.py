@@ -20,7 +20,7 @@ from .history_result import (
     write_history,
 )
 from .history_wire import BARS, TICK_TIMEFRAME, Series, bar_series
-from .push_wire import ChartRole, CommandKind, CommandSide, CommandSlot
+from .push_wire import BracketKind, ChartRole, CommandKind, CommandSide, CommandSlot
 
 # The deadlines a request waits under, which bind the hub and the session alike: a read's answer, a
 # command's answer that it was sent, and the margin past a busy's bound.
@@ -72,6 +72,7 @@ class Call(IntEnum):
     BRACKET = 25
     MODIFY = 26
     CANCEL = 27
+    BRACKETS = 28
 
 
 class ArgType(StrEnum):
@@ -111,11 +112,20 @@ class Shape(StrEnum):
     TRANSACTIONS = "transactions"
     # An order intent's CommandResult per venue action.
     COMMAND_RESULTS = "command_results"
+    # A position per record, its levels then the bracket requests not yet shown by it.
+    BRACKETS = "brackets"
 
 
 # The shapes of a result of rows, which alone travels in parts.
 _ROWS = frozenset(
-    {Shape.STRUCTS, Shape.TICKS, Shape.RATES, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS}
+    {
+        Shape.STRUCTS,
+        Shape.TICKS,
+        Shape.RATES,
+        Shape.TRANSACTIONS,
+        Shape.COMMAND_RESULTS,
+        Shape.BRACKETS,
+    }
 )
 
 
@@ -347,7 +357,8 @@ CALLS: dict[Call, Row] = {
             Wait.COMMAND,
         ),
         # An exit's id is its position, slot and generation; sl and tp are both levels the position
-        # is set to, 0 clearing one.
+        # is set to, and expected_sl and expected_tp those it is expected to hold, 0 none. The kind
+        # and an amend's volume complete the EA's record of the request.
         Row(
             Call.BRACKET,
             (
@@ -358,6 +369,10 @@ CALLS: dict[Call, Row] = {
                 Argument("generation", ArgType.INTEGER, required=True),
                 Argument("sl", ArgType.DOUBLE, required=True),
                 Argument("tp", ArgType.DOUBLE, required=True),
+                Argument("expected_sl", ArgType.DOUBLE, required=True),
+                Argument("expected_tp", ArgType.DOUBLE, required=True),
+                Argument("kind", ArgType.INTEGER, required=True, enum=BracketKind),
+                Argument("volume", ArgType.DOUBLE, required=True),
             ),
             Shape.COMMAND_RESULTS,
             ChartRole.EXECUTION,
@@ -385,6 +400,10 @@ CALLS: dict[Call, Row] = {
             ChartRole.EXECUTION,
             Wait.COMMAND,
         ),
+        # The execution EA answers every open position of the symbol, whatever its magic, with the
+        # levels it holds and the EA's bracket requests for it the position does not show yet, in
+        # one snapshot.
+        Row(Call.BRACKETS, (_SYMBOL,), Shape.BRACKETS, ChartRole.EXECUTION, Wait.READ),
     )
 }
 
@@ -395,6 +414,8 @@ STRUCT_TYPES: dict[str, type] = {
     if row.layout is not None
 }
 Tick = namedtuple("Tick", mirror.TICKS.names)
+BracketEntry = namedtuple("BracketEntry", binary.BRACKET_ENTRY.fields)
+BracketPosition = namedtuple("BracketPosition", (*binary.BRACKET_POSITION.fields, "entries"))
 SymbolMarginRate = STRUCT_TYPES[mirror.StructName.SYMBOL_MARGIN_RATE]
 
 
@@ -585,6 +606,10 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
         count = len(value)
         for command_result in value:
             binary.write_command_result(writer, command_result)
+    elif row.shape is Shape.BRACKETS:
+        count = len(value)
+        for holding in value:
+            binary.write_holding(writer, holding)
     else:
         count = 1
         binary.write_sessions(writer, value)
@@ -594,7 +619,7 @@ def write_result(row: Row, value: object) -> tuple[int, bytes]:
 def joined(row: Row, parts: list[object]) -> object:
     """A result from the values of its answer's parts, in order: the rows of every part, or the one
     part of a single-record shape."""
-    if row.shape in (Shape.STRUCTS, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS):
+    if row.shape in (Shape.STRUCTS, Shape.TRANSACTIONS, Shape.COMMAND_RESULTS, Shape.BRACKETS):
         return tuple(record for part in parts for record in part)
     elif row.shape is Shape.TICKS or row.shape is Shape.RATES:
         return join_history(parts)
@@ -615,8 +640,27 @@ def typed(row: Row, value: object) -> object:
         return tuple(STRUCT_TYPES[row.layout.name](**record) for record in value)
     elif row.shape is Shape.TICK:
         return Tick(**value)
+    elif row.shape is Shape.BRACKETS:
+        return tuple(
+            BracketPosition(
+                **holding["position"],
+                entries=tuple(_bracket_entry(entry) for entry in holding["entries"]),
+            )
+            for holding in value
+        )
     else:
         return value
+
+
+def _bracket_entry(entry: dict[str, object]) -> BracketEntry:
+    """An entry with its slot and kind as their members; raises CodecError for a value neither
+    names."""
+    try:
+        return BracketEntry(
+            **(entry | {"slot": CommandSlot(entry["slot"]), "kind": BracketKind(entry["kind"])})
+        )
+    except ValueError as unknown:
+        raise CodecError(f"bracket entry {entry['request_id']}: {unknown}") from None
 
 
 def _read_value(row: Row, reader: Reader, count: int, sender: binary.Sender) -> object:
@@ -653,6 +697,8 @@ def _read_value(row: Row, reader: Reader, count: int, sender: binary.Sender) -> 
         return [binary.read_transaction(reader) for _ in range(count)]
     elif row.shape is Shape.COMMAND_RESULTS:
         return [binary.read_command_result(reader) for _ in range(count)]
+    elif row.shape is Shape.BRACKETS:
+        return [binary.read_holding(reader) for _ in range(count)]
     else:
         _one(row, count)
         return binary.read_sessions(reader)
