@@ -374,6 +374,12 @@ def _levels(info, position):
     )
 
 
+def _at_digits(info, *levels):
+    # MT5 normalizes a level to the symbol's digits as a double that can sit an ulp away from
+    # Python's nearest double to the same decimal, so levels compare at those digits.
+    return tuple(round(level, info.digits) for level in levels)
+
+
 async def _flatten(session, owner, info):
     for position in (await session.deferring(calls.Call.POSITIONS_GET, symbol=info.name)).result:
         if position.magic == MAGIC:
@@ -453,7 +459,7 @@ async def test_execution_an_entrys_stop_and_target_sent_back_to_back_are_both_ap
             mirror.TRADE_RETCODE_DONE
         ] * 2
         assert settled.entries == ()
-        assert (settled.sl, settled.tp) == (sl, tp)
+        assert _at_digits(info, settled.sl, settled.tp) == (sl, tp)
     finally:
         await _flatten(session, owner, info)
         await session.unsubscribe(Subscription(Stream.TICKS, info.name))
@@ -486,7 +492,7 @@ async def test_execution_a_bracket_expecting_levels_the_position_does_not_hold_i
         ).result
 
         assert (stale.result["retcode"], stale.error) == (mirror.TRADE_RETCODE_REQUOTE, 0)
-        assert (unchanged.sl, unchanged.tp) == (sl, 0.0)
+        assert _at_digits(info, unchanged.sl, unchanged.tp) == (sl, 0.0)
         assert current.result["retcode"] == mirror.TRADE_RETCODE_PLACED
     finally:
         await _flatten(session, owner, info)
@@ -525,7 +531,8 @@ async def test_execution_a_level_another_magic_set_is_read_and_cleared_by_its_sl
         verdict = await _verdict(owner, cleared)
         after = await _position(session, info, position.identifier)
 
-        assert (read.tp, read.entries) == (tp, ())
+        assert _at_digits(info, read.tp) == (tp,)
+        assert read.entries == ()
         assert verdict.record["generation"] == 0 and verdict.record["kind"] == BracketKind.CLEAR
         assert after.tp == 0.0
     finally:
