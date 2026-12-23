@@ -18,6 +18,7 @@ import conftest as live_fixtures
 import pytest
 import test_account_pacing as account_pacing
 import test_ea_scheduling as scheduling
+import test_execution_live as execution_live
 import test_first_tick as first_tick
 import test_history_busy as history_busy
 import test_hub_certification as hub_certification
@@ -43,8 +44,9 @@ from test_hub_certification import (
     restart_loses_an_inflight_read_refuses_outage_and_replays_subscriptions as run_restart,
 )
 
+from functional.certify import FillCapability
 from mt5connector.wire import binary, calls, mirror
-from mt5connector.wire.push_wire import ChartRole
+from mt5connector.wire.push_wire import ChartRole, Stream, Subscription
 
 pytestmark = pytest.mark.unit
 
@@ -1430,6 +1432,70 @@ async def test_a_synchronous_held_order_refusal_never_waits_for_a_verdict(monkey
             (session, owner), control
         )
     owner.first.assert_not_awaited()
+
+
+async def test_a_bracket_entry_refused_without_a_quote_fails_before_waiting_for_a_verdict():
+    info = SimpleNamespace(name="EURUSD", volume_min=0.01)
+    row = binary.CommandResult(
+        request={},
+        result={"retcode": mirror.TRADE_RETCODE_PRICE_OFF, "request_id": 0},
+        error=4756,
+    )
+    session = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(result=(row,))))
+    owner = SimpleNamespace(
+        first=AsyncMock(side_effect=AssertionError("an unsent entry has no verdict"))
+    )
+
+    with pytest.raises(AssertionError, match=r"10021.*4756"):
+        await execution_live._opened(session, owner, info)
+
+    owner.first.assert_not_awaited()
+
+
+async def test_bracket_preparation_passes_over_a_full_but_unquoted_symbol(
+    monkeypatch, healthy_chart_service
+):
+    now = 1_800_000_000
+    monkeypatch.setattr(execution_live.time, "time", lambda: now)
+    listing = [
+        SimpleNamespace(
+            name=name,
+            trade_mode=mirror.SYMBOL_TRADE_MODE_FULL,
+            currency_base=base,
+            currency_margin=base,
+            currency_profit="USD",
+            volume_min=0.01,
+            filling_mode=FillCapability.IOC,
+        )
+        for name, base in (("AAAUSD", "AAA"), ("EURUSD", "EUR"))
+    ]
+    quotes = {
+        "AAAUSD": SimpleNamespace(time=0, bid=0.0, ask=0.0),
+        "EURUSD": SimpleNamespace(time=now, bid=1.0, ask=1.1),
+    }
+
+    async def deferring(call, **arguments):
+        if call is calls.Call.SYMBOLS_GET:
+            return SimpleNamespace(result=listing)
+        assert call is calls.Call.SYMBOL_INFO_TICK
+        return SimpleNamespace(result=quotes[arguments["symbol"]])
+
+    session = SimpleNamespace(
+        deferring=deferring,
+        subscribe=AsyncMock(),
+        _config=SimpleNamespace(ws_url="ws://test"),
+    )
+    control = SimpleNamespace(
+        history_symbol="HISTORY",
+        observations=AsyncMock(return_value=[]),
+        logs=AsyncMock(return_value=""),
+    )
+
+    info = await execution_live._scenario_symbol(session, control)
+
+    assert info.name == "EURUSD"
+    session.subscribe.assert_any_await(Subscription(Stream.TICKS, "EURUSD"))
+    session.subscribe.assert_any_await(Subscription(Stream.TRADE_TRANSACTIONS))
 
 
 @pytest.mark.parametrize("kind", [binary.ErrorKind.SYNCING, binary.ErrorKind.NOT_READY])

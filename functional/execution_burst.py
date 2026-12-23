@@ -47,6 +47,39 @@ class BurstFailure(RuntimeError):
     """A setup, burst, event or cleanup condition of the burst test failed."""
 
 
+async def executable_symbols(read, report, count):
+    """The first fully tradeable pairs with minimum volume, FOK/IOC filling and fresh quotes."""
+    listing = sorted(await read(calls.Call.SYMBOLS_GET), key=lambda row: row.name)
+    selected = 0
+    for row in listing:
+        if selected == count:
+            break
+        if (
+            row.currency_margin == row.currency_base != row.currency_profit
+            and row.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
+            and row.volume_min > 0
+            and row.filling_mode & (FillCapability.FOK | FillCapability.IOC)
+        ):
+            tick = await read(calls.Call.SYMBOL_INFO_TICK, symbol=row.name)
+            age = time.time() - tick.time
+            if tick.bid > 0 and tick.ask > 0 and age < FRESH_QUOTE_S:
+                selected += 1
+                yield row
+            else:
+                report(
+                    f"symbol {row.name} passed over: bid {tick.bid}, ask {tick.ask}, "
+                    f"quote {age:.0f} s old"
+                )
+    if selected < count:
+        modes = collections.Counter(
+            row.trade_calc_mode
+            for row in listing
+            if row.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
+        )
+        report(f"{len(listing)} symbols listed; fully tradeable by calc mode: {dict(modes)}")
+        raise BurstFailure(f"only {selected} eligible pairs are tradeable now, not {count}")
+
+
 @dataclass
 class Entry:
     """One market entry and what came of it."""
@@ -205,39 +238,9 @@ class Burst:
         """The first pairs by name, margined in their base currency and priced in another.
         Metals and energies quoted the same way qualify too. Each must be fully tradeable,
         have a positive minimum volume, FOK or IOC filling, and a fresh two-sided quote."""
-        listing = sorted(await self.read(calls.Call.SYMBOLS_GET), key=lambda row: row.name)
-        for row in listing:
-            if len(self.symbols) == self.symbol_count:
-                break
-            if (
-                row.currency_margin == row.currency_base != row.currency_profit
-                and row.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
-                and row.volume_min > 0
-                and row.filling_mode & (FillCapability.FOK | FillCapability.IOC)
-            ):
-                tick = await self.read(calls.Call.SYMBOL_INFO_TICK, symbol=row.name)
-                age = time.time() - tick.time
-                if tick.bid > 0 and tick.ask > 0 and age < FRESH_QUOTE_S:
-                    self.symbols.append(row.name)
-                    self.volume[row.name] = row.volume_min
-                else:
-                    self.report(
-                        f"symbol {row.name} passed over: bid {tick.bid}, ask {tick.ask}, "
-                        f"quote {age:.0f} s old"
-                    )
-        if len(self.symbols) < self.symbol_count:
-            modes = collections.Counter(
-                row.trade_calc_mode
-                for row in listing
-                if row.trade_mode == mirror.SYMBOL_TRADE_MODE_FULL
-            )
-            self.report(
-                f"{len(listing)} symbols listed; fully tradeable by calc mode: {dict(modes)}"
-            )
-            raise BurstFailure(
-                f"only {len(self.symbols)} eligible pairs are tradeable now, "
-                f"not {self.symbol_count}"
-            )
+        async for row in executable_symbols(self.read, self.report, self.symbol_count):
+            self.symbols.append(row.name)
+            self.volume[row.name] = row.volume_min
         for symbol in self.symbols:
             self.report(f"symbol {symbol}: minimum volume {self.volume[symbol]}")
 

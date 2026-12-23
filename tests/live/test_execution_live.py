@@ -9,7 +9,14 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 
 import pytest
-from certification import SAFETY_TIMEOUT_S, ProbeCommand, health, until, with_chart_service
+from certification import (
+    SAFETY_TIMEOUT_S,
+    ProbeCommand,
+    health,
+    publisher_ready,
+    until,
+    with_chart_service,
+)
 from test_hub_certification import symbols_for
 from test_hub_live import MAGIC, refused_order, verdict_of
 from test_spawner_live import never_charted
@@ -17,7 +24,7 @@ from test_spawner_live import scenario as scenario
 
 from functional.categories import Category
 from functional.evidence import save_logs
-from functional.execution_burst import Burst, judge
+from functional.execution_burst import Burst, executable_symbols, judge
 from functional.runtime import Runtime
 from functional.settings import Redactor, load
 from mt5connector.client.config import MT5Config
@@ -274,6 +281,7 @@ async def test_waits_client_connects_as_a_fresh_hub_starts(tmp_path):
                 account=int(values["MT5_LOGIN"]),
                 server=values["MT5_SERVER"],
                 ws_url=url,
+                timeout_s=SAFETY_TIMEOUT_S,
             )
         )
         await asyncio.wait_for(connection.connect(), SAFETY_TIMEOUT_S)
@@ -298,6 +306,13 @@ async def test_waits_client_connects_as_a_fresh_hub_starts(tmp_path):
 OTHER_MAGIC = MAGIC + 1
 
 
+async def _verdict(owner, row):
+    assert (
+        row.result["retcode"] == mirror.TRADE_RETCODE_PLACED
+    ), f"command was not sent: retcode={row.result['retcode']}, error={row.error}"
+    return await owner.first(verdict_of(row.result["request_id"]), SAFETY_TIMEOUT_S)
+
+
 async def _opened(session, owner, info):
     """A minimum-volume market buy of the symbol opened under MAGIC, as the venue holds it."""
     sent = await session.submit(
@@ -313,7 +328,8 @@ async def _opened(session, owner, info):
         deviation=50,
     )
     (row,) = sent.result
-    filled = await owner.first(verdict_of(row.result["request_id"]), SAFETY_TIMEOUT_S)
+    filled = await _verdict(owner, row)
+    assert filled.result["retcode"] == mirror.TRADE_RETCODE_DONE, filled.result
     (deal,) = (
         await session.deferring(calls.Call.HISTORY_DEALS_GET, ticket=filled.result["deal"])
     ).result
@@ -372,17 +388,19 @@ async def _flatten(session, owner, info):
                     deviation=50,
                 )
             ).result
-            await owner.first(verdict_of(row.result["request_id"]), SAFETY_TIMEOUT_S)
+            await _verdict(owner, row)
 
 
 async def _scenario_symbol(session, control):
-    symbol = (await symbols_for(session, 1, control))[0]
+    async def read(call, **arguments):
+        return (await session.deferring(call, **arguments)).result
+
+    selected = [row async for row in executable_symbols(read, print, 1)]
+    (info,) = selected
     await session.subscribe(Subscription(Stream.TRADE_TRANSACTIONS))
-    return next(
-        row
-        for row in (await session.deferring(calls.Call.SYMBOLS_GET)).result
-        if row.name == symbol
-    )
+    await session.subscribe(Subscription(Stream.TICKS, info.name))
+    await publisher_ready(session, info.name)
+    return info
 
 
 async def _position(session, info, identifier):
@@ -407,10 +425,7 @@ async def test_execution_an_entrys_stop_and_target_sent_back_to_back_are_both_ap
                 **_bracket(info, position, slot=CommandSlot.TP, sl=sl, tp=tp, expected_sl=sl)
             ),
         )
-        verdicts = [
-            await owner.first(verdict_of(sent.result[0].result["request_id"]), SAFETY_TIMEOUT_S)
-            for sent in (stop_sent, target_sent)
-        ]
+        verdicts = [await _verdict(owner, sent.result[0]) for sent in (stop_sent, target_sent)]
         again = await session.bracket(
             **_bracket(
                 info,
@@ -424,7 +439,7 @@ async def test_execution_an_entrys_stop_and_target_sent_back_to_back_are_both_ap
             )
         )
         if again.result[0].result["retcode"] == mirror.TRADE_RETCODE_PLACED:
-            await owner.first(verdict_of(again.result[0].result["request_id"]), SAFETY_TIMEOUT_S)
+            await _verdict(owner, again.result[0])
         settled = await _holding(session, info.name, position.identifier)
 
         assert [sent.result[0].result["retcode"] for sent in (stop_sent, target_sent)] == [
@@ -441,6 +456,7 @@ async def test_execution_an_entrys_stop_and_target_sent_back_to_back_are_both_ap
         assert (settled.sl, settled.tp) == (sl, tp)
     finally:
         await _flatten(session, owner, info)
+        await session.unsubscribe(Subscription(Stream.TICKS, info.name))
         await session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
 
 
@@ -455,7 +471,7 @@ async def test_execution_a_bracket_expecting_levels_the_position_does_not_hold_i
         position = await _position(session, info, holding.identifier)
         sl, tp = _levels(info, position)
         (placed,) = (await session.bracket(**_bracket(info, position, sl=sl))).result
-        await owner.first(verdict_of(placed.result["request_id"]), SAFETY_TIMEOUT_S)
+        await _verdict(owner, placed)
 
         (stale,) = (
             await session.bracket(
@@ -474,6 +490,7 @@ async def test_execution_a_bracket_expecting_levels_the_position_does_not_hold_i
         assert current.result["retcode"] == mirror.TRADE_RETCODE_PLACED
     finally:
         await _flatten(session, owner, info)
+        await session.unsubscribe(Subscription(Stream.TICKS, info.name))
         await session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
 
 
@@ -490,7 +507,7 @@ async def test_execution_a_level_another_magic_set_is_read_and_cleared_by_its_sl
                 **_bracket(info, position, magic=OTHER_MAGIC, slot=CommandSlot.TP, tp=tp)
             )
         ).result
-        await owner.first(verdict_of(theirs.result["request_id"]), SAFETY_TIMEOUT_S)
+        await _verdict(owner, theirs)
         read = await _holding(session, info.name, position.identifier)
 
         (cleared,) = (
@@ -505,7 +522,7 @@ async def test_execution_a_level_another_magic_set_is_read_and_cleared_by_its_sl
                 )
             )
         ).result
-        verdict = await owner.first(verdict_of(cleared.result["request_id"]), SAFETY_TIMEOUT_S)
+        verdict = await _verdict(owner, cleared)
         after = await _position(session, info, position.identifier)
 
         assert (read.tp, read.entries) == (tp, ())
@@ -513,4 +530,5 @@ async def test_execution_a_level_another_magic_set_is_read_and_cleared_by_its_sl
         assert after.tp == 0.0
     finally:
         await _flatten(session, owner, info)
+        await session.unsubscribe(Subscription(Stream.TICKS, info.name))
         await session.unsubscribe(Subscription(Stream.TRADE_TRANSACTIONS))
