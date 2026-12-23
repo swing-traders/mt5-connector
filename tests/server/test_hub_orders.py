@@ -54,6 +54,7 @@ def transaction(symbol="EURUSD", kind=TransactionType.DEAL_ADD, request_symbol="
         zeroed(binary.TRADE_TRANSACTION, deal=7001, order=9001, symbol=symbol, type=int(kind)),
         zeroed(binary.TRADE_REQUEST, symbol=request_symbol),
         zeroed(binary.TRADE_RESULT, request_id=41),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 

@@ -119,6 +119,7 @@ def test_a_transaction_is_of_its_own_symbol_but_a_request_of_its_requests(
         zeroed(binary.TRADE_TRANSACTION, symbol=symbol, type=int(kind)),
         zeroed(binary.TRADE_REQUEST, symbol=request_symbol),
         zeroed(binary.TRADE_RESULT),
+        zeroed(binary.BRACKET_RECORD),
     )
 
     passed = published(frame, CLOCK, RepeatedHours())
@@ -131,6 +132,7 @@ def test_a_transactions_expirations_reach_true_utc_and_zero_stays_zero():
         zeroed(binary.TRADE_TRANSACTION, symbol="EURUSD", time_expiration=BROKER_EPOCH),
         zeroed(binary.TRADE_REQUEST, symbol="EURUSD", expiration=0),
         zeroed(binary.TRADE_RESULT),
+        zeroed(binary.BRACKET_RECORD),
     )
 
     passed = published(frame, CLOCK, RepeatedHours()).frame

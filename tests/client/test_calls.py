@@ -634,6 +634,7 @@ def outcome(
             expiration=60,
         ),
         zeroed(binary.TRADE_RESULT, retcode=retcode, request_id=request_id, comment="expiration"),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 

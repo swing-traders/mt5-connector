@@ -354,6 +354,7 @@ TRANSACTION = binary.TradeTransaction(
     zeroed(binary.TRADE_TRANSACTION, deal=7001, order=9001, symbol="EURUSD", type=6, price=1.085),
     zeroed(binary.TRADE_REQUEST, symbol="EURUSD", comment="nt-ünï €", magic=2**62),
     zeroed(binary.TRADE_RESULT, retcode=10009, request_id=4_000_000_000),
+    zeroed(binary.BRACKET_RECORD),
 )
 # A bracket's verdict with the execution EA's record of its request: the exit's id, kind, volume.
 RECORDED_TRANSACTION = binary.TradeTransaction(

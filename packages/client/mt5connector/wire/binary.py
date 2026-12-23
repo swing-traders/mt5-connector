@@ -4,7 +4,7 @@ MqlTick and MqlRates as StructToCharArray packs them, every other struct as its 
 member an int64, a float64 or a length-prefixed UTF-8 string by the MQL5 accessor that reads it."""
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import IntEnum, IntFlag, StrEnum
 
 import numpy as np
@@ -354,10 +354,6 @@ class Bar:
     bar: dict[str, object]
 
 
-def _no_record() -> dict[str, object]:
-    return {"position": 0, "slot": 0, "generation": 0, "kind": 0, "volume": 0.0}
-
-
 @dataclass(frozen=True)
 class TradeTransaction:
     """The three structs one OnTradeTransaction call receives, and the execution EA's record of the
@@ -366,7 +362,7 @@ class TradeTransaction:
     transaction: dict[str, object]
     request: dict[str, object]
     result: dict[str, object]
-    record: dict[str, object] = field(default_factory=_no_record)
+    record: dict[str, object]
 
 
 @dataclass(frozen=True)

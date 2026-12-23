@@ -483,6 +483,7 @@ def transaction_frame(kind: TransactionType, request=None, result=None, **transa
         zeroed(binary.TRADE_TRANSACTION) | {"type": int(kind)} | transaction,
         zeroed(binary.TRADE_REQUEST) | (request or {}),
         zeroed(binary.TRADE_RESULT) | (result or {}),
+        zeroed(binary.BRACKET_RECORD),
     )
 
 
