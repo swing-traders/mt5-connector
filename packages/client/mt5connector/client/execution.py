@@ -9,6 +9,10 @@ of it. Beside its connection it keeps only what overrides no truth and no restar
 - the deals already seen, the tickets of the orders whose end it emitted, and the tickets no NT
   order explains, logged once each: MT5 delivers some transactions more than once;
 - the handling of each pushed transaction still reading the venue;
+- the stops and targets whose request it has sent while NT's cache still shows them initialized:
+  NT applies their submission from its event queue, after the request has gone; lost at a restart,
+  a request then states less than is in flight, which the EA refuses and the position layer places
+  again;
 - whether an account report is owed, when the next one is due, and whether the last one went
   unanswered.
 
@@ -449,6 +453,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         self._unresolved: set[int] = set()
         self._handlers: set[asyncio.Task] = set()
         self._recovering: set[asyncio.Task] = set()
+        self._sent_exits: set[ClientOrderId] = set()
         self._account_owed = False
         self._account_due_ns = 0
         self._account_unanswered = False
@@ -1035,6 +1040,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             await self._command([_Commanded(Command.PLACE, order)], calls.Call.CLOSE, intent)
 
     async def _place_bracket(self, order: Order, identifier: int, slot: Slot, level: Price) -> None:
+        self._forget_submitted_exits()
         generation = self._exits(identifier, slot).index(order) + 1
         commanded = _Commanded(
             Command.BRACKET, order, slot=slot, identifier=identifier, level=level
@@ -1075,13 +1081,18 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 "kind": kind,
                 "volume": volume,
             }
+            # Noted in the step that hands the request to the send, so no other request's
+            # expectation is read between the two.
+            if commanded.command == Command.BRACKET:
+                self._sent_exits.add(commanded.order.client_order_id)
             await self._command([commanded], calls.Call.BRACKET, intent)
 
     def _expected(self, commanded: _Commanded) -> dict[Slot, Price | None]:
         """The level NT's cache says the venue holds in each slot of the commanded exit's position:
         the other slot's newest live exit's; in the commanded slot, a placement's newest live exit
         before it, the one it displaces, and an amend's or clear's own exit, which occupies it at
-        the level the cache last learned. None where no exit stands."""
+        the level the cache last learned. None where no exit stands. An exit stands while live, or
+        while the cache shows it initialized after this client sent its request."""
         expected = {}
         for slot in (Slot.SL, Slot.TP):
             standing = None
@@ -1089,7 +1100,14 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 live = [
                     order
                     for order in self._bracket_exits(commanded.identifier, slot)
-                    if order.status in _LIVE_EXIT_STATUSES and order is not commanded.order
+                    if order is not commanded.order
+                    and (
+                        order.status in _LIVE_EXIT_STATUSES
+                        or (
+                            order.status == OrderStatus.INITIALIZED
+                            and order.client_order_id in self._sent_exits
+                        )
+                    )
                 ]
                 if live:
                     standing = live[-1]
@@ -1105,6 +1123,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
         """Moves the bracket an exit occupies to the level the modify states, or sets it again at
         its level for a quantity alone: the bracket has no volume, and the venue's "no changes"
         confirms the quantity the modify states."""
+        self._forget_submitted_exits()
         refusal = self._not_occupying(order, exit_id)
         if refusal is not None:
             self._modify_rejected(order, order.venue_order_id, refusal)
@@ -1136,6 +1155,7 @@ class MT5LiveExecutionClient(LiveExecutionClient):
 
     async def _cancel_exit(self, order: Order, exit_id: _ExitId) -> None:
         """Clears the bracket an exit occupies; a cancel never closes a position."""
+        self._forget_submitted_exits()
         refusal = self._not_occupying(order, exit_id)
         if refusal is not None:
             self._cancel_rejected(order, order.venue_order_id, refusal)
@@ -1144,6 +1164,13 @@ class MT5LiveExecutionClient(LiveExecutionClient):
                 Command.CLEAR, order, slot=exit_id.slot, identifier=exit_id.identifier
             )
             await self._bracket_command(commanded, exit_id.generation, self._expected(commanded))
+
+    def _forget_submitted_exits(self) -> None:
+        """Forgets each sent exit NT's cache shows past initialized, or no longer holds."""
+        for client_order_id in list(self._sent_exits):
+            order = self._cache.order(client_order_id)
+            if order is None or order.status != OrderStatus.INITIALIZED:
+                self._sent_exits.discard(client_order_id)
 
     def _not_occupying(self, order: Order, exit_id: _ExitId) -> str | None:
         """None while an exit order occupies its position's bracket for a cancel or modify; else why

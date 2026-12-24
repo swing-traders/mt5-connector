@@ -389,6 +389,10 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 
 ## Releases
 
+### 0.31.1+st
+
+- A bracket request states the stop or target this client has already sent while NautilusTrader has yet to apply its submission, so a target sent right after its stop expects that stop instead of being requoted for omitting it.
+
 ### 0.31.0+st
 
 - Bracket exits use their persisted position links after restart, preserving cancellation, sibling levels and generations.
