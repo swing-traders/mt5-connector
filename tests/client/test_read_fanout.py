@@ -3,14 +3,14 @@
 import asyncio
 
 import pytest
-from exec_harness import build, ours_deal
+from exec_harness import build, ours_deal, ours_order
 from test_execution_reports import fill_reports
 from test_instrument_definitions import provider_for
 from venue_doubles import SymbolVenue, symbol_info
 
 from mt5connector.client import errors
 from mt5connector.client.concurrency import _fan_out
-from mt5connector.wire import calls
+from mt5connector.wire import calls, mirror
 
 
 async def test_cancellation_cleanup_cannot_replace_the_original_read_failure():
@@ -99,6 +99,40 @@ async def test_a_refused_definition_cancels_a_siblings_unbounded_deferrals():
         if sibling is not None and not sibling.done():
             sibling.cancel()
             await asyncio.gather(sibling, return_exceptions=True)
+
+
+async def test_fill_reports_cover_a_window_larger_than_the_ea_can_serve_in_one_deadline(exec_venue):
+    h = build(exec_venue)
+    await h.connect()
+    tickets = range(7001, 7351)
+    h.venue.history_deals_get.return_value = tuple(
+        ours_deal(ticket=ticket, order=ticket + 2000, position_id=ticket + 2000)
+        for ticket in reversed(tickets)
+    )
+    h.venue.history_orders_get.side_effect = lambda *, ticket: (
+        ours_order(ticket=ticket, state=mirror.ORDER_STATE_FILLED, volume_current=0.0),
+    )
+    original_request = h.push.request
+    queue = asyncio.Lock()
+    elapsed_ms = 0
+
+    async def request(call, **arguments):
+        nonlocal elapsed_ms
+        if call not in (calls.Call.ORDERS_GET, calls.Call.HISTORY_ORDERS_GET):
+            return await original_request(call, **arguments)
+
+        admitted_ms = elapsed_ms
+        async with queue:
+            await asyncio.sleep(0)
+            elapsed_ms += 16
+            if elapsed_ms - admitted_ms > calls.READ_DEADLINE_S * 1000:
+                raise errors.HubTimeout("order lookup exceeded its deadline in the EA queue", 0)
+            return await original_request(call, **arguments)
+
+    h.push.request = request
+    reports = await fill_reports(h)
+
+    assert [report.trade_id.value for report in reports] == [str(ticket) for ticket in tickets]
 
 
 async def test_a_failed_fill_report_cancels_other_reports_before_their_next_read(exec_venue):

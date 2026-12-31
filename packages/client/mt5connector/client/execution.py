@@ -30,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from hashlib import sha256
+from itertools import batched
 from operator import attrgetter
 from typing import TYPE_CHECKING
 
@@ -357,6 +358,8 @@ _RECOVERY_DEADLINE_S = calls.READ_DEADLINE_S + SESSION_MARGIN_S
 # The recovery reads a client has in flight at once: each holds one of its connection's pending
 # slots on the hub, which its orders and fill reads share.
 _RECOVERIES_IN_FLIGHT = 2
+# The account EA serves one read per timer pass, and deadlines run while the reads queue.
+_FILL_REPORTS_IN_FLIGHT = 32
 _DEAL_TYPES = {
     mirror.DEAL_TYPE_BUY: DealType.BUY,
     mirror.DEAL_TYPE_SELL: DealType.SELL,
@@ -1680,7 +1683,9 @@ class MT5LiveExecutionClient(LiveExecutionClient):
             return None
 
         ordered = sorted(deals, key=attrgetter("ticket"))
-        reports = await _fan_out(*(report(deal) for deal in ordered))
+        reports = []
+        for batch in batched(ordered, _FILL_REPORTS_IN_FLIGHT, strict=False):
+            reports.extend(await _fan_out(*(report(deal) for deal in batch)))
         returned = []
         for deal, fill_report in zip(ordered, reports, strict=True):
             if fill_report is not None:
