@@ -389,6 +389,10 @@ The adapter runs against `mt5-connector-server`: a WebSocket hub that carries wh
 
 ## Releases
 
+### 0.31.3+st
+
+- Fill reports look up the orders of 32 deals at a time, so a client starting on an account with several hundred recent deals no longer fails reconciliation with a `HubTimeout`.
+
 ### 0.31.2+st
 
 - The client requires `nautilus_trader==1.231.0+st.50`.
